@@ -85,8 +85,10 @@ fn pipeline_cache_deduplicates_objects_and_destroys_in_dependency_order() {
             }],
             depth_stencil: None,
             input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
             subpass_count: 1,
             subpass_dependencies: Vec::new(),
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
     let mut graphics_desc = GraphicsPipelineDesc::new(pipeline_layout, vertex, render_pass);
@@ -206,8 +208,10 @@ fn pipeline_cache_blob_roundtrip_and_native_cache_attachment() {
             }],
             depth_stencil: None,
             input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
             subpass_count: 1,
             subpass_dependencies: Vec::new(),
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
     let mut graphics_desc = GraphicsPipelineDesc::new(pipeline_layout, vertex, render_pass);
@@ -249,9 +253,23 @@ fn pipeline_cache_blob_roundtrip_and_native_cache_attachment() {
     );
 
     let data = cache.pipeline_cache_data(&device).unwrap();
-    let blob = PipelineCacheBlob::new(device.backend(), data);
+    let blob = PipelineCacheBlob::for_device(&device, data);
+    assert!(blob.matches_device(&device));
     let bytes = blob.to_bytes();
     assert_eq!(PipelineCacheBlob::from_bytes(&bytes).unwrap(), blob);
+    let foreign = PipelineCacheBlob {
+        vendor_id: 0x1234,
+        device_id: 0x5678,
+        driver_version: 99,
+        ..blob.clone()
+    };
+    assert!(!foreign.matches_device(&device));
+    let foreign_uuid = PipelineCacheBlob {
+        pipeline_cache_uuid: [1; 16],
+        ..blob.clone()
+    };
+    assert!(!foreign_uuid.matches_device(&device));
+    assert!(PipelineCacheBlob::new(device.backend(), vec![1]).matches_device(&device));
 
     let mut corrupted = bytes.clone();
     let last = corrupted.len() - 1;
@@ -270,6 +288,15 @@ fn pipeline_cache_blob_roundtrip_and_native_cache_attachment() {
         PipelineCacheBlob::from_bytes(&bytes[..8]),
         Err(PipelineCacheBlobError::InvalidFormat(_))
     ));
+    let mut oversized = bytes.clone();
+    oversized[28..36].copy_from_slice(
+        &((resonate_render::pipeline_cache::MAX_PIPELINE_CACHE_BLOB_BYTES as u64) + 1)
+            .to_le_bytes(),
+    );
+    assert!(matches!(
+        PipelineCacheBlob::from_bytes(&oversized),
+        Err(PipelineCacheBlobError::TooLarge { .. })
+    ));
 
     let path = std::env::temp_dir().join(format!(
         "resonate-pipeline-cache-test-{}.bin",
@@ -278,7 +305,17 @@ fn pipeline_cache_blob_roundtrip_and_native_cache_attachment() {
     let _ = std::fs::remove_file(&path);
     assert_eq!(PipelineCacheBlob::load(&path).unwrap(), None);
     blob.save(&path).unwrap();
-    assert_eq!(PipelineCacheBlob::load(&path).unwrap(), Some(blob));
+    assert_eq!(PipelineCacheBlob::load(&path).unwrap(), Some(blob.clone()));
+    let replacement = PipelineCacheBlob::for_device(&device, vec![1, 2, 3, 4]);
+    replacement.save(&path).unwrap();
+    assert_eq!(
+        PipelineCacheBlob::load(&path).unwrap(),
+        Some(replacement.clone())
+    );
+    assert_eq!(
+        PipelineCacheBlob::load_for_device(&path, &device).unwrap(),
+        Some(replacement)
+    );
     std::fs::remove_file(&path).unwrap();
 
     cache.clear_graphics_pipelines(&device).unwrap();
@@ -293,4 +330,30 @@ fn pipeline_cache_blob_roundtrip_and_native_cache_attachment() {
     cache.destroy(&device).unwrap();
     assert!(device.pipeline_cache_desc(native_cache).is_err());
     device.destroy_render_pass(render_pass).unwrap();
+}
+
+#[test]
+fn pipeline_cache_blob_merge_filters_device_and_warms_cache() {
+    use resonate_render::pipeline_cache::PipelineCacheBlob;
+
+    let device = make_device();
+    let foreign = PipelineCacheBlob::new(resonate_rhi::BackendKind::D3D12, vec![9, 9]);
+    let compatible = PipelineCacheBlob::new(device.backend(), vec![1, 2, 3]);
+    assert!(
+        RenderPipelineCache::merge_pipeline_cache_blobs(&device, std::slice::from_ref(&foreign))
+            .unwrap()
+            .is_none()
+    );
+    let merged = RenderPipelineCache::merge_pipeline_cache_blobs(&device, &[foreign, compatible])
+        .unwrap()
+        .unwrap();
+    assert!(merged.matches_device(&device));
+    assert_eq!(merged.backend, device.backend());
+
+    let mut warm =
+        RenderPipelineCache::with_pipeline_cache_blobs(&device, std::slice::from_ref(&merged))
+            .unwrap();
+    assert!(warm.pipeline_cache_handle().is_some());
+    let _ = warm.pipeline_cache_data(&device).unwrap();
+    warm.destroy(&device).unwrap();
 }

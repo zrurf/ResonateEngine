@@ -35,7 +35,7 @@ public static class ManifestLoader
         string file = Path.GetFullPath(manifestPath);
         TomlTable root = ParseToml(file);
         ValidateSchema(root, file);
-        EnsureAllowedKeys(root, file, "", ["schema", "project", "packages", "build", "modules"]);
+        EnsureAllowedKeys(root, file, "", ["schema", "project", "packages", "build", "modules", "third_party"]);
 
         TomlTable projectTable = RequireTable(root, "project", file, "");
         EnsureAllowedKeys(projectTable, file, "project", ["name", "version"]);
@@ -192,6 +192,69 @@ public static class ManifestLoader
 
         string rootDirectory = Path.GetDirectoryName(file)
             ?? throw new BuilderException("manifest.invalid-path", $"cannot resolve directory of '{file}'");
+        List<ThirdPartyDependency> thirdParty = [];
+        if (OptionalTable(root, "third_party", file, "") is { } thirdPartyTable)
+        {
+            foreach ((string dependencyName, object? value) in thirdPartyTable.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+            {
+                if (dependencyName.Length == 0
+                    || dependencyName.Any(char.IsWhiteSpace)
+                    || dependencyName.IndexOfAny(['/', '\\']) >= 0)
+                {
+                    throw ManifestErrors.Invalid(
+                        file,
+                        "manifest.invalid-value",
+                        $"third_party contains invalid dependency name '{dependencyName}'");
+                }
+                if (value is not TomlTable dependencyTable)
+                {
+                    throw ManifestErrors.InvalidType(
+                        file,
+                        "manifest.invalid-type",
+                        $"third_party.{dependencyName}",
+                        "a table");
+                }
+                string location = $"third_party.{dependencyName}";
+                EnsureAllowedKeys(dependencyTable, file, location, ["git", "tag", "commit"]);
+                string git = RequireString(dependencyTable, "git", file, location);
+                if (string.IsNullOrWhiteSpace(git))
+                {
+                    throw ManifestErrors.Invalid(file, "manifest.invalid-value", $"{location}.git must not be empty");
+                }
+                string? tag = OptionalString(dependencyTable, "tag", file, location);
+                if (tag is not null
+                    && (string.IsNullOrWhiteSpace(tag)
+                        || tag.Any(char.IsWhiteSpace)
+                        || tag.IndexOfAny(['/', '\\']) >= 0
+                        || tag is "." or ".."))
+                {
+                    throw ManifestErrors.Invalid(
+                        file,
+                        "manifest.invalid-value",
+                        $"{location}.tag must not be empty, contain whitespace or path separators");
+                }
+                string? commit = OptionalString(dependencyTable, "commit", file, location);
+                if (commit is not null)
+                {
+                    if (commit.Length != 40 || !commit.All(Uri.IsHexDigit))
+                    {
+                        throw ManifestErrors.Invalid(
+                            file,
+                            "manifest.invalid-value",
+                            $"{location}.commit must be a full 40-character hexadecimal commit hash");
+                    }
+                    commit = commit.ToLowerInvariant();
+                }
+                if (tag is null && commit is null)
+                {
+                    throw ManifestErrors.Invalid(
+                        file,
+                        "manifest.missing-key",
+                        $"{location} must declare 'tag' or 'commit'");
+                }
+                thirdParty.Add(new ThirdPartyDependency(dependencyName, git, tag, commit));
+            }
+        }
         return new ProjectManifest(
             rootDirectory,
             file,
@@ -202,7 +265,8 @@ public static class ManifestLoader
             defaultProfile,
             enabledModules,
             moduleFeatures,
-            plugins);
+            plugins,
+            thirdParty);
     }
 
     public static PackageManifest LoadPackage(string manifestPath, string projectRoot)

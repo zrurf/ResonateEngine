@@ -150,6 +150,10 @@ fn resolution_evaluates_viewport_fixed_relative_and_buffer_sizes() {
         Some(ResourceSize::Unspecified)
     );
     assert_eq!(plan.resources().len(), graph_resources(&graph));
+    assert_eq!(plan.sample_counts().len(), graph_resources(&graph));
+    assert_eq!(plan.resource_sample_count(base), Some(1));
+    assert_eq!(plan.resource_sample_count(buffer), Some(1));
+    assert_eq!(plan.resource_sample_count(ResourceId(99)), None);
     assert_eq!(plan.resource_size(ResourceId(99)), None);
 
     let tiny = graph
@@ -203,4 +207,183 @@ fn graph_resources(graph: &RenderGraph) -> usize {
             count
         })
         .unwrap_or(0)
+}
+
+#[test]
+fn resolution_records_selected_sample_counts_for_textures() {
+    let mut graph = RenderGraph::new();
+    let multisample = graph
+        .create_resource(
+            ResourceDesc::new("msaa", ResourceKind::Texture2D, ResourceLifetime::Transient)
+                .with_size(SizeExpr::ViewportScale {
+                    numerator: 1,
+                    denominator: 1,
+                })
+                .with_sample_counts([4, 1]),
+        )
+        .unwrap();
+    let defaulted = texture(
+        &mut graph,
+        "defaulted",
+        SizeExpr::ViewportScale {
+            numerator: 1,
+            denominator: 1,
+        },
+    );
+    let buffer = graph
+        .create_resource(
+            ResourceDesc::new("buffer", ResourceKind::Buffer, ResourceLifetime::Transient)
+                .with_size(SizeExpr::FixedBytes(64)),
+        )
+        .unwrap();
+
+    let plan = graph
+        .resolve(ViewportExtent {
+            width: 8,
+            height: 8,
+        })
+        .unwrap();
+    assert_eq!(plan.resource_sample_count(multisample), Some(4));
+    assert_eq!(plan.resource_sample_count(defaulted), Some(1));
+    assert_eq!(plan.resource_sample_count(buffer), Some(1));
+    assert_eq!(plan.sample_counts().len(), 3);
+    assert_eq!(plan.resource_sample_count(ResourceId(99)), None);
+}
+
+#[test]
+fn resolution_records_selected_texture_formats() {
+    use resonate_rhi::TextureFormat;
+
+    let mut graph = RenderGraph::new();
+    let selected = graph
+        .create_resource(
+            ResourceDesc::new(
+                "selected",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_size(SizeExpr::FixedExtent {
+                width: 16,
+                height: 16,
+                depth: 1,
+            })
+            .with_formats([TextureFormat::Rgba16Float, TextureFormat::Rgba8Unorm]),
+        )
+        .unwrap();
+    let unformatted = graph
+        .create_resource(
+            ResourceDesc::new(
+                "unformatted",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_size(SizeExpr::FixedExtent {
+                width: 16,
+                height: 16,
+                depth: 1,
+            }),
+        )
+        .unwrap();
+    let buffer = graph
+        .create_resource(
+            ResourceDesc::new("buffer", ResourceKind::Buffer, ResourceLifetime::Transient)
+                .with_size(SizeExpr::FixedBytes(64)),
+        )
+        .unwrap();
+    let plan = graph
+        .resolve(ViewportExtent {
+            width: 16,
+            height: 16,
+        })
+        .unwrap();
+    assert_eq!(
+        plan.resource_format(selected),
+        Some(TextureFormat::Rgba16Float)
+    );
+    assert_eq!(plan.resource_format(unformatted), None);
+    assert_eq!(plan.resource_format(buffer), None);
+    assert_eq!(plan.resource_format(ResourceId(99)), None);
+    assert_eq!(plan.formats(), &[(selected, TextureFormat::Rgba16Float)]);
+}
+
+#[test]
+fn resolution_with_caps_filters_formats_and_sample_counts() {
+    use resonate_render::graph::{
+        AttachmentLoadOp, AttachmentStoreOp, PassDesc, PassKind, ResourceAccess,
+    };
+    use resonate_rhi::{DeviceCaps, SampleCounts, TextureFormat};
+
+    let mut graph = RenderGraph::new();
+    let color = graph
+        .create_resource(
+            ResourceDesc::new(
+                "scene.color",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_size(SizeExpr::FixedExtent {
+                width: 16,
+                height: 16,
+                depth: 1,
+            })
+            .with_formats([TextureFormat::Rgba16Float, TextureFormat::Rgba8Unorm])
+            .with_sample_counts([4, 2, 1]),
+        )
+        .unwrap();
+    graph
+        .add_pass(
+            PassDesc::new("scene", PassKind::Graphics)
+                .write_with(
+                    color,
+                    ResourceAccess::ColorAttachmentWrite {
+                        load: AttachmentLoadOp::Clear,
+                        store: AttachmentStoreOp::DontCare,
+                    },
+                )
+                .side_effect(),
+        )
+        .unwrap();
+    let viewport = ViewportExtent {
+        width: 16,
+        height: 16,
+    };
+    let uncapped = graph.resolve(viewport).unwrap();
+    assert_eq!(
+        uncapped.resource_format(color),
+        Some(TextureFormat::Rgba16Float)
+    );
+    assert_eq!(uncapped.resource_sample_count(color), Some(4));
+
+    let mut caps = DeviceCaps::null();
+    let mut features = caps.format_features.get(TextureFormat::Rgba16Float);
+    features.sample_counts = SampleCounts::ONE | SampleCounts::TWO;
+    caps.format_features
+        .set(TextureFormat::Rgba16Float, features);
+    let capped_sample = graph.resolve_with_caps(viewport, &caps).unwrap();
+    assert_eq!(
+        capped_sample.resource_format(color),
+        Some(TextureFormat::Rgba16Float)
+    );
+    assert_eq!(capped_sample.resource_sample_count(color), Some(2));
+
+    let mut features = caps.format_features.get(TextureFormat::Rgba16Float);
+    features.color_attachment = false;
+    caps.format_features
+        .set(TextureFormat::Rgba16Float, features);
+    let fallback_format = graph.resolve_with_caps(viewport, &caps).unwrap();
+    assert_eq!(
+        fallback_format.resource_format(color),
+        Some(TextureFormat::Rgba8Unorm)
+    );
+    assert_eq!(fallback_format.resource_sample_count(color), Some(4));
+
+    for format in [TextureFormat::Rgba16Float, TextureFormat::Rgba8Unorm] {
+        let mut features = caps.format_features.get(format);
+        features.color_attachment = false;
+        caps.format_features.set(format, features);
+    }
+    assert!(matches!(
+        graph.resolve_with_caps(viewport, &caps),
+        Err(GraphError::InvalidResolution(message)) if message.contains("scene.color")
+    ));
 }

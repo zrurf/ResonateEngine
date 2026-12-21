@@ -50,6 +50,14 @@ fn vulkan_memory_info_reports_heaps_budget_and_allocation_updates() {
             "VK_EXT_memory_budget enabled but no heap budget was reported"
         );
     }
+    let initial_stats = device.memory_statistics().unwrap();
+    assert_eq!(initial_stats.allocation_count, 0);
+    assert_eq!(initial_stats.allocation_bytes, 0);
+    let initial_budgets = device.memory_heap_budgets().unwrap();
+    assert_eq!(initial_budgets.len(), initial.heaps.len());
+    for heap in &initial_budgets {
+        assert!(heap.budget_bytes > 0);
+    }
 
     let buffer = device
         .create_buffer(BufferDesc {
@@ -63,6 +71,17 @@ fn vulkan_memory_info_reports_heaps_budget_and_allocation_updates() {
     assert_eq!(created.allocation_count, 1);
     assert!(created.allocated_bytes >= 4096);
     assert_eq!(created.mapped_bytes, 0);
+    let created_stats = device.memory_statistics().unwrap();
+    assert_eq!(created_stats.allocation_count, 1);
+    assert!(created_stats.allocation_bytes >= 4096);
+    assert!(created_stats.block_bytes >= created_stats.allocation_bytes);
+    assert!(
+        device
+            .memory_heap_budgets()
+            .unwrap()
+            .iter()
+            .any(|heap| heap.allocation_count >= 1 && heap.allocation_bytes >= 4096)
+    );
 
     {
         let mapping = device.map_buffer(buffer, 0, 4096).unwrap();
@@ -100,4 +119,14 @@ fn vulkan_memory_info_reports_heaps_budget_and_allocation_updates() {
     assert_eq!(final_info.allocation_count, 0);
     assert_eq!(final_info.allocated_bytes, 0);
     assert_eq!(final_info.mapped_bytes, 0);
+    let final_stats = device.memory_statistics().unwrap();
+    assert_eq!(final_stats.allocation_count, 0);
+    assert_eq!(final_stats.allocation_bytes, 0);
+    assert!(
+        device
+            .memory_heap_budgets()
+            .unwrap()
+            .iter()
+            .all(|heap| heap.allocation_count == 0 && heap.allocation_bytes == 0)
+    );
 }

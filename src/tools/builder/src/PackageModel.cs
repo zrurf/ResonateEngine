@@ -122,6 +122,13 @@ public sealed record BuilderPluginSpec(
     string? Project,
     string? Assembly);
 
+/// <summary>Pinned third-party source checkout declared in the project manifest.</summary>
+public sealed record ThirdPartyDependency(
+    string Name,
+    string Git,
+    string? Tag,
+    string? Commit);
+
 /// <summary>Root project manifest (<c>resonate.toml</c>).</summary>
 public sealed record ProjectManifest(
     string RootDirectory,
@@ -133,7 +140,8 @@ public sealed record ProjectManifest(
     string? DefaultProfile,
     IReadOnlyList<string>? EnabledModules,
     IReadOnlyDictionary<string, IReadOnlyList<string>> ModuleFeatures,
-    IReadOnlyList<BuilderPluginSpec> Plugins);
+    IReadOnlyList<BuilderPluginSpec> Plugins,
+    IReadOnlyList<ThirdPartyDependency>? ThirdParty = null);
 
 /// <summary>Discovered workspace: project manifest plus parsed package manifests.</summary>
 public sealed record ProjectWorkspace(

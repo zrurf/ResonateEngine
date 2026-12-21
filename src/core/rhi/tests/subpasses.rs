@@ -31,8 +31,10 @@ fn render_pass(subpass_count: u32, dependencies: Vec<SubpassDependencyDesc>) -> 
         }],
         depth_stencil: None,
         input_attachments: Vec::new(),
+        resolve_attachments: Vec::new(),
         subpass_count,
         subpass_dependencies: dependencies,
+        subpass_attachments: Vec::new(),
     }
 }
 
@@ -268,4 +270,237 @@ fn render_pass_encoder_next_subpass_enforces_subpass_count() {
     device.end_command_list(list).unwrap();
     let commands = device.command_list_commands(list).unwrap();
     assert!(commands.contains(&RecordedCommand::NextSubpass(1)));
+}
+
+#[test]
+fn explicit_subpass_attachment_bindings_validate_and_expand() {
+    let device = device();
+    let pass = device
+        .create_render_pass(RenderPassDesc {
+            color_attachments: vec![ColorAttachmentDesc {
+                format: TextureFormat::Rgba8Unorm,
+                sample_count: 1,
+                load_op: AttachmentLoadOp::Clear,
+                store_op: AttachmentStoreOp::Store,
+            }],
+            depth_stencil: None,
+            input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
+            subpass_count: 2,
+            subpass_dependencies: vec![SubpassDependencyDesc {
+                src_subpass: SubpassDependencyEndpoint::Subpass(0),
+                dst_subpass: SubpassDependencyEndpoint::Subpass(1),
+                src_stage: PipelineStage::RENDER_TARGET,
+                dst_stage: PipelineStage::FRAGMENT_SHADER,
+                src_access: AccessFlags::COLOR_ATTACHMENT_WRITE,
+                dst_access: AccessFlags::INPUT_ATTACHMENT_READ,
+                region: Some(SubpassDependencyRegion {
+                    attachment: 0,
+                    aspect: TextureAspect::Color,
+                }),
+            }],
+            subpass_attachments: vec![
+                resonate_rhi::SubpassAttachmentBindings {
+                    color_attachments: vec![0],
+                    depth_stencil: false,
+                    input_attachments: Vec::new(),
+                    resolve_attachments: false,
+                    preserve_attachments: Vec::new(),
+                },
+                resonate_rhi::SubpassAttachmentBindings {
+                    color_attachments: Vec::new(),
+                    depth_stencil: false,
+                    input_attachments: vec![0],
+                    resolve_attachments: false,
+                    preserve_attachments: Vec::new(),
+                },
+            ],
+        })
+        .unwrap();
+    let desc = device.render_pass_desc(pass).unwrap();
+    let first = desc.effective_subpass_bindings(0).unwrap();
+    assert_eq!(first.color_attachments, vec![0]);
+    assert!(first.input_attachments.is_empty());
+    let second = desc.effective_subpass_bindings(1).unwrap();
+    assert!(second.color_attachments.is_empty());
+    assert_eq!(second.input_attachments, vec![0]);
+    assert!(desc.effective_subpass_bindings(2).is_none());
+
+    let shared = render_pass(2, Vec::new());
+    let shared = device.create_render_pass(shared).unwrap();
+    let shared_desc = device.render_pass_desc(shared).unwrap();
+    assert_eq!(
+        shared_desc
+            .effective_subpass_bindings(1)
+            .unwrap()
+            .color_attachments,
+        vec![0]
+    );
+
+    let mismatched_binding_count = RenderPassDesc {
+        color_attachments: vec![ColorAttachmentDesc {
+            format: TextureFormat::Rgba8Unorm,
+            sample_count: 1,
+            load_op: AttachmentLoadOp::Clear,
+            store_op: AttachmentStoreOp::Store,
+        }],
+        depth_stencil: None,
+        input_attachments: Vec::new(),
+        resolve_attachments: Vec::new(),
+        subpass_count: 2,
+        subpass_dependencies: Vec::new(),
+        subpass_attachments: vec![resonate_rhi::SubpassAttachmentBindings {
+            color_attachments: vec![0],
+            depth_stencil: false,
+            input_attachments: Vec::new(),
+            resolve_attachments: false,
+            preserve_attachments: Vec::new(),
+        }],
+    };
+    assert!(matches!(
+        device.create_render_pass(mismatched_binding_count),
+        Err(RhiError::InvalidArgument(_))
+    ));
+
+    let feedback_binding = RenderPassDesc {
+        color_attachments: vec![ColorAttachmentDesc {
+            format: TextureFormat::Rgba8Unorm,
+            sample_count: 1,
+            load_op: AttachmentLoadOp::Clear,
+            store_op: AttachmentStoreOp::Store,
+        }],
+        depth_stencil: None,
+        input_attachments: Vec::new(),
+        resolve_attachments: Vec::new(),
+        subpass_count: 1,
+        subpass_dependencies: Vec::new(),
+        subpass_attachments: vec![resonate_rhi::SubpassAttachmentBindings {
+            color_attachments: vec![0],
+            depth_stencil: false,
+            input_attachments: vec![0],
+            resolve_attachments: false,
+            preserve_attachments: Vec::new(),
+        }],
+    };
+    assert!(matches!(
+        device.create_render_pass(feedback_binding),
+        Err(RhiError::InvalidArgument(_))
+    ));
+
+    let out_of_range_input = RenderPassDesc {
+        color_attachments: vec![ColorAttachmentDesc {
+            format: TextureFormat::Rgba8Unorm,
+            sample_count: 1,
+            load_op: AttachmentLoadOp::Clear,
+            store_op: AttachmentStoreOp::Store,
+        }],
+        depth_stencil: None,
+        input_attachments: Vec::new(),
+        resolve_attachments: Vec::new(),
+        subpass_count: 1,
+        subpass_dependencies: Vec::new(),
+        subpass_attachments: vec![resonate_rhi::SubpassAttachmentBindings {
+            color_attachments: Vec::new(),
+            depth_stencil: false,
+            input_attachments: vec![1],
+            resolve_attachments: false,
+            preserve_attachments: Vec::new(),
+        }],
+    };
+    assert!(matches!(
+        device.create_render_pass(out_of_range_input),
+        Err(RhiError::InvalidArgument(_))
+    ));
+
+    let depth_as_input = RenderPassDesc {
+        color_attachments: vec![ColorAttachmentDesc {
+            format: TextureFormat::Rgba8Unorm,
+            sample_count: 1,
+            load_op: AttachmentLoadOp::Clear,
+            store_op: AttachmentStoreOp::Store,
+        }],
+        depth_stencil: Some(resonate_rhi::DepthStencilAttachmentDesc {
+            format: TextureFormat::D32Float,
+            sample_count: 1,
+            load_op: AttachmentLoadOp::Clear,
+            store_op: AttachmentStoreOp::Store,
+            stencil_load_op: None,
+            stencil_store_op: None,
+            resolve_format: None,
+            depth_resolve_mode: resonate_rhi::DepthStencilResolveMode::SampleZero,
+            stencil_resolve_mode: resonate_rhi::DepthStencilResolveMode::SampleZero,
+        }),
+        input_attachments: Vec::new(),
+        resolve_attachments: Vec::new(),
+        subpass_count: 1,
+        subpass_dependencies: Vec::new(),
+        subpass_attachments: vec![resonate_rhi::SubpassAttachmentBindings {
+            color_attachments: vec![0],
+            depth_stencil: true,
+            input_attachments: vec![1],
+            resolve_attachments: false,
+            preserve_attachments: Vec::new(),
+        }],
+    };
+    assert!(matches!(
+        device.create_render_pass(depth_as_input),
+        Err(RhiError::InvalidArgument(_))
+    ));
+
+    let inactive_resolve = RenderPassDesc {
+        color_attachments: vec![ColorAttachmentDesc {
+            format: TextureFormat::Rgba8Unorm,
+            sample_count: 4,
+            load_op: AttachmentLoadOp::Clear,
+            store_op: AttachmentStoreOp::Store,
+        }],
+        depth_stencil: None,
+        input_attachments: Vec::new(),
+        resolve_attachments: vec![resonate_rhi::ResolveAttachmentDesc {
+            color_attachment: 0,
+            format: TextureFormat::Rgba8Unorm,
+        }],
+        subpass_count: 1,
+        subpass_dependencies: Vec::new(),
+        subpass_attachments: vec![resonate_rhi::SubpassAttachmentBindings {
+            color_attachments: vec![0],
+            depth_stencil: false,
+            input_attachments: Vec::new(),
+            resolve_attachments: false,
+            preserve_attachments: Vec::new(),
+        }],
+    };
+    assert!(matches!(
+        device.create_render_pass(inactive_resolve),
+        Err(RhiError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn explicit_subpass_preserve_attachments_cannot_overlap_references() {
+    let device = device();
+    let pass = RenderPassDesc {
+        color_attachments: vec![ColorAttachmentDesc {
+            format: TextureFormat::Rgba8Unorm,
+            sample_count: 1,
+            load_op: AttachmentLoadOp::Clear,
+            store_op: AttachmentStoreOp::Store,
+        }],
+        depth_stencil: None,
+        input_attachments: Vec::new(),
+        resolve_attachments: Vec::new(),
+        subpass_count: 1,
+        subpass_dependencies: Vec::new(),
+        subpass_attachments: vec![resonate_rhi::SubpassAttachmentBindings {
+            color_attachments: vec![0],
+            depth_stencil: false,
+            input_attachments: Vec::new(),
+            resolve_attachments: false,
+            preserve_attachments: vec![0],
+        }],
+    };
+    assert!(matches!(
+        device.create_render_pass(pass),
+        Err(RhiError::InvalidArgument(_))
+    ));
 }

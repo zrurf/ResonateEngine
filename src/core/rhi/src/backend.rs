@@ -11,18 +11,19 @@ use std::sync::{Arc, OnceLock};
 
 use crate::error::{BackendKind, RhiError};
 use crate::handles::{
-    BindingLayoutHandle, BindingSetHandle, BufferHandle, CommandListHandle, CommandPoolHandle,
-    ComputePipelineHandle, FenceHandle, FramebufferHandle, GraphicsPipelineHandle,
-    PipelineCacheHandle, PipelineLayoutHandle, QueryPoolHandle, QueueHandle, RenderPassHandle,
-    SamplerHandle, ShaderModuleHandle, SurfaceHandle, SwapchainHandle, TextureHandle,
-    TextureViewHandle,
+    AllocationHandle, BindingLayoutHandle, BindingSetHandle, BufferHandle, CommandListHandle,
+    CommandPoolHandle, ComputePipelineHandle, FenceHandle, FramebufferHandle,
+    GraphicsPipelineHandle, PipelineCacheHandle, PipelineLayoutHandle, QueryPoolHandle,
+    QueueHandle, RenderPassHandle, SamplerHandle, ShaderModuleHandle, SurfaceHandle,
+    SwapchainHandle, TextureHandle, TextureViewHandle,
 };
 use crate::pipeline::{
     BindingLayoutDesc, BindingSetWrite, ComputePipelineDesc, GraphicsPipelineDesc,
     PipelineCacheDesc, PipelineLayoutDesc, SamplerDesc, ShaderModuleDesc, ShaderStageFlags,
 };
 use crate::swapchain::{
-    AcquireResult, PresentResult, SurfaceCaps, SurfaceDesc, SwapchainDesc, SwapchainInfo,
+    AcquireResult, PresentResult, PresentWaitResult, SurfaceCaps, SurfaceDesc, SwapchainDesc,
+    SwapchainInfo,
 };
 use crate::sync::{Barrier, PipelineStage};
 use crate::types::{
@@ -61,9 +62,100 @@ pub trait BackendDevice: Send + Sync + std::fmt::Debug {
         Ok(None)
     }
 
+    /// Return allocator-wide block/allocation statistics when the backend
+    /// memory manager can report them.
+    fn memory_statistics(&self) -> Result<Option<crate::MemoryStatistics>, RhiError> {
+        Ok(None)
+    }
+
+    /// Return per-heap allocator statistics and budget estimates when the
+    /// backend memory manager can report them.
+    fn memory_heap_budgets(&self) -> Result<Option<Vec<crate::MemoryHeapBudget>>, RhiError> {
+        Ok(None)
+    }
+
+    /// Run backend memory defragmentation with the supplied limits.
+    fn defragment_memory(
+        &self,
+        _options: &crate::DefragmentationOptions,
+    ) -> Result<Option<crate::DefragmentationStats>, RhiError> {
+        Ok(None)
+    }
+
+    /// Drain queued backend or validation-layer diagnostics since the last call.
+    fn drain_diagnostics(&self) -> Vec<crate::RhiDiagnostic> {
+        Vec::new()
+    }
+
+    /// Create an explicit allocation described by `desc`.
+    fn create_allocation(
+        &self,
+        _handle: AllocationHandle,
+        _desc: &crate::AllocationDesc,
+    ) -> Result<(), RhiError> {
+        Err(RhiError::UnsupportedFeature {
+            feature: "backend explicit allocation",
+        })
+    }
+
+    fn destroy_allocation(&self, _handle: AllocationHandle) -> Result<(), RhiError> {
+        Ok(())
+    }
+
+    /// Map a host-visible explicit allocation range and return a pointer to
+    /// its first byte. The pointer stays valid until unmapped.
+    fn map_allocation(
+        &self,
+        _handle: AllocationHandle,
+        _offset: u64,
+        _size: u64,
+    ) -> Result<*mut u8, RhiError> {
+        Err(RhiError::UnsupportedFeature {
+            feature: "backend allocation mapping",
+        })
+    }
+
+    fn unmap_allocation(&self, _handle: AllocationHandle) -> Result<(), RhiError> {
+        Ok(())
+    }
+
+    fn flush_allocation_range(
+        &self,
+        _handle: AllocationHandle,
+        _offset: u64,
+        _size: u64,
+    ) -> Result<(), RhiError> {
+        Err(RhiError::UnsupportedFeature {
+            feature: "backend allocation flush",
+        })
+    }
+
+    fn invalidate_allocation_range(
+        &self,
+        _handle: AllocationHandle,
+        _offset: u64,
+        _size: u64,
+    ) -> Result<(), RhiError> {
+        Err(RhiError::UnsupportedFeature {
+            feature: "backend allocation invalidation",
+        })
+    }
+
     fn create_buffer(&self, _handle: BufferHandle, _desc: &BufferDesc) -> Result<(), RhiError> {
         Err(RhiError::UnsupportedFeature {
             feature: "backend buffer creation",
+        })
+    }
+
+    /// Create a buffer bound to a caller-owned explicit allocation.
+    fn create_buffer_with_allocation(
+        &self,
+        _handle: BufferHandle,
+        _desc: &BufferDesc,
+        _allocation: AllocationHandle,
+    ) -> Result<(), RhiError> {
+        Err(RhiError::UnsupportedFeature {
+            feature: "backend buffer creation with explicit allocation",
         })
     }
 
@@ -119,6 +211,18 @@ pub trait BackendDevice: Send + Sync + std::fmt::Debug {
     fn create_texture(&self, _handle: TextureHandle, _desc: &TextureDesc) -> Result<(), RhiError> {
         Err(RhiError::UnsupportedFeature {
             feature: "backend texture creation",
+        })
+    }
+
+    /// Create a texture bound to a caller-owned explicit allocation.
+    fn create_texture_with_allocation(
+        &self,
+        _handle: TextureHandle,
+        _desc: &TextureDesc,
+        _allocation: AllocationHandle,
+    ) -> Result<(), RhiError> {
+        Err(RhiError::UnsupportedFeature {
+            feature: "backend texture creation with explicit allocation",
         })
     }
 
@@ -226,6 +330,18 @@ pub trait BackendDevice: Send + Sync + std::fmt::Debug {
         _first: u32,
         _count: u32,
     ) -> Result<Option<Vec<Option<u64>>>, RhiError> {
+        Ok(None)
+    }
+
+    /// Read pipeline statistics query results, or return `None` to let the core
+    /// use its simulated results. Each value vector follows the flag order in
+    /// [`crate::PipelineStatisticFlags`] from lowest to highest bit.
+    fn query_pool_statistics_results(
+        &self,
+        _handle: QueryPoolHandle,
+        _first: u32,
+        _count: u32,
+    ) -> Result<Option<Vec<Option<Vec<u64>>>>, RhiError> {
         Ok(None)
     }
 
@@ -529,6 +645,39 @@ pub trait BackendDevice: Send + Sync + std::fmt::Debug {
         Ok(None)
     }
 
+    /// Present with optional present-id/fence synchronization metadata.
+    ///
+    /// Backends that do not implement the extended hook only accept the
+    /// default present path with no extra metadata.
+    fn present_with_info(
+        &self,
+        queue: QueueHandle,
+        swapchain: SwapchainHandle,
+        image_index: u32,
+        present_id: Option<u64>,
+        fence: Option<FenceHandle>,
+    ) -> Result<Option<PresentResult>, RhiError> {
+        if present_id.is_none() && fence.is_none() {
+            self.present(queue, swapchain, image_index)
+        } else {
+            Err(RhiError::UnsupportedFeature {
+                feature: "backend present synchronization",
+            })
+        }
+    }
+
+    /// Wait for a previously submitted present ID to complete.
+    fn wait_for_present(
+        &self,
+        _swapchain: SwapchainHandle,
+        _present_id: u64,
+        _timeout_ns: u64,
+    ) -> Result<Option<PresentWaitResult>, RhiError> {
+        Err(RhiError::UnsupportedFeature {
+            feature: "backend present wait",
+        })
+    }
+
     fn abandon_swapchain_image(&self, _swapchain: SwapchainHandle) -> Result<(), RhiError> {
         Ok(())
     }
@@ -620,6 +769,17 @@ pub trait BackendDevice: Send + Sync + std::fmt::Debug {
         _handle: PipelineCacheHandle,
     ) -> Result<Option<Vec<u8>>, RhiError> {
         Ok(None)
+    }
+
+    /// Merge native pipeline caches into `target`.
+    fn merge_pipeline_caches(
+        &self,
+        _target: PipelineCacheHandle,
+        _sources: &[PipelineCacheHandle],
+    ) -> Result<(), RhiError> {
+        Err(RhiError::UnsupportedFeature {
+            feature: "backend pipeline cache merge",
+        })
     }
 
     fn create_graphics_pipeline(

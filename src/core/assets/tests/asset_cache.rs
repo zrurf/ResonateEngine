@@ -6,6 +6,15 @@ use resonate_assets::{
 };
 
 fn loaded(id: u64, mount: u64, bytes: &[u8]) -> Arc<LoadedAsset> {
+    loaded_generation(id, mount, 1, bytes)
+}
+
+fn loaded_generation(
+    id: u64,
+    mount: u64,
+    catalog_generation: u64,
+    bytes: &[u8],
+) -> Arc<LoadedAsset> {
     Arc::new(LoadedAsset {
         record: AssetRecord {
             id: AssetId(id),
@@ -17,7 +26,7 @@ fn loaded(id: u64, mount: u64, bytes: &[u8]) -> Arc<LoadedAsset> {
         },
         bytes: bytes.to_vec(),
         mount_id: MountId(mount),
-        catalog_generation: 1,
+        catalog_generation,
     })
 }
 
@@ -166,4 +175,75 @@ fn cached_store_loads_reuse_allocation_and_replace_generation() {
     let removed = cache.invalidate_mount(mount);
     assert_eq!(removed.len(), 2);
     assert!(cache.is_empty());
+}
+
+#[test]
+fn generation_invalidation_prunes_exact_and_superseded_entries() {
+    let cache = AssetCache::new(64);
+    let key_g = |id, mount, generation| AssetCacheKey::new(MountId(mount), generation, AssetId(id));
+    cache.insert(key_g(1, 1, 1), loaded_generation(1, 1, 1, b"old"));
+    cache.insert(key_g(1, 1, 2), loaded_generation(1, 1, 2, b"new"));
+    cache.insert(key_g(2, 1, 3), loaded_generation(2, 1, 3, b"newer"));
+    cache.insert(key_g(1, 2, 1), loaded_generation(1, 2, 1, b"other-mount"));
+    assert!(cache.pin(&key_g(2, 1, 3)));
+
+    let removed = cache.invalidate_generation(MountId(1), 1);
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].record.id, AssetId(1));
+    assert!(cache.contains(&key_g(1, 1, 2)));
+    assert!(cache.contains(&key_g(2, 1, 3)));
+    assert!(cache.contains(&key_g(1, 2, 1)));
+
+    let removed = cache.invalidate_other_generations(MountId(1), 2);
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].record.id, AssetId(2));
+    assert!(!cache.contains(&key_g(2, 1, 3)));
+    assert_eq!(cache.pinned_bytes(), 0);
+    assert!(cache.contains(&key_g(1, 1, 2)));
+    assert!(cache.contains(&key_g(1, 2, 1)));
+    assert_eq!(cache.used_bytes(), 3 + 11);
+}
+
+#[test]
+fn content_store_catalog_replacement_can_prune_old_cache_generations() {
+    let v1 = b"version-1";
+    let v2 = b"version-2";
+    let h1 = ContentHash::hash(v1);
+    let h2 = ContentHash::hash(v2);
+    let record1 = AssetRecord {
+        id: AssetId(1),
+        kind: 1,
+        format_version: 1,
+        chunks: vec![h1],
+        size_hint: v1.len() as u64,
+        dependencies: Vec::new(),
+    };
+    let record2 = AssetRecord {
+        chunks: vec![h2],
+        ..record1.clone()
+    };
+    let volume = memory_volume(&[(v1, h1), (v2, h2)]);
+    let mut catalog1 = AssetCatalog::new(1);
+    catalog1.insert(record1);
+    let mut catalog2 = AssetCatalog::new(2);
+    catalog2.insert(record2);
+    let mut store = ContentStore::new();
+    let mount = store
+        .mount(Arc::new(volume), Arc::new(catalog1), 0)
+        .unwrap();
+    let cache = AssetCache::new(64);
+    let first = store.load_asset_cached(&cache, AssetId(1)).unwrap();
+    assert_eq!(first.catalog_generation, 1);
+
+    let previous = store
+        .replace_catalog_pruning_cache(mount, Arc::new(catalog2), &cache)
+        .unwrap()
+        .unwrap();
+    assert_eq!(previous.generation(), 1);
+    assert!(cache.is_empty());
+
+    let second = store.load_asset_cached(&cache, AssetId(1)).unwrap();
+    assert_eq!(second.catalog_generation, 2);
+    assert_eq!(cache.len(), 1);
+    assert!(cache.contains(&AssetCacheKey::for_loaded(&second)));
 }

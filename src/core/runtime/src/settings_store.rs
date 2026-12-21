@@ -4,7 +4,9 @@ use resonate_platform::{PlatformError, StorageLocation, StorageManager, StorageR
 
 use thiserror::Error;
 
-use crate::settings::{SettingError, SettingLayer, SettingsApplyReport, SettingsRegistry};
+use crate::settings::{
+    SettingError, SettingLayer, SettingScope, SettingsApplyReport, SettingsRegistry,
+};
 use crate::settings_migration::{SettingsDocument, SettingsMigrationError, SettingsMigrator};
 
 /// Errors from loading, saving, migrating, or applying persisted settings.
@@ -103,6 +105,21 @@ impl SettingsStore {
             format!("{json}\n").as_bytes(),
         )?;
         Ok(path)
+    }
+
+    /// Export one registry layer and save it, optionally restricted to one scope.
+    pub fn save_layer(
+        &self,
+        registry: &SettingsRegistry,
+        layer: SettingLayer,
+        version: u32,
+        scope: Option<SettingScope>,
+    ) -> Result<std::path::PathBuf, SettingsStoreError> {
+        let document = match scope {
+            Some(scope) => registry.export_document_for_scope(version, layer, scope),
+            None => registry.export_document(version, layer),
+        };
+        self.save(&document)
     }
 
     /// Load, migrate, validate, and apply a persisted settings file into `layer`.

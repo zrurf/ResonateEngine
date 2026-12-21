@@ -1,8 +1,9 @@
 use resonate_rhi::{
     AccessFlags, AcquireResult, AlphaMode, Barrier, BarrierFlags, ColorSpace, CommandPoolDesc,
-    Device, DeviceDesc, Instance, MemoryKind, PipelineStage, PresentMode, PresentResult, QueueKind,
-    RhiError, SubresourceRange, SurfaceDesc, SurfaceHandle, SwapchainDesc, TextureAspect,
-    TextureBarrier, TextureFormat, TextureLayout, TextureUsage, TextureViewDesc, TextureViewType,
+    Device, DeviceDesc, Instance, MemoryKind, PipelineStage, PresentInfo, PresentMode,
+    PresentResult, QueueKind, RhiError, SubresourceRange, SurfaceDesc, SurfaceHandle,
+    SwapchainDesc, TextureAspect, TextureBarrier, TextureFormat, TextureLayout, TextureUsage,
+    TextureViewDesc, TextureViewType,
 };
 
 fn make_device() -> Device {
@@ -40,6 +41,13 @@ fn surface_and_swapchain_validate_requested_config_and_fall_back() {
     assert!(caps.formats.contains(&TextureFormat::Bgra8UnormSrgb));
     assert!(!caps.formats.contains(&TextureFormat::Rgba16Float));
     assert_eq!(caps.present_modes, vec![PresentMode::Fifo]);
+    assert_eq!(caps.alpha_modes, vec![AlphaMode::Opaque]);
+    assert!(
+        caps.supported_usage
+            .contains(TextureUsage::COLOR_ATTACHMENT)
+    );
+    assert!(caps.supported_usage.contains(TextureUsage::PRESENT));
+    assert!(!caps.supported_usage.contains(TextureUsage::STORAGE));
     assert_eq!((caps.min_image_count, caps.max_image_count), (2, 3));
     assert!(!caps.supports_hdr);
     assert!(!caps.supports_tearing);
@@ -58,7 +66,7 @@ fn surface_and_swapchain_validate_requested_config_and_fall_back() {
     assert_eq!(info.color_space, ColorSpace::SrgbNonLinear);
     assert_eq!(info.image_count, 2);
     assert_eq!(info.present_mode, PresentMode::Fifo);
-    assert_eq!(info.alpha_mode, AlphaMode::Premultiplied);
+    assert_eq!(info.alpha_mode, AlphaMode::Opaque);
     assert!(!info.tearing_supported);
     assert!(!info.hdr_supported);
     assert!(info.fallback_applied);
@@ -92,6 +100,12 @@ fn surface_and_swapchain_validate_requested_config_and_fall_back() {
     assert!(matches!(
         device.create_swapchain(SwapchainDesc::new(surface).with_usage(TextureUsage::PRESENT)),
         Err(RhiError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        device.create_swapchain(SwapchainDesc::new(surface).with_usage(
+            TextureUsage::COLOR_ATTACHMENT | TextureUsage::PRESENT | TextureUsage::STORAGE
+        )),
+        Err(RhiError::UnsupportedSwapchainUsage(_))
     ));
     assert_eq!(
         device.destroy_surface(surface),
@@ -503,4 +517,77 @@ fn submission_presentation_sync_validates_swapchain_and_queue() {
     device.destroy_command_pool(graphics_pool).unwrap();
     device.destroy_swapchain(swapchain).unwrap();
     device.destroy_surface(surface).unwrap();
+}
+
+#[test]
+fn inherit_alpha_mode_roundtrips_and_falls_back_on_null_backend() {
+    let device = make_device();
+    let surface = device
+        .create_surface(SurfaceDesc::new(0x1000, 320, 180))
+        .unwrap();
+    let swapchain = device
+        .create_swapchain(SwapchainDesc::new(surface).with_alpha_mode(AlphaMode::Inherit))
+        .unwrap();
+    let info = device.swapchain_info(swapchain).unwrap();
+    assert_eq!(info.alpha_mode, AlphaMode::Opaque);
+    assert!(info.fallback_applied);
+    device.destroy_swapchain(swapchain).unwrap();
+    device.destroy_surface(surface).unwrap();
+}
+
+#[test]
+fn present_metadata_and_wait_require_backend_capabilities() {
+    let device = make_device();
+    let surface = device
+        .create_surface(SurfaceDesc::new(0x3000, 320, 200))
+        .unwrap();
+    let swapchain = device
+        .create_swapchain(SwapchainDesc::new(surface))
+        .unwrap();
+    let queue = device.create_queue(QueueKind::Graphics).unwrap();
+    let fence = device.create_fence().unwrap();
+    device.acquire_next_image(swapchain).unwrap();
+
+    assert!(matches!(
+        device.present_with_info(
+            queue,
+            swapchain,
+            0,
+            PresentInfo {
+                present_id: Some(1),
+                fence: None,
+            }
+        ),
+        Err(RhiError::UnsupportedFeature {
+            feature: "swapchain present id"
+        })
+    ));
+    assert!(matches!(
+        device.present_with_info(
+            queue,
+            swapchain,
+            0,
+            PresentInfo {
+                present_id: None,
+                fence: Some(fence),
+            }
+        ),
+        Err(RhiError::UnsupportedFeature {
+            feature: "swapchain present fence"
+        })
+    ));
+    assert!(matches!(
+        device.wait_for_present(swapchain, 1, 0),
+        Err(RhiError::UnsupportedFeature {
+            feature: "swapchain present wait"
+        })
+    ));
+    assert_eq!(
+        device.present_with_info(queue, swapchain, 0, PresentInfo::default()),
+        Ok(PresentResult::Presented)
+    );
+    device.destroy_fence(fence).unwrap();
+    device.destroy_swapchain(swapchain).unwrap();
+    device.destroy_surface(surface).unwrap();
+    device.destroy_queue(queue).unwrap();
 }

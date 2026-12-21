@@ -133,6 +133,9 @@ pub struct BindingDesc {
     pub count: u32,
     /// Dynamic offset binding (buffer bindings with a single descriptor only).
     pub dynamic_offset: bool,
+    /// Descriptor array entries may remain unbound (requires bindless/descriptor
+    /// indexing support; used for sparse bindless tables).
+    pub partially_bound: bool,
 }
 
 impl BindingDesc {
@@ -149,6 +152,7 @@ impl BindingDesc {
             stages,
             count: 1,
             dynamic_offset: false,
+            partially_bound: false,
         }
     }
 
@@ -159,6 +163,11 @@ impl BindingDesc {
 
     pub const fn with_dynamic_offset(mut self, dynamic_offset: bool) -> Self {
         self.dynamic_offset = dynamic_offset;
+        self
+    }
+
+    pub const fn with_partially_bound(mut self, partially_bound: bool) -> Self {
+        self.partially_bound = partially_bound;
         self
     }
 }
@@ -712,43 +721,48 @@ impl Device {
         desc: ShaderModuleDesc,
     ) -> Result<ShaderModuleHandle, RhiError> {
         validate_shader_module_desc(&self.caps(), &desc)?;
-        let mut state = self.lock_state();
-        let handle = state
-            .shader_modules
-            .insert(ShaderModuleResource { desc: desc.clone() });
+        let handle = {
+            let mut state = self.lock_state();
+            state
+                .shader_modules
+                .insert(ShaderModuleResource { desc: desc.clone() })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_shader_module(handle, &desc)
         {
-            state.shader_modules.remove(handle);
+            self.lock_state().shader_modules.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_shader_module(&self, handle: ShaderModuleHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state.graphics_pipelines.values().any(|pipeline| {
-            pipeline.desc.vertex_shader == handle || pipeline.desc.fragment_shader == Some(handle)
-        }) || state
-            .compute_pipelines
-            .values()
-            .any(|pipeline| pipeline.desc.shader == handle)
+        let resource = {
+            let mut state = self.lock_state();
+            if state.graphics_pipelines.values().any(|pipeline| {
+                pipeline.desc.vertex_shader == handle
+                    || pipeline.desc.fragment_shader == Some(handle)
+            }) || state
+                .compute_pipelines
+                .values()
+                .any(|pipeline| pipeline.desc.shader == handle)
+            {
+                return Err(RhiError::ResourceInUse(
+                    "shader module is still referenced by a pipeline",
+                ));
+            }
+            state
+                .shader_modules
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("shader module"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_shader_module(handle)
         {
-            return Err(RhiError::ResourceInUse(
-                "shader module is still referenced by a pipeline",
-            ));
+            self.lock_state().shader_modules.restore(handle, resource);
+            return Err(error);
         }
-        if state.shader_modules.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("shader module"));
-        }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_shader_module(handle)?;
-        }
-        state
-            .shader_modules
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("shader module"))
+        Ok(())
     }
 
     pub fn shader_module_desc(
@@ -765,41 +779,50 @@ impl Device {
 
     pub fn create_sampler(&self, desc: SamplerDesc) -> Result<SamplerHandle, RhiError> {
         validate_sampler_desc(&desc)?;
-        let mut state = self.lock_state();
-        let handle = state
-            .samplers
-            .insert(SamplerResource { desc: desc.clone() });
+        if desc.max_anisotropy > 1 && !self.caps().features.sampler_anisotropy {
+            return Err(RhiError::UnsupportedFeature {
+                feature: "sampler anisotropy",
+            });
+        }
+        let handle = {
+            let mut state = self.lock_state();
+            state
+                .samplers
+                .insert(SamplerResource { desc: desc.clone() })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_sampler(handle, &desc)
         {
-            state.samplers.remove(handle);
+            self.lock_state().samplers.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_sampler(&self, handle: SamplerHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state.binding_sets.values().any(|set| {
-            set.writes
-                .values()
-                .any(|resource| resource.references_sampler(handle))
-        }) {
-            return Err(RhiError::ResourceInUse(
-                "sampler is still referenced by a binding set",
-            ));
+        let resource = {
+            let mut state = self.lock_state();
+            if state.binding_sets.values().any(|set| {
+                set.writes
+                    .values()
+                    .any(|resource| resource.references_sampler(handle))
+            }) {
+                return Err(RhiError::ResourceInUse(
+                    "sampler is still referenced by a binding set",
+                ));
+            }
+            state
+                .samplers
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("sampler"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_sampler(handle)
+        {
+            self.lock_state().samplers.restore(handle, resource);
+            return Err(error);
         }
-        if state.samplers.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("sampler"));
-        }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_sampler(handle)?;
-        }
-        state
-            .samplers
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("sampler"))
+        Ok(())
     }
 
     pub fn sampler_desc(&self, handle: SamplerHandle) -> Result<SamplerDesc, RhiError> {
@@ -816,42 +839,46 @@ impl Device {
         desc: BindingLayoutDesc,
     ) -> Result<BindingLayoutHandle, RhiError> {
         validate_binding_layout_desc(&self.caps(), &desc)?;
-        let mut state = self.lock_state();
-        let handle = state
-            .binding_layouts
-            .insert(BindingLayoutResource { desc: desc.clone() });
+        let handle = {
+            let mut state = self.lock_state();
+            state
+                .binding_layouts
+                .insert(BindingLayoutResource { desc: desc.clone() })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_binding_layout(handle, &desc)
         {
-            state.binding_layouts.remove(handle);
+            self.lock_state().binding_layouts.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_binding_layout(&self, handle: BindingLayoutHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state
-            .pipeline_layouts
-            .values()
-            .any(|layout| layout.desc.binding_layout == handle)
-            || state.binding_sets.values().any(|set| set.layout == handle)
+        let resource = {
+            let mut state = self.lock_state();
+            if state
+                .pipeline_layouts
+                .values()
+                .any(|layout| layout.desc.binding_layout == handle)
+                || state.binding_sets.values().any(|set| set.layout == handle)
+            {
+                return Err(RhiError::ResourceInUse(
+                    "binding layout is still referenced by a pipeline layout or binding set",
+                ));
+            }
+            state
+                .binding_layouts
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("binding layout"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_binding_layout(handle)
         {
-            return Err(RhiError::ResourceInUse(
-                "binding layout is still referenced by a pipeline layout or binding set",
-            ));
+            self.lock_state().binding_layouts.restore(handle, resource);
+            return Err(error);
         }
-        if state.binding_layouts.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("binding layout"));
-        }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_binding_layout(handle)?;
-        }
-        state
-            .binding_layouts
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("binding layout"))
+        Ok(())
     }
 
     pub fn binding_layout_desc(
@@ -871,46 +898,50 @@ impl Device {
         desc: PipelineLayoutDesc,
     ) -> Result<PipelineLayoutHandle, RhiError> {
         let caps = self.caps();
-        let mut state = self.lock_state();
-        validate_pipeline_layout_desc(&caps, &state, &desc)?;
-        let handle = state
-            .pipeline_layouts
-            .insert(PipelineLayoutResource { desc: desc.clone() });
+        let handle = {
+            let mut state = self.lock_state();
+            validate_pipeline_layout_desc(&caps, &state, &desc)?;
+            state
+                .pipeline_layouts
+                .insert(PipelineLayoutResource { desc: desc.clone() })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_pipeline_layout(handle, &desc)
         {
-            state.pipeline_layouts.remove(handle);
+            self.lock_state().pipeline_layouts.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_pipeline_layout(&self, handle: PipelineLayoutHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state
-            .graphics_pipelines
-            .values()
-            .any(|pipeline| pipeline.desc.layout == handle)
-            || state
-                .compute_pipelines
+        let resource = {
+            let mut state = self.lock_state();
+            if state
+                .graphics_pipelines
                 .values()
                 .any(|pipeline| pipeline.desc.layout == handle)
+                || state
+                    .compute_pipelines
+                    .values()
+                    .any(|pipeline| pipeline.desc.layout == handle)
+            {
+                return Err(RhiError::ResourceInUse(
+                    "pipeline layout is still referenced by a pipeline",
+                ));
+            }
+            state
+                .pipeline_layouts
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("pipeline layout"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_pipeline_layout(handle)
         {
-            return Err(RhiError::ResourceInUse(
-                "pipeline layout is still referenced by a pipeline",
-            ));
+            self.lock_state().pipeline_layouts.restore(handle, resource);
+            return Err(error);
         }
-        if state.pipeline_layouts.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("pipeline layout"));
-        }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_pipeline_layout(handle)?;
-        }
-        state
-            .pipeline_layouts
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("pipeline layout"))
+        Ok(())
     }
 
     pub fn pipeline_layout_desc(
@@ -929,46 +960,50 @@ impl Device {
         &self,
         layout: BindingLayoutHandle,
     ) -> Result<BindingSetHandle, RhiError> {
-        let mut state = self.lock_state();
-        if state.binding_layouts.get(layout).is_none() {
-            return Err(RhiError::InvalidHandle("binding layout"));
-        }
-        let handle = state.binding_sets.insert(BindingSetResource {
-            layout,
-            writes: BTreeMap::new(),
-        });
+        let handle = {
+            let mut state = self.lock_state();
+            if state.binding_layouts.get(layout).is_none() {
+                return Err(RhiError::InvalidHandle("binding layout"));
+            }
+            state.binding_sets.insert(BindingSetResource {
+                layout,
+                writes: BTreeMap::new(),
+            })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_binding_set(handle, layout)
         {
-            state.binding_sets.remove(handle);
+            self.lock_state().binding_sets.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_binding_set(&self, handle: BindingSetHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state.binding_sets.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("binding set"));
-        }
-        if self.validation_enabled()
-            && binding_set_in_use(&state, handle, self.backend_device.is_some())
+        let resource = {
+            let mut state = self.lock_state();
+            if state.binding_sets.get(handle).is_none() {
+                return Err(RhiError::InvalidHandle("binding set"));
+            }
+            if self.validation_enabled()
+                && binding_set_in_use(&state, handle, self.backend_device.is_some())
+            {
+                return Err(RhiError::ResourceInUse(
+                    "binding set is referenced by a recording or executable command list",
+                ));
+            }
+            state
+                .binding_sets
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("binding set"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_binding_set(handle)
         {
-            return Err(RhiError::ResourceInUse(
-                "binding set is referenced by a recording or executable command list",
-            ));
+            self.lock_state().binding_sets.restore(handle, resource);
+            return Err(error);
         }
-        if state.binding_sets.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("binding set"));
-        }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_binding_set(handle)?;
-        }
-        state
-            .binding_sets
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("binding set"))
+        Ok(())
     }
 
     pub fn binding_set_layout(
@@ -1011,7 +1046,7 @@ impl Device {
         handle: BindingSetHandle,
         writes: &[BindingSetWrite],
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let layout = state
             .binding_sets
             .get(handle)
@@ -1044,9 +1079,11 @@ impl Device {
             validate_binding_set_write(&caps, &state, &layout_desc, write)?;
             validated.push(*write);
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.update_binding_set(handle, &validated)?;
         }
+        let mut state = self.lock_state();
         let set = state
             .binding_sets
             .get_mut(handle)
@@ -1064,45 +1101,49 @@ impl Device {
         &self,
         desc: PipelineCacheDesc,
     ) -> Result<PipelineCacheHandle, RhiError> {
-        let mut state = self.lock_state();
-        let handle = state
-            .pipeline_caches
-            .insert(PipelineCacheResource { desc: desc.clone() });
+        let handle = {
+            let mut state = self.lock_state();
+            state
+                .pipeline_caches
+                .insert(PipelineCacheResource { desc: desc.clone() })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_pipeline_cache(handle, &desc)
         {
-            state.pipeline_caches.remove(handle);
+            self.lock_state().pipeline_caches.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_pipeline_cache(&self, handle: PipelineCacheHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state.pipeline_caches.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("pipeline cache"));
-        }
-        if state
-            .graphics_pipelines
-            .values()
-            .any(|pipeline| pipeline.desc.pipeline_cache == Some(handle))
-            || state
-                .compute_pipelines
+        let resource = {
+            let mut state = self.lock_state();
+            if state
+                .graphics_pipelines
                 .values()
                 .any(|pipeline| pipeline.desc.pipeline_cache == Some(handle))
+                || state
+                    .compute_pipelines
+                    .values()
+                    .any(|pipeline| pipeline.desc.pipeline_cache == Some(handle))
+            {
+                return Err(RhiError::ResourceInUse(
+                    "pipeline cache is still referenced by a pipeline",
+                ));
+            }
+            state
+                .pipeline_caches
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("pipeline cache"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_pipeline_cache(handle)
         {
-            return Err(RhiError::ResourceInUse(
-                "pipeline cache is still referenced by a pipeline",
-            ));
+            self.lock_state().pipeline_caches.restore(handle, resource);
+            return Err(error);
         }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_pipeline_cache(handle)?;
-        }
-        state
-            .pipeline_caches
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("pipeline cache"))
+        Ok(())
     }
 
     pub fn pipeline_cache_desc(
@@ -1118,17 +1159,62 @@ impl Device {
     }
 
     pub fn pipeline_cache_data(&self, handle: PipelineCacheHandle) -> Result<Vec<u8>, RhiError> {
-        let state = self.lock_state();
-        let cache = state
-            .pipeline_caches
-            .get(handle)
-            .ok_or(RhiError::InvalidHandle("pipeline cache"))?;
+        let fallback = {
+            let state = self.lock_state();
+            state
+                .pipeline_caches
+                .get(handle)
+                .ok_or(RhiError::InvalidHandle("pipeline cache"))?
+                .desc
+                .initial_data
+                .clone()
+        };
         if let Some(backend) = &self.backend_device
             && let Some(data) = backend.pipeline_cache_data(handle)?
         {
             return Ok(data);
         }
-        Ok(cache.desc.initial_data.clone())
+        Ok(fallback)
+    }
+
+    /// Merge one or more native pipeline caches into `target`. Source caches
+    /// remain valid and can be reused or destroyed independently afterwards.
+    pub fn merge_pipeline_caches(
+        &self,
+        target: PipelineCacheHandle,
+        sources: &[PipelineCacheHandle],
+    ) -> Result<(), RhiError> {
+        {
+            let state = self.lock_state();
+            state
+                .pipeline_caches
+                .get(target)
+                .ok_or(RhiError::InvalidHandle("pipeline cache"))?;
+            let mut seen = BTreeSet::new();
+            for &source in sources {
+                if source == target {
+                    return Err(RhiError::InvalidArgument(
+                        "pipeline cache cannot be merged into itself".to_string(),
+                    ));
+                }
+                if !seen.insert(source) {
+                    return Err(RhiError::InvalidArgument(
+                        "pipeline cache merge sources must be unique".to_string(),
+                    ));
+                }
+                state
+                    .pipeline_caches
+                    .get(source)
+                    .ok_or(RhiError::InvalidHandle("pipeline cache"))?;
+            }
+        }
+        if sources.is_empty() {
+            return Ok(());
+        }
+        if let Some(backend) = &self.backend_device {
+            backend.merge_pipeline_caches(target, sources)?;
+        }
+        Ok(())
     }
 
     pub fn create_graphics_pipeline(
@@ -1136,15 +1222,17 @@ impl Device {
         desc: GraphicsPipelineDesc,
     ) -> Result<GraphicsPipelineHandle, RhiError> {
         let caps = self.caps();
-        let mut state = self.lock_state();
-        validate_graphics_pipeline_desc(&caps, &state, &desc)?;
-        let handle = state
-            .graphics_pipelines
-            .insert(GraphicsPipelineResource { desc: desc.clone() });
+        let handle = {
+            let mut state = self.lock_state();
+            validate_graphics_pipeline_desc(&caps, &state, &desc)?;
+            state
+                .graphics_pipelines
+                .insert(GraphicsPipelineResource { desc: desc.clone() })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_graphics_pipeline(handle, &desc)
         {
-            state.graphics_pipelines.remove(handle);
+            self.lock_state().graphics_pipelines.remove(handle);
             return Err(error);
         }
         Ok(handle)
@@ -1154,18 +1242,22 @@ impl Device {
         &self,
         handle: GraphicsPipelineHandle,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state.graphics_pipelines.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("graphics pipeline"));
+        let resource = {
+            let mut state = self.lock_state();
+            state
+                .graphics_pipelines
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("graphics pipeline"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_graphics_pipeline(handle)
+        {
+            self.lock_state()
+                .graphics_pipelines
+                .restore(handle, resource);
+            return Err(error);
         }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_graphics_pipeline(handle)?;
-        }
-        state
-            .graphics_pipelines
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("graphics pipeline"))
+        Ok(())
     }
 
     pub fn graphics_pipeline_desc(
@@ -1184,33 +1276,39 @@ impl Device {
         &self,
         desc: ComputePipelineDesc,
     ) -> Result<ComputePipelineHandle, RhiError> {
-        let mut state = self.lock_state();
-        validate_compute_pipeline_desc(&state, &desc)?;
-        let handle = state
-            .compute_pipelines
-            .insert(ComputePipelineResource { desc: desc.clone() });
+        let handle = {
+            let mut state = self.lock_state();
+            validate_compute_pipeline_desc(&state, &desc)?;
+            state
+                .compute_pipelines
+                .insert(ComputePipelineResource { desc: desc.clone() })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_compute_pipeline(handle, &desc)
         {
-            state.compute_pipelines.remove(handle);
+            self.lock_state().compute_pipelines.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_compute_pipeline(&self, handle: ComputePipelineHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state.compute_pipelines.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("compute pipeline"));
+        let resource = {
+            let mut state = self.lock_state();
+            state
+                .compute_pipelines
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("compute pipeline"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_compute_pipeline(handle)
+        {
+            self.lock_state()
+                .compute_pipelines
+                .restore(handle, resource);
+            return Err(error);
         }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_compute_pipeline(handle)?;
-        }
-        state
-            .compute_pipelines
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("compute pipeline"))
+        Ok(())
     }
 
     pub fn compute_pipeline_desc(
@@ -1327,6 +1425,30 @@ fn validate_binding_layout_desc(
                 return Err(RhiError::InvalidArgument(
                     "dynamic offsets are only valid for uniform or storage buffers".to_string(),
                 ));
+            }
+        }
+        if binding.partially_bound {
+            if !caps.features.bindless {
+                return Err(RhiError::UnsupportedFeature {
+                    feature: "partially bound descriptor arrays",
+                });
+            }
+            if binding.dynamic_offset {
+                return Err(RhiError::InvalidArgument(
+                    "partially bound bindings cannot use dynamic offsets".to_string(),
+                ));
+            }
+            let capacity = caps.bindless.capacity_for(binding.kind);
+            if capacity == 0 {
+                return Err(RhiError::UnsupportedFeature {
+                    feature: "bindless descriptor arrays for this binding type",
+                });
+            }
+            if binding.count > capacity {
+                return Err(RhiError::InvalidArgument(format!(
+                    "partially bound binding ({}, {}) count {} exceeds device bindless capacity {} for {:?}",
+                    binding.group, binding.binding, binding.count, capacity, binding.kind
+                )));
             }
         }
         if binding.kind == BindingType::InputAttachment
@@ -1506,9 +1628,19 @@ fn validate_binding_set_write(
                     "input attachment texture is missing INPUT_ATTACHMENT usage".to_string(),
                 ));
             }
-            if view_desc.aspect != TextureAspect::Color || format.is_depth_stencil() {
+            if format.is_depth_stencil() {
+                if matches!(
+                    view_desc.aspect,
+                    TextureAspect::Color | TextureAspect::Stencil
+                ) {
+                    return Err(RhiError::InvalidArgument(
+                        "input attachment depth views must select the depth or combined aspect"
+                            .to_string(),
+                    ));
+                }
+            } else if view_desc.aspect != TextureAspect::Color {
                 return Err(RhiError::InvalidArgument(
-                    "input attachment views must select a color aspect with a color format"
+                    "input attachment views must select the color aspect with a color format"
                         .to_string(),
                 ));
             }

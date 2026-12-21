@@ -78,6 +78,10 @@ impl VulkanLibrary {
         )))
     }
 
+    pub(crate) fn get_instance_proc_addr(&self) -> PFN_vkGetInstanceProcAddr {
+        self.get_instance_proc_addr
+    }
+
     pub(crate) fn loader_version(&self) -> u32 {
         let Some(raw) = self.global_raw(c"vkEnumerateInstanceVersion") else {
             return crate::ffi::VK_API_VERSION_1_0;

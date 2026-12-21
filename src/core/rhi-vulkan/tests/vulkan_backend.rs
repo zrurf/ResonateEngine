@@ -222,21 +222,30 @@ fn vulkan_instance_enumerates_adapters_and_creates_device_with_queues() {
 
     let sampler = device.create_sampler(SamplerDesc::default()).unwrap();
     assert!(vulkan.raw_sampler(sampler).is_some());
-    let custom_sampler = device
-        .create_sampler(SamplerDesc {
-            max_anisotropy: 4,
-            compare: Some(CompareOp::LessOrEqual),
-            address_u: AddressMode::ClampToBorder,
-            border_color: BorderColor::OpaqueWhite,
-            lod_max_clamp: 8.0,
-            ..SamplerDesc::default()
-        })
-        .unwrap();
-    assert!(vulkan.raw_sampler(custom_sampler).is_some());
+    let anisotropy_supported = instance.adapters()[0].caps.features.sampler_anisotropy;
+    let custom_sampler_result = device.create_sampler(SamplerDesc {
+        max_anisotropy: 4,
+        compare: Some(CompareOp::LessOrEqual),
+        address_u: AddressMode::ClampToBorder,
+        border_color: BorderColor::OpaqueWhite,
+        lod_max_clamp: 8.0,
+        ..SamplerDesc::default()
+    });
+    if anisotropy_supported {
+        let custom_sampler = custom_sampler_result.unwrap();
+        assert!(vulkan.raw_sampler(custom_sampler).is_some());
+        device.destroy_sampler(custom_sampler).unwrap();
+        assert!(vulkan.raw_sampler(custom_sampler).is_none());
+    } else {
+        assert!(matches!(
+            custom_sampler_result,
+            Err(RhiError::UnsupportedFeature {
+                feature: "sampler anisotropy"
+            })
+        ));
+    }
     device.destroy_sampler(sampler).unwrap();
     assert!(vulkan.raw_sampler(sampler).is_none());
-    device.destroy_sampler(custom_sampler).unwrap();
-    assert!(vulkan.raw_sampler(custom_sampler).is_none());
 
     let pool = device
         .create_command_pool(CommandPoolDesc {
@@ -487,6 +496,7 @@ fn vulkan_instance_enumerates_adapters_and_creates_device_with_queues() {
             }],
             depth_stencil: None,
             input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
             subpass_count: 2,
             subpass_dependencies: vec![SubpassDependencyDesc {
                 src_subpass: SubpassDependencyEndpoint::Subpass(0),
@@ -500,6 +510,7 @@ fn vulkan_instance_enumerates_adapters_and_creates_device_with_queues() {
                     aspect: TextureAspect::Color,
                 }),
             }],
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
     let framebuffer = device

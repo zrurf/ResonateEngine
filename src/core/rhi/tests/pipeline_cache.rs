@@ -66,8 +66,10 @@ fn pipeline_cache_contract_tracks_data_and_references() {
             }],
             depth_stencil: None,
             input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
             subpass_count: 1,
             subpass_dependencies: Vec::new(),
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
 
@@ -146,4 +148,41 @@ fn pipeline_cache_contract_tracks_data_and_references() {
         .unwrap();
     assert!(device.pipeline_cache_data(empty_cache).unwrap().is_empty());
     device.destroy_pipeline_cache(empty_cache).unwrap();
+}
+
+#[test]
+fn pipeline_cache_merge_validates_handles_and_keeps_target_data() {
+    let device = device();
+    let target = device
+        .create_pipeline_cache(PipelineCacheDesc::new().with_initial_data(vec![1, 2]))
+        .unwrap();
+    let source_a = device
+        .create_pipeline_cache(PipelineCacheDesc::new().with_initial_data(vec![3]))
+        .unwrap();
+    let source_b = device
+        .create_pipeline_cache(PipelineCacheDesc::new().with_initial_data(vec![4]))
+        .unwrap();
+
+    device.merge_pipeline_caches(target, &[]).unwrap();
+    device
+        .merge_pipeline_caches(target, &[source_a, source_b])
+        .unwrap();
+    assert_eq!(device.pipeline_cache_data(target).unwrap(), vec![1, 2]);
+
+    assert!(matches!(
+        device.merge_pipeline_caches(target, &[target]),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        device.merge_pipeline_caches(target, &[source_a, source_a]),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    assert!(device.pipeline_cache_data(source_a).is_ok());
+    device.destroy_pipeline_cache(source_a).unwrap();
+    assert!(matches!(
+        device.merge_pipeline_caches(target, &[source_a]),
+        Err(RhiError::InvalidHandle("pipeline cache"))
+    ));
+    device.destroy_pipeline_cache(source_b).unwrap();
+    device.destroy_pipeline_cache(target).unwrap();
 }

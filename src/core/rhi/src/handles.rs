@@ -114,6 +114,10 @@ define_handle!(
     /// Generational handle to a swapchain.
     SwapchainHandle
 );
+define_handle!(
+    /// Generational handle to an explicit memory allocation.
+    AllocationHandle
+);
 
 /// Access to handle parts independent of the concrete handle type.
 pub(crate) trait RawHandle: Copy {
@@ -157,7 +161,8 @@ impl_raw_handle!(
     QueueHandle,
     FenceHandle,
     SurfaceHandle,
-    SwapchainHandle
+    SwapchainHandle,
+    AllocationHandle
 );
 
 struct Slot<T> {
@@ -228,6 +233,24 @@ impl<T> HandleTable<T> {
         Some(value)
     }
 
+    /// Put a previously removed value back into its original slot if the
+    /// slot has not been reused. Used to roll back backend destroy failures
+    /// without holding the device state lock across the backend call.
+    pub(crate) fn restore<H: RawHandle>(&mut self, handle: H, value: T) -> bool {
+        let (index, generation) = handle.parts();
+        let Some(slot) = self.slots.get_mut(index as usize) else {
+            return false;
+        };
+        if slot.generation != generation || slot.value.is_some() {
+            return false;
+        }
+        slot.value = Some(value);
+        if let Some(position) = self.free.iter().position(|&free| free == index) {
+            self.free.swap_remove(position);
+        }
+        true
+    }
+
     pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
         self.slots.iter().filter_map(|slot| slot.value.as_ref())
     }
@@ -240,4 +263,28 @@ impl<T> HandleTable<T> {
 fn next_generation(current: u32) -> u32 {
     let next = current.wrapping_add(1);
     if next == 0 { 1 } else { next }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_reinstates_removed_handle_until_slot_reuse() {
+        let mut table: HandleTable<u32> = HandleTable::default();
+        let handle: BufferHandle = table.insert(7);
+        assert_eq!(table.get(handle), Some(&7));
+        let value = table.remove(handle).expect("handle should exist");
+        assert!(table.get(handle).is_none());
+        assert!(table.restore(handle, value));
+        assert_eq!(table.get(handle), Some(&7));
+
+        let value = table.remove(handle).expect("handle should exist");
+        assert_eq!(value, 7);
+        let reused: BufferHandle = table.insert(9);
+        assert_eq!(reused.index(), handle.index());
+        assert_ne!(reused.generation(), handle.generation());
+        assert!(!table.restore(handle, value));
+        assert_eq!(table.get(reused), Some(&9));
+    }
 }

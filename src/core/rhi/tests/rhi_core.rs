@@ -4,9 +4,9 @@ use resonate_rhi::{
     ClearDepthStencilValue, ColorAttachmentDesc, CommandListState, CommandPoolDesc,
     DepthStencilAttachmentDesc, DeviceCaps, DeviceDesc, EncoderKind, FenceSignal, FenceWait,
     FramebufferAttachment, FramebufferDesc, GlobalBarrier, Instance, InstanceDesc, MemoryKind,
-    PipelineStage, QueueKind, Rect2D, RenderPassBeginInfo, RenderPassDesc, RhiError, SubmitInfo,
-    TextureAspect, TextureBarrier, TextureDesc, TextureDimension, TextureFormat, TextureLayout,
-    TextureState, TextureUsage, TextureViewDesc, TextureViewType,
+    PipelineStage, QueueKind, Rect2D, RenderPassBeginInfo, RenderPassDesc, ResolveAttachmentDesc,
+    RhiError, SubmitInfo, TextureAspect, TextureBarrier, TextureDesc, TextureDimension,
+    TextureFormat, TextureLayout, TextureState, TextureUsage, TextureViewDesc, TextureViewType,
 };
 
 fn buffer_desc(size: u64, usage: BufferUsage) -> BufferDesc {
@@ -671,8 +671,10 @@ fn render_pass_framebuffers_and_encoders_validate_commands() {
             }],
             depth_stencil: None,
             input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
             subpass_count: 1,
             subpass_dependencies: Vec::new(),
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
     let framebuffer = device
@@ -994,8 +996,10 @@ fn texture_views_and_msaa_render_targets_validate_topology() {
             }],
             depth_stencil: None,
             input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
             subpass_count: 1,
             subpass_dependencies: Vec::new(),
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
     let mismatch = device.create_framebuffer(FramebufferDesc {
@@ -1051,10 +1055,18 @@ fn texture_views_and_msaa_render_targets_validate_topology() {
                 store_op: AttachmentStoreOp::DontCare,
                 stencil_load_op: None,
                 stencil_store_op: None,
+                resolve_format: None,
+                depth_resolve_mode: resonate_rhi::DepthStencilResolveMode::SampleZero,
+                stencil_resolve_mode: resonate_rhi::DepthStencilResolveMode::SampleZero,
             }),
             input_attachments: Vec::new(),
+            resolve_attachments: vec![ResolveAttachmentDesc {
+                color_attachment: 0,
+                format: TextureFormat::Rgba8Unorm,
+            }],
             subpass_count: 1,
             subpass_dependencies: Vec::new(),
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
     let depth_texture = device
@@ -1155,4 +1167,135 @@ fn texture_views_and_msaa_render_targets_validate_topology() {
     device.destroy_texture_view(msaa_view).unwrap();
     device.destroy_texture_view(resolve_view).unwrap();
     device.destroy_render_pass(msaa_pass).unwrap();
+}
+
+#[test]
+fn memoryless_transient_texture_contract_is_validated() {
+    let instance = Instance::new(InstanceDesc::default()).unwrap();
+    let device = instance.create_device(0, DeviceDesc::default()).unwrap();
+    assert!(device.caps().features.memoryless_attachments);
+
+    let lazy_buffer = device.create_buffer(BufferDesc {
+        size: 16,
+        usage: BufferUsage::STORAGE,
+        memory: MemoryKind::Lazy,
+        initial_state: BufferState::new(PipelineStage::NONE, AccessFlags::NONE),
+    });
+    assert!(matches!(lazy_buffer, Err(RhiError::InvalidArgument(_))));
+
+    let transient = TextureDesc {
+        dimension: TextureDimension::D2,
+        width: 16,
+        height: 16,
+        depth_or_layers: 1,
+        mip_levels: 1,
+        sample_count: 1,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsage::COLOR_ATTACHMENT | TextureUsage::TRANSIENT_ATTACHMENT,
+        memory: MemoryKind::Lazy,
+        initial_state: TextureState::new(
+            PipelineStage::NONE,
+            AccessFlags::NONE,
+            TextureLayout::Undefined,
+        ),
+    };
+    let texture = device.create_texture(transient.clone()).unwrap();
+    assert_eq!(device.texture_desc(texture).unwrap(), transient);
+
+    let mut bad = transient.clone();
+    bad.memory = MemoryKind::DeviceLocal;
+    assert!(matches!(
+        device.create_texture(bad),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    let mut bad = transient.clone();
+    bad.usage = TextureUsage::COLOR_ATTACHMENT;
+    assert!(matches!(
+        device.create_texture(bad),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    let mut bad = transient.clone();
+    bad.usage = TextureUsage::TRANSIENT_ATTACHMENT;
+    assert!(matches!(
+        device.create_texture(bad),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    let mut bad = transient.clone();
+    bad.usage =
+        TextureUsage::TRANSIENT_ATTACHMENT | TextureUsage::COLOR_ATTACHMENT | TextureUsage::SAMPLED;
+    assert!(matches!(
+        device.create_texture(bad),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    let mut bad = transient.clone();
+    bad.usage = TextureUsage::TRANSIENT_ATTACHMENT
+        | TextureUsage::COLOR_ATTACHMENT
+        | TextureUsage::COPY_DST;
+    assert!(matches!(
+        device.create_texture(bad),
+        Err(RhiError::InvalidArgument(_))
+    ));
+
+    let view = make_color_view(&device, texture);
+    let make_pass = |load_op, store_op| RenderPassDesc {
+        color_attachments: vec![ColorAttachmentDesc {
+            format: TextureFormat::Rgba8Unorm,
+            sample_count: 1,
+            load_op,
+            store_op,
+        }],
+        depth_stencil: None,
+        input_attachments: Vec::new(),
+        resolve_attachments: Vec::new(),
+        subpass_count: 1,
+        subpass_dependencies: Vec::new(),
+        subpass_attachments: Vec::new(),
+    };
+    let framebuffer_for = |render_pass| FramebufferDesc {
+        render_pass,
+        width: 16,
+        height: 16,
+        layers: 1,
+        color_attachments: vec![FramebufferAttachment {
+            view,
+            resolve_view: None,
+        }],
+        depth_stencil: None,
+        input_attachments: Vec::new(),
+    };
+
+    let load_pass = device
+        .create_render_pass(make_pass(
+            AttachmentLoadOp::Load,
+            AttachmentStoreOp::DontCare,
+        ))
+        .unwrap();
+    assert!(matches!(
+        device.create_framebuffer(framebuffer_for(load_pass)),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    device.destroy_render_pass(load_pass).unwrap();
+
+    let store_pass = device
+        .create_render_pass(make_pass(AttachmentLoadOp::Clear, AttachmentStoreOp::Store))
+        .unwrap();
+    assert!(matches!(
+        device.create_framebuffer(framebuffer_for(store_pass)),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    device.destroy_render_pass(store_pass).unwrap();
+
+    let transient_pass = device
+        .create_render_pass(make_pass(
+            AttachmentLoadOp::Clear,
+            AttachmentStoreOp::DontCare,
+        ))
+        .unwrap();
+    let framebuffer = device
+        .create_framebuffer(framebuffer_for(transient_pass))
+        .unwrap();
+    device.destroy_framebuffer(framebuffer).unwrap();
+    device.destroy_render_pass(transient_pass).unwrap();
+    device.destroy_texture_view(view).unwrap();
+    device.destroy_texture(texture).unwrap();
 }

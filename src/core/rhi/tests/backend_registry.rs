@@ -101,6 +101,8 @@ fn fake_factory(_desc: &InstanceDesc) -> Result<Arc<dyn BackendInstance>, RhiErr
             device_type: DeviceType::DiscreteGpu,
             vendor_id: 1,
             device_id: 2,
+            driver_version: 3,
+            pipeline_cache_uuid: [0; 16],
             caps: DeviceCaps::null(),
         }],
     }))

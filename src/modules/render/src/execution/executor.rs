@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::graph::{
     AttachmentRole, DependencyReason, ExecutionPlan, PassId, PassKind, QueueKind,
     QueueSubmissionPlan, QueueWorkItem, RenderGraph, RenderPassSubpassDependency, ResolutionPlan,
-    ResourceId, ResourceKind,
+    ResourceAccess, ResourceId, ResourceKind,
 };
 use resonate_rhi::{
     AccessFlags, Barrier, BarrierFlags, BufferBarrier, ClearColorValue, ClearDepthStencilValue,
@@ -13,15 +13,16 @@ use resonate_rhi::{
     DepthStencilAttachmentDesc, Device, FenceHandle, FenceSignal, FenceWait, FramebufferAttachment,
     FramebufferDesc, FramebufferHandle, InputAttachmentDesc, PipelineStage, PresentationSubmit,
     QueryPoolHandle, QueueHandle, Rect2D, RenderPassBeginInfo, RenderPassDesc, RenderPassEncoder,
-    RenderPassHandle, RhiError, SubmissionIndex, SubmitInfo, SubpassDependencyDesc,
-    SubpassDependencyEndpoint, SubpassDependencyRegion, SubresourceRange, SwapchainHandle,
-    TextureAspect, TextureBarrier, TextureViewDesc, TextureViewHandle, TextureViewType,
-    TransferEncoder,
+    RenderPassHandle, ResolveAttachmentDesc, RhiError, SubmissionIndex, SubmitInfo,
+    SubpassAttachmentBindings, SubpassDependencyDesc, SubpassDependencyEndpoint,
+    SubpassDependencyRegion, SubresourceRange, SwapchainHandle, TextureAspect, TextureBarrier,
+    TextureExtent, TextureOrigin, TextureResolve, TextureSubresourceRegion, TextureViewDesc,
+    TextureViewHandle, TextureViewType, TransferEncoder,
 };
 use thiserror::Error;
 
 use super::cache::RenderFrameCache;
-use super::{GpuResource, RenderError, RenderResources, texture_state_for};
+use super::{GpuResource, RenderError, RenderResources, texture_state_for_format};
 
 /// RHI queues used to execute a RenderGraph plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -905,16 +906,27 @@ pub(super) fn prepare_render_pass_groups(
             let lowering = plan
                 .render_pass_group_lowering(group.index)
                 .ok_or(RenderExecutionError::MissingGroupLowering(group.index))?;
+            let attachment_resources: BTreeSet<ResourceId> = lowering
+                .attachments
+                .iter()
+                .map(|attachment| attachment.resource)
+                .collect();
             let mut color_attachments = Vec::new();
             let mut framebuffer_color = Vec::new();
+            let mut color_resources = Vec::new();
+            let mut resolve_attachments = Vec::new();
+            let mut resolve_targets = BTreeSet::new();
             let mut depth_stencil = None;
+            let mut depth_resource = None;
             let mut framebuffer_depth = None;
             let mut input_attachments = Vec::new();
+            let mut input_resources = Vec::new();
             let mut framebuffer_input = Vec::new();
             let mut clear_colors = Vec::new();
             let mut width = 0u32;
             let mut height = 0u32;
             let mut layers = 1u32;
+            let mut group_extent = None;
             for attachment in &lowering.attachments {
                 let gpu = resources.get(attachment.resource).ok_or(
                     RenderExecutionError::MissingGpuResource(attachment.resource),
@@ -923,6 +935,34 @@ pub(super) fn prepare_render_pass_groups(
                     .as_texture()
                     .ok_or(RenderExecutionError::ExpectedTexture(attachment.resource))?;
                 let texture_desc = device.texture_desc(texture)?;
+                let texture_extent = (
+                    texture_desc.width,
+                    texture_desc.height,
+                    texture_desc.depth_or_layers,
+                );
+                match group_extent {
+                    None => {
+                        group_extent = Some(texture_extent);
+                        width = texture_desc.width;
+                        height = texture_desc.height;
+                        layers = texture_desc.depth_or_layers;
+                    }
+                    Some((expected_width, expected_height, expected_layers))
+                        if texture_extent != (expected_width, expected_height, expected_layers) =>
+                    {
+                        return Err(RenderExecutionError::InvalidFramebufferContract(
+                            group.index,
+                            format!(
+                                "attachment {resource:?} extent {}x{}x{} does not match render pass group extent {expected_width}x{expected_height}x{expected_layers}",
+                                texture_desc.width,
+                                texture_desc.height,
+                                texture_desc.depth_or_layers,
+                                resource = attachment.resource,
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                }
                 let view = if let Some(&view) = views_by_resource.get(&attachment.resource) {
                     view
                 } else {
@@ -937,24 +977,141 @@ pub(super) fn prepare_render_pass_groups(
                     views_by_resource.insert(attachment.resource, view);
                     view
                 };
-                width = width.max(texture_desc.width);
-                height = height.max(texture_desc.height);
-                layers = layers.max(texture_desc.depth_or_layers);
                 match attachment.role {
                     AttachmentRole::Color => {
+                        let color_attachment =
+                            u32::try_from(color_attachments.len()).map_err(|_| {
+                                RenderExecutionError::InvalidFramebufferContract(
+                                    group.index,
+                                    "render pass group declares too many color attachments"
+                                        .to_string(),
+                                )
+                            })?;
+                        let mut resolve_view = None;
+                        if let Some(target_resource) = attachment.resolve_target {
+                            if attachment_resources.contains(&target_resource)
+                                || !resolve_targets.insert(target_resource)
+                            {
+                                return Err(RenderExecutionError::InvalidFramebufferContract(
+                                    group.index,
+                                    format!(
+                                        "resolve target {target_resource:?} conflicts with another attachment or resolve in the render pass group"
+                                    ),
+                                ));
+                            }
+                            let target_gpu = resources
+                                .get(target_resource)
+                                .ok_or(RenderExecutionError::MissingGpuResource(target_resource))?;
+                            let target_texture = target_gpu
+                                .as_texture()
+                                .ok_or(RenderExecutionError::ExpectedTexture(target_resource))?;
+                            let target_desc = device.texture_desc(target_texture)?;
+                            if target_desc.sample_count != 1
+                                || target_desc.format != texture_desc.format
+                                || target_desc.width != texture_desc.width
+                                || target_desc.height != texture_desc.height
+                                || target_desc.depth_or_layers != texture_desc.depth_or_layers
+                            {
+                                return Err(RenderExecutionError::InvalidFramebufferContract(
+                                    group.index,
+                                    format!(
+                                        "resolve target {target_resource:?} must be a single-sampled texture matching source {attachment_resource:?} format and extent (target {target_desc:?}, source {texture_desc:?})",
+                                        attachment_resource = attachment.resource,
+                                        target_resource = target_resource,
+                                    ),
+                                ));
+                            }
+                            let view = if let Some(&view) = views_by_resource.get(&target_resource)
+                            {
+                                view
+                            } else {
+                                let view = create_attachment_view(
+                                    device,
+                                    graph,
+                                    target_resource,
+                                    target_texture,
+                                    &target_desc,
+                                )?;
+                                texture_views.push(view);
+                                views_by_resource.insert(target_resource, view);
+                                view
+                            };
+                            resolve_view = Some(view);
+                            resolve_attachments.push(ResolveAttachmentDesc {
+                                color_attachment,
+                                format: target_desc.format,
+                            });
+                        }
                         color_attachments.push(resonate_rhi::ColorAttachmentDesc {
                             format: texture_desc.format,
                             sample_count: texture_desc.sample_count,
                             load_op: attachment.load_op,
                             store_op: attachment.store_op,
                         });
-                        framebuffer_color.push(FramebufferAttachment {
-                            view,
-                            resolve_view: None,
-                        });
+                        color_resources.push(attachment.resource);
+                        framebuffer_color.push(FramebufferAttachment { view, resolve_view });
                         clear_colors.push(clear_color_for(texture_desc.format, attachment.load_op));
                     }
                     AttachmentRole::DepthStencil => {
+                        let mut resolve_view = None;
+                        let mut resolve_format = None;
+                        let mut depth_resolve_mode =
+                            resonate_rhi::DepthStencilResolveMode::SampleZero;
+                        let mut stencil_resolve_mode =
+                            resonate_rhi::DepthStencilResolveMode::SampleZero;
+                        if let Some(target_resource) = attachment.resolve_target {
+                            if attachment_resources.contains(&target_resource)
+                                || !resolve_targets.insert(target_resource)
+                            {
+                                return Err(RenderExecutionError::InvalidFramebufferContract(
+                                    group.index,
+                                    format!(
+                                        "depth resolve target {target_resource:?} conflicts with another attachment or resolve in the render pass group"
+                                    ),
+                                ));
+                            }
+                            let target_gpu = resources
+                                .get(target_resource)
+                                .ok_or(RenderExecutionError::MissingGpuResource(target_resource))?;
+                            let target_texture = target_gpu
+                                .as_texture()
+                                .ok_or(RenderExecutionError::ExpectedTexture(target_resource))?;
+                            let target_desc = device.texture_desc(target_texture)?;
+                            if target_desc.sample_count != 1
+                                || target_desc.format != texture_desc.format
+                                || target_desc.width != texture_desc.width
+                                || target_desc.height != texture_desc.height
+                                || target_desc.depth_or_layers != texture_desc.depth_or_layers
+                            {
+                                return Err(RenderExecutionError::InvalidFramebufferContract(
+                                    group.index,
+                                    format!(
+                                        "depth resolve target {target_resource:?} must be a single-sampled texture matching source {attachment_resource:?} format and extent (target {target_desc:?}, source {texture_desc:?})",
+                                        attachment_resource = attachment.resource,
+                                        target_resource = target_resource,
+                                    ),
+                                ));
+                            }
+                            let view = if let Some(&view) = views_by_resource.get(&target_resource)
+                            {
+                                view
+                            } else {
+                                let view = create_attachment_view(
+                                    device,
+                                    graph,
+                                    target_resource,
+                                    target_texture,
+                                    &target_desc,
+                                )?;
+                                texture_views.push(view);
+                                views_by_resource.insert(target_resource, view);
+                                view
+                            };
+                            resolve_view = Some(view);
+                            resolve_format = Some(target_desc.format);
+                            depth_resolve_mode = attachment.depth_resolve_mode;
+                            stencil_resolve_mode = attachment.stencil_resolve_mode;
+                        }
                         depth_stencil = Some(DepthStencilAttachmentDesc {
                             format: texture_desc.format,
                             sample_count: texture_desc.sample_count,
@@ -968,17 +1125,19 @@ pub(super) fn prepare_render_pass_groups(
                                 .format
                                 .has_stencil()
                                 .then_some(attachment.store_op),
+                            resolve_format,
+                            depth_resolve_mode,
+                            stencil_resolve_mode,
                         });
-                        framebuffer_depth = Some(FramebufferAttachment {
-                            view,
-                            resolve_view: None,
-                        });
+                        depth_resource = Some(attachment.resource);
+                        framebuffer_depth = Some(FramebufferAttachment { view, resolve_view });
                     }
                     AttachmentRole::Input => {
                         input_attachments.push(InputAttachmentDesc {
                             format: texture_desc.format,
                             sample_count: texture_desc.sample_count,
                         });
+                        input_resources.push(attachment.resource);
                         framebuffer_input.push(FramebufferAttachment {
                             view,
                             resolve_view: None,
@@ -994,6 +1153,97 @@ pub(super) fn prepare_render_pass_groups(
             }
             let color_count = color_attachments.len();
             let depth_count = usize::from(depth_stencil.is_some());
+            let subpass_attachments = lowering
+                .subpasses
+                .iter()
+                .map(|subpass| {
+                    let color_refs = subpass
+                        .color_attachments
+                        .iter()
+                        .map(|&resource| {
+                            color_resources
+                                .iter()
+                                .position(|candidate| *candidate == resource)
+                                .map(|index| index as u32)
+                                .ok_or_else(|| {
+                                    RenderExecutionError::InvalidFramebufferContract(
+                                        group.index,
+                                        format!(
+                                            "subpass {} references non-color attachment {resource:?} as a color attachment",
+                                            subpass.index
+                                        ),
+                                    )
+                                })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let input_refs = subpass
+                        .input_attachments
+                        .iter()
+                        .map(|&resource| {
+                            if let Some(index) =
+                                color_resources.iter().position(|candidate| *candidate == resource)
+                            {
+                                Ok(index as u32)
+                            } else if depth_resource == Some(resource) {
+                                Ok(color_count as u32)
+                            } else if let Some(index) =
+                                input_resources.iter().position(|candidate| *candidate == resource)
+                            {
+                                Ok((color_count + depth_count + index) as u32)
+                            } else {
+                                Err(RenderExecutionError::InvalidFramebufferContract(
+                                    group.index,
+                                    format!(
+                                        "subpass {} references {resource:?} as an input attachment but it has no render pass attachment slot",
+                                        subpass.index
+                                    ),
+                                ))
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if subpass.depth_stencil.is_some() && depth_resource.is_none() {
+                        return Err(RenderExecutionError::InvalidFramebufferContract(
+                            group.index,
+                            format!(
+                                "subpass {} uses a depth/stencil attachment not present in the render pass group",
+                                subpass.index
+                            ),
+                        ));
+                    }
+                    let preserve_refs = subpass
+                        .preserve_attachments
+                        .iter()
+                        .map(|&resource| {
+                            if let Some(index) =
+                                color_resources.iter().position(|candidate| *candidate == resource)
+                            {
+                                Ok(index as u32)
+                            } else if depth_resource == Some(resource) {
+                                Ok(color_count as u32)
+                            } else if let Some(index) =
+                                input_resources.iter().position(|candidate| *candidate == resource)
+                            {
+                                Ok((color_count + depth_count + index) as u32)
+                            } else {
+                                Err(RenderExecutionError::InvalidFramebufferContract(
+                                    group.index,
+                                    format!(
+                                        "subpass {} preserves {resource:?} but it has no render pass attachment slot",
+                                        subpass.index
+                                    ),
+                                ))
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(SubpassAttachmentBindings {
+                        color_attachments: color_refs,
+                        depth_stencil: subpass.depth_stencil.is_some(),
+                        input_attachments: input_refs,
+                        resolve_attachments: !subpass.resolve_attachments.is_empty(),
+                        preserve_attachments: preserve_refs,
+                    })
+                })
+                .collect::<Result<Vec<_>, RenderExecutionError>>()?;
             let subpass_dependencies = lowering
                 .subpasses
                 .iter()
@@ -1002,6 +1252,7 @@ pub(super) fn prepare_render_pass_groups(
                     subpass_dependency_desc(
                         dependency,
                         &lowering.attachments,
+                        &input_attachments,
                         color_count,
                         depth_count,
                     )
@@ -1011,8 +1262,10 @@ pub(super) fn prepare_render_pass_groups(
                 color_attachments,
                 depth_stencil,
                 input_attachments,
+                resolve_attachments,
                 subpass_count: lowering.subpasses.len().max(1) as u32,
                 subpass_dependencies,
+                subpass_attachments,
             };
             let reusable = reusable_render_passes
                 .and_then(|passes| passes.get(group.index as usize))
@@ -1094,41 +1347,29 @@ pub(super) fn prepare_render_pass_groups(
 fn subpass_dependency_desc(
     dependency: &RenderPassSubpassDependency,
     attachments: &[crate::graph::RenderPassAttachmentLowering],
+    input_attachments: &[InputAttachmentDesc],
     color_count: usize,
     depth_count: usize,
 ) -> SubpassDependencyDesc {
-    let role = attachments
+    let physical_role = attachments
         .iter()
         .find(|attachment| attachment.resource == dependency.resource)
         .map(|attachment| attachment.role)
         .unwrap_or(AttachmentRole::Color);
-    let (stage, read_access, write_access) = match role {
-        AttachmentRole::Color => (
-            PipelineStage::RENDER_TARGET,
-            AccessFlags::COLOR_ATTACHMENT_READ,
-            AccessFlags::COLOR_ATTACHMENT_WRITE,
-        ),
-        AttachmentRole::DepthStencil => (
-            PipelineStage::DEPTH_STENCIL,
-            AccessFlags::DEPTH_STENCIL_READ,
-            AccessFlags::DEPTH_STENCIL_WRITE,
-        ),
-        AttachmentRole::Input => (
-            PipelineStage::FRAGMENT_SHADER,
-            AccessFlags::SHADER_SAMPLED_READ,
-            AccessFlags::SHADER_SAMPLED_READ,
-        ),
-    };
+    let (src_stage, src_read_access, src_write_access) =
+        attachment_stage_access(dependency.src_role);
+    let (dst_stage, dst_read_access, dst_write_access) =
+        attachment_stage_access(dependency.dst_role);
     let (src_access, dst_access) = match dependency.kind {
-        DependencyReason::ReadAfterWrite { .. } => (write_access, read_access),
-        DependencyReason::WriteAfterRead { .. } => (read_access, write_access),
-        DependencyReason::WriteAfterWrite { .. } => (write_access, write_access),
+        DependencyReason::ReadAfterWrite { .. } => (src_write_access, dst_read_access),
+        DependencyReason::WriteAfterRead { .. } => (src_read_access, dst_write_access),
+        DependencyReason::WriteAfterWrite { .. } => (src_write_access, dst_write_access),
         DependencyReason::FrameData { .. } | DependencyReason::Explicit => {
             (AccessFlags::NONE, AccessFlags::NONE)
         }
     };
     let region = dependency.region_scoped.then(|| {
-        let position = match role {
+        let position = match physical_role {
             AttachmentRole::Color => attachments
                 .iter()
                 .filter(|attachment| attachment.role == AttachmentRole::Color)
@@ -1141,10 +1382,16 @@ fn subpass_dependency_desc(
                 .position(|attachment| attachment.resource == dependency.resource)
                 .unwrap_or(0),
         };
-        let (attachment, aspect) = match role {
+        let (attachment, aspect) = match physical_role {
             AttachmentRole::Color => (position, TextureAspect::Color),
             AttachmentRole::DepthStencil => (color_count, TextureAspect::Depth),
-            AttachmentRole::Input => (color_count + depth_count + position, TextureAspect::Color),
+            AttachmentRole::Input => {
+                let aspect = input_attachments
+                    .get(position)
+                    .filter(|attachment| attachment.format.is_depth_stencil())
+                    .map_or(TextureAspect::Color, |_| TextureAspect::Depth);
+                (color_count + depth_count + position, aspect)
+            }
         };
         SubpassDependencyRegion {
             attachment: attachment as u32,
@@ -1154,11 +1401,31 @@ fn subpass_dependency_desc(
     SubpassDependencyDesc {
         src_subpass: SubpassDependencyEndpoint::Subpass(dependency.from_subpass),
         dst_subpass: SubpassDependencyEndpoint::Subpass(dependency.to_subpass),
-        src_stage: stage,
-        dst_stage: stage,
+        src_stage,
+        dst_stage,
         src_access,
         dst_access,
         region,
+    }
+}
+
+fn attachment_stage_access(role: AttachmentRole) -> (PipelineStage, AccessFlags, AccessFlags) {
+    match role {
+        AttachmentRole::Color => (
+            PipelineStage::RENDER_TARGET,
+            AccessFlags::COLOR_ATTACHMENT_READ,
+            AccessFlags::COLOR_ATTACHMENT_WRITE,
+        ),
+        AttachmentRole::DepthStencil => (
+            PipelineStage::DEPTH_STENCIL,
+            AccessFlags::DEPTH_STENCIL_READ,
+            AccessFlags::DEPTH_STENCIL_WRITE,
+        ),
+        AttachmentRole::Input => (
+            PipelineStage::FRAGMENT_SHADER,
+            AccessFlags::INPUT_ATTACHMENT_READ,
+            AccessFlags::INPUT_ATTACHMENT_READ,
+        ),
     }
 }
 
@@ -1334,7 +1601,33 @@ fn record_work_item(
             group_index,
             passes,
         } => {
-            record_item_barriers(device, list, queue, plan, resources, passes, seen_barriers)?;
+            let lowering = plan
+                .render_pass_group_lowering(*group_index)
+                .ok_or(RenderExecutionError::MissingGroupLowering(*group_index))?;
+            // Attachment hazards between subpasses are expressed through
+            // render-pass subpass dependencies. Only barriers for resources
+            // not introduced by an earlier subpass of this group belong
+            // before `begin_render_pass` (layout acquisition and first-use
+            // transitions). Hoisting inter-subpass barriers here would order
+            // them before the whole render pass and bypass the per-region
+            // subpass dependencies.
+            let mut barriers = Vec::new();
+            let mut group_resources = BTreeSet::new();
+            for &pass in passes {
+                for barrier in plan.barriers_before(pass) {
+                    let internal_attachment = group_resources.contains(&barrier.resource)
+                        && lowering
+                            .attachments
+                            .iter()
+                            .any(|attachment| attachment.resource == barrier.resource);
+                    if internal_attachment {
+                        continue;
+                    }
+                    record_plan_barrier(device, resources, barrier, seen_barriers, &mut barriers)?;
+                }
+                group_resources.extend(plan.accesses_for(pass).map(|access| access.resource));
+            }
+            record_barriers(device, list, queue, &barriers)?;
             let group = prepared
                 .get(group_index)
                 .ok_or(RenderExecutionError::MissingGroupLowering(*group_index))?;
@@ -1418,8 +1711,18 @@ fn record_work_item(
                         encoder: &encoder,
                         resources,
                     };
-                    let result = recorder.record_transfer(&context);
+                    let auto_resolve =
+                        record_transfer_resolves(device, &encoder, graph, plan, resources, *pass);
+                    let result = if auto_resolve.is_ok() {
+                        recorder.record_transfer(&context)
+                    } else {
+                        Ok(())
+                    };
                     let end = encoder.end();
+                    if let Err(error) = auto_resolve {
+                        end?;
+                        return Err(error);
+                    }
                     if let Err(source) = result {
                         end?;
                         return Err(RenderExecutionError::PassRecording {
@@ -1430,6 +1733,76 @@ fn record_work_item(
                     end?;
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn record_transfer_resolves(
+    device: &Device,
+    encoder: &TransferEncoder<'_>,
+    graph: &RenderGraph,
+    plan: &ExecutionPlan,
+    resources: &RenderResources,
+    pass: PassId,
+) -> Result<(), RenderExecutionError> {
+    if graph.pass(pass).is_none() {
+        return Err(RenderExecutionError::MissingPass(pass));
+    }
+    let mut sources = Vec::new();
+    let mut targets = Vec::new();
+    for access in plan.accesses_for(pass) {
+        match access.access {
+            ResourceAccess::ResolveSource => sources.push(access.resource),
+            ResourceAccess::ResolveTarget => targets.push(access.resource),
+            _ => {}
+        }
+    }
+    for (&source_resource, &target_resource) in sources.iter().zip(targets.iter()) {
+        let source_gpu = resources
+            .get(source_resource)
+            .ok_or(RenderExecutionError::MissingGpuResource(source_resource))?;
+        let source_texture = source_gpu
+            .as_texture()
+            .ok_or(RenderExecutionError::ExpectedTexture(source_resource))?;
+        let target_gpu = resources
+            .get(target_resource)
+            .ok_or(RenderExecutionError::MissingGpuResource(target_resource))?;
+        let target_texture = target_gpu
+            .as_texture()
+            .ok_or(RenderExecutionError::ExpectedTexture(target_resource))?;
+        let source_desc = device.texture_desc(source_texture)?;
+        let target_desc = device.texture_desc(target_texture)?;
+        if source_desc.depth_or_layers != target_desc.depth_or_layers {
+            return Err(RenderExecutionError::PassRecording {
+                pass,
+                source: RhiError::InvalidArgument(format!(
+                    "transfer resolve pair {source_resource:?} -> {target_resource:?} layer count {} does not match target layer count {}",
+                    source_desc.depth_or_layers, target_desc.depth_or_layers
+                )),
+            });
+        }
+        let extent = TextureExtent::new(source_desc.width, source_desc.height, 1);
+        for layer in 0..array_layers(&source_desc) {
+            let resolve = TextureResolve {
+                src: TextureSubresourceRegion {
+                    texture: source_texture,
+                    mip_level: 0,
+                    array_layer: layer,
+                    origin: TextureOrigin::ZERO,
+                    extent,
+                },
+                dst: TextureSubresourceRegion {
+                    texture: target_texture,
+                    mip_level: 0,
+                    array_layer: layer,
+                    origin: TextureOrigin::ZERO,
+                    extent,
+                },
+            };
+            encoder
+                .resolve_texture(resolve)
+                .map_err(|source| RenderExecutionError::PassRecording { pass, source })?;
         }
     }
     Ok(())
@@ -1447,65 +1820,85 @@ fn record_item_barriers(
     let mut barriers = Vec::new();
     for &pass in passes {
         for barrier in plan.barriers_before(pass) {
-            let gpu = resources
-                .get(barrier.resource)
-                .ok_or(RenderExecutionError::MissingGpuResource(barrier.resource))?;
-            match gpu {
-                GpuResource::Texture(texture) => {
-                    let desc = device.texture_desc(texture)?;
-                    let before = texture_state_for(barrier.before);
-                    let after = texture_state_for(barrier.after);
-                    let layout_before = if seen_barriers.insert(barrier.resource) {
-                        device
-                            .texture_layouts(texture)?
-                            .first()
-                            .copied()
-                            .unwrap_or(before.layout)
-                    } else {
-                        before.layout
-                    };
-                    barriers.push(Barrier::Texture(TextureBarrier {
-                        texture,
-                        range: SubresourceRange::new(0, desc.mip_levels, 0, array_layers(&desc)),
-                        sync_before: before.stage,
-                        sync_after: after.stage,
-                        access_before: before.access,
-                        access_after: after.access,
-                        layout_before,
-                        layout_after: after.layout,
-                        flags: BarrierFlags::NONE,
-                    }));
-                }
-                GpuResource::Buffer(buffer) => {
-                    let before = super::buffer_state_for(barrier.before);
-                    let after = super::buffer_state_for(barrier.after);
-                    barriers.push(Barrier::Buffer(BufferBarrier {
-                        buffer,
-                        offset: 0,
-                        size: None,
-                        sync_before: before.stage,
-                        sync_after: after.stage,
-                        access_before: before.access,
-                        access_after: after.access,
-                    }));
-                }
-            }
+            record_plan_barrier(device, resources, barrier, seen_barriers, &mut barriers)?;
         }
     }
+    record_barriers(device, list, queue, &barriers)
+}
+
+fn record_plan_barrier(
+    device: &Device,
+    resources: &RenderResources,
+    barrier: &crate::graph::ResourceBarrier,
+    seen_barriers: &mut BTreeSet<ResourceId>,
+    barriers: &mut Vec<Barrier>,
+) -> Result<(), RenderExecutionError> {
+    let gpu = resources
+        .get(barrier.resource)
+        .ok_or(RenderExecutionError::MissingGpuResource(barrier.resource))?;
+    match gpu {
+        GpuResource::Texture(texture) => {
+            let desc = device.texture_desc(texture)?;
+            let before = texture_state_for_format(barrier.before, desc.format);
+            let after = texture_state_for_format(barrier.after, desc.format);
+            let layout_before = if seen_barriers.insert(barrier.resource) {
+                device
+                    .texture_layouts(texture)?
+                    .first()
+                    .copied()
+                    .unwrap_or(before.layout)
+            } else {
+                before.layout
+            };
+            barriers.push(Barrier::Texture(TextureBarrier {
+                texture,
+                range: SubresourceRange::new(0, desc.mip_levels, 0, array_layers(&desc)),
+                sync_before: before.stage,
+                sync_after: after.stage,
+                access_before: before.access,
+                access_after: after.access,
+                layout_before,
+                layout_after: after.layout,
+                flags: BarrierFlags::NONE,
+            }));
+        }
+        GpuResource::Buffer(buffer) => {
+            let before = super::buffer_state_for(barrier.before);
+            let after = super::buffer_state_for(barrier.after);
+            barriers.push(Barrier::Buffer(BufferBarrier {
+                buffer,
+                offset: 0,
+                size: None,
+                sync_before: before.stage,
+                sync_after: after.stage,
+                access_before: before.access,
+                access_after: after.access,
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn record_barriers(
+    device: &Device,
+    list: CommandListHandle,
+    queue: QueueKind,
+    barriers: &[Barrier],
+) -> Result<(), RenderExecutionError> {
     if barriers.is_empty() {
         return Ok(());
     }
     match queue {
         QueueKind::Transfer => {
             let encoder = device.begin_transfer_encoder(list)?;
-            let result = encoder.barrier(&barriers);
+            let result = encoder.barrier(barriers);
             let end = encoder.end();
             result?;
             end?;
         }
         QueueKind::Graphics | QueueKind::Compute => {
             let encoder = device.begin_compute_encoder(list)?;
-            let result = encoder.barrier(&barriers);
+            let result = encoder.barrier(barriers);
             let end = encoder.end();
             result?;
             end?;

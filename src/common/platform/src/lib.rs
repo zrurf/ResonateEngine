@@ -17,8 +17,8 @@ pub use host::{CpuArchitecture, Endianness, HostInfo, OperatingSystem};
 pub use library::{DynamicLibrary, native_library_filename};
 pub use storage::{
     StorageCapabilities, StorageDirEntry, StorageFile, StorageIoKind, StorageLocation,
-    StorageManager, StorageMetadata, StorageOpenOptions, StorageRole, StorageSeekOrigin,
-    StorageSpace,
+    StorageManager, StorageMappedFile, StorageMetadata, StorageOpenOptions, StorageRole,
+    StorageSeekOrigin, StorageSpace,
 };
 
 #[cfg(windows)]

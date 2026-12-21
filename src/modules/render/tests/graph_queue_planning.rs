@@ -67,6 +67,8 @@ fn queue_assignments_resolve_capabilities_and_fall_back_to_graphics() {
             supports_compute_queue: true,
             supports_transfer_queue: true,
             color_attachment_budget_bits: 128,
+            max_color_attachments: u32::MAX,
+            ..GraphCompileOptions::default()
         })
         .unwrap();
     assert_eq!(
@@ -86,6 +88,8 @@ fn queue_assignments_resolve_capabilities_and_fall_back_to_graphics() {
             supports_compute_queue: false,
             supports_transfer_queue: false,
             color_attachment_budget_bits: 128,
+            max_color_attachments: u32::MAX,
+            ..GraphCompileOptions::default()
         })
         .unwrap();
     for pass in [graphics, compute, async_compute, transfer] {
@@ -133,6 +137,8 @@ fn cross_queue_dependencies_emit_synchronizations_and_queue_dump() {
             supports_compute_queue: true,
             supports_transfer_queue: true,
             color_attachment_budget_bits: 128,
+            max_color_attachments: u32::MAX,
+            ..GraphCompileOptions::default()
         })
         .unwrap();
     assert_eq!(
@@ -211,6 +217,8 @@ fn transient_aliasing_never_crosses_queue_domains() {
             supports_compute_queue: true,
             supports_transfer_queue: true,
             color_attachment_budget_bits: 128,
+            max_color_attachments: u32::MAX,
+            ..GraphCompileOptions::default()
         })
         .unwrap();
     assert_eq!(plan.passes(), &[p0, p1, p2]);

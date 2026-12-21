@@ -28,6 +28,8 @@ pub enum RhiError {
     InvalidArgument(String),
     #[error("swapchain format {0:?} is not supported by the surface")]
     UnsupportedSwapchainFormat(crate::TextureFormat),
+    #[error("swapchain usage {0:?} is not supported by the surface")]
+    UnsupportedSwapchainUsage(crate::TextureUsage),
     #[error("stale or invalid RHI handle: {0}")]
     InvalidHandle(&'static str),
     #[error("command list is not in the recording state")]
@@ -36,6 +38,8 @@ pub enum RhiError {
     CommandListAlreadyUsed,
     #[error("command list is not executable; call end_command_list before submit")]
     CommandListNotExecutable,
+    #[error("command list is owned by another recording thread")]
+    CommandListWrongThread,
     #[error("command buffer copy range [{offset}, {end}) is out of bounds for buffer size {size}")]
     CopyOutOfBounds { offset: u64, end: u64, size: u64 },
     #[error("resource is still in use: {0}")]

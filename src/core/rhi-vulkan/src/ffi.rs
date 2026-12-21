@@ -73,6 +73,9 @@ pub(crate) const VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: u32 = 6;
 pub(crate) const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
 pub(crate) const VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
 pub(crate) const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
+pub(crate) const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO: u32 =
+    1_000_161_000;
+pub(crate) const VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT: u32 = 0x0000_0004;
 pub(crate) const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14;
 pub(crate) const VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO: u32 = 15;
 pub(crate) const VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO: u32 = 31;
@@ -88,6 +91,15 @@ pub(crate) const VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO: u32 = 38;
 pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO: u32 = 17;
 pub(crate) const VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO: u32 = 43;
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: u32 = 51;
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
+pub(crate) const VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2: u32 = 1_000_109_000;
+pub(crate) const VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2: u32 = 1_000_109_001;
+pub(crate) const VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2: u32 = 1_000_109_002;
+pub(crate) const VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2: u32 = 1_000_109_003;
+pub(crate) const VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2: u32 = 1_000_109_004;
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES: u32 =
+    1_000_199_000;
+pub(crate) const VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE: u32 = 1_000_199_001;
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
 pub(crate) const VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO: u32 = 1_000_207_002;
 pub(crate) const VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: u32 = 1_000_207_003;
@@ -112,6 +124,12 @@ pub(crate) const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
 pub(crate) const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
 pub(crate) const VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR: u32 = 1_000_001_000;
 pub(crate) const VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: u32 = 1_000_001_001;
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR: u32 = 1_000_248_000;
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR: u32 =
+    1_000_275_000;
+pub(crate) const VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR: u32 = 1_000_275_001;
+pub(crate) const VK_STRUCTURE_TYPE_PRESENT_ID_KHR: u32 = 1_000_294_000;
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR: u32 = 1_000_294_001;
 pub(crate) const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = 1_000_009_000;
 pub(crate) const VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT: u32 = 1_000_128_002;
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2: u32 = 1_000_059_006;
@@ -168,6 +186,15 @@ pub(crate) const VK_PIPELINE_BIND_POINT_COMPUTE: i32 = 1;
 
 pub(crate) const VK_VERTEX_INPUT_RATE_VERTEX: i32 = 0;
 pub(crate) const VK_VERTEX_INPUT_RATE_INSTANCE: i32 = 1;
+
+pub(crate) const VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT: u32 = 0x0000_0001;
+pub(crate) const VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT: u32 = 0x0000_0002;
+pub(crate) const VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT: u32 = 0x0000_0080;
+pub(crate) const VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT: u32 = 0x0000_0100;
+pub(crate) const VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT: u32 = 0x0000_0200;
+pub(crate) const VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT: u32 = 0x0000_1000;
+pub(crate) const VK_FORMAT_FEATURE_TRANSFER_SRC_BIT: u32 = 0x0000_4000;
+pub(crate) const VK_FORMAT_FEATURE_TRANSFER_DST_BIT: u32 = 0x0000_8000;
 
 pub(crate) const VK_FORMAT_UNDEFINED: i32 = 0;
 pub(crate) const VK_FORMAT_R8G8B8A8_UINT: i32 = 41;
@@ -228,6 +255,7 @@ pub(crate) const VK_INDEX_TYPE_UINT32: i32 = 1;
 pub(crate) const VK_PRESENT_MODE_IMMEDIATE_KHR: i32 = 0;
 pub(crate) const VK_PRESENT_MODE_MAILBOX_KHR: i32 = 1;
 pub(crate) const VK_PRESENT_MODE_FIFO_KHR: i32 = 2;
+pub(crate) const VK_PRESENT_MODE_FIFO_RELAXED_KHR: i32 = 3;
 
 pub(crate) const VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: i32 = 0;
 pub(crate) const VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT: i32 = 1_000_104_001;
@@ -255,6 +283,7 @@ pub(crate) const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 1 << 0;
 pub(crate) const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 1 << 1;
 pub(crate) const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 1 << 2;
 pub(crate) const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 1 << 3;
+pub(crate) const VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT: u32 = 1 << 4;
 
 pub(crate) const VK_IMAGE_TYPE_1D: i32 = 0;
 pub(crate) const VK_IMAGE_TYPE_2D: i32 = 1;
@@ -269,11 +298,13 @@ pub(crate) const VK_IMAGE_VIEW_TYPE_2D_ARRAY: i32 = 5;
 pub(crate) const VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: i32 = 6;
 
 pub(crate) const VK_IMAGE_TILING_OPTIMAL: i32 = 0;
+pub(crate) const VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT: u32 = 0x8;
 pub(crate) const VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT: u32 = 0x10;
 pub(crate) const VK_IMAGE_LAYOUT_UNDEFINED: i32 = 0;
 pub(crate) const VK_IMAGE_LAYOUT_GENERAL: i32 = 1;
 pub(crate) const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: i32 = 2;
 pub(crate) const VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: i32 = 3;
+pub(crate) const VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL: i32 = 4;
 pub(crate) const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: i32 = 5;
 pub(crate) const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: i32 = 6;
 pub(crate) const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: i32 = 7;
@@ -285,6 +316,7 @@ pub(crate) const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 1 << 2;
 pub(crate) const VK_IMAGE_USAGE_STORAGE_BIT: u32 = 1 << 3;
 pub(crate) const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 1 << 4;
 pub(crate) const VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT: u32 = 1 << 5;
+pub(crate) const VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT: u32 = 1 << 6;
 pub(crate) const VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT: u32 = 1 << 7;
 
 pub(crate) const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 1 << 0;
@@ -336,7 +368,13 @@ pub(crate) const VK_ATTACHMENT_LOAD_OP_CLEAR: i32 = 1;
 pub(crate) const VK_ATTACHMENT_LOAD_OP_DONT_CARE: i32 = 2;
 pub(crate) const VK_ATTACHMENT_STORE_OP_STORE: i32 = 0;
 pub(crate) const VK_ATTACHMENT_STORE_OP_DONT_CARE: i32 = 1;
+pub(crate) const VK_ATTACHMENT_UNUSED: u32 = u32::MAX;
 pub(crate) const VK_DEPENDENCY_BY_REGION_BIT: u32 = 1;
+pub(crate) const VK_RESOLVE_MODE_NONE: u32 = 0;
+pub(crate) const VK_RESOLVE_MODE_SAMPLE_ZERO_BIT: u32 = 1;
+pub(crate) const VK_RESOLVE_MODE_AVERAGE_BIT: u32 = 2;
+pub(crate) const VK_RESOLVE_MODE_MIN_BIT: u32 = 4;
+pub(crate) const VK_RESOLVE_MODE_MAX_BIT: u32 = 8;
 pub(crate) const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x0000_0001;
 pub(crate) const VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT: u32 = 0x0000_0002;
 pub(crate) const VK_PIPELINE_STAGE_VERTEX_INPUT_BIT: u32 = 0x0000_0004;
@@ -382,6 +420,18 @@ pub(crate) type PFN_vkEnumerateDeviceExtensionProperties = unsafe extern "system
 ) -> VkResult;
 pub(crate) type PFN_vkDestroySurfaceKHR =
     unsafe extern "system" fn(VkInstance, VkSurfaceKHR, *const c_void);
+pub(crate) type PFN_vkGetPhysicalDeviceFormatProperties =
+    unsafe extern "system" fn(VkPhysicalDevice, i32, *mut VkFormatProperties);
+pub(crate) type PFN_vkGetPhysicalDeviceImageFormatProperties =
+    unsafe extern "system" fn(
+        VkPhysicalDevice,
+        i32,
+        i32,
+        i32,
+        u32,
+        u32,
+        *mut VkImageFormatProperties,
+    ) -> VkResult;
 pub(crate) type PFN_vkGetPhysicalDeviceSurfaceSupportKHR =
     unsafe extern "system" fn(VkPhysicalDevice, u32, VkSurfaceKHR, *mut u32) -> VkResult;
 pub(crate) type PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR =
@@ -425,6 +475,8 @@ pub(crate) type PFN_vkAcquireNextImageKHR = unsafe extern "system" fn(
 ) -> VkResult;
 pub(crate) type PFN_vkQueuePresentKHR =
     unsafe extern "system" fn(VkQueue, *const VkPresentInfoKHR) -> VkResult;
+pub(crate) type PFN_vkWaitForPresentKHR =
+    unsafe extern "system" fn(VkDevice, VkSwapchainKHR, u64, u64) -> VkResult;
 pub(crate) type PFN_vkQueueWaitIdle = unsafe extern "system" fn(VkQueue) -> VkResult;
 pub(crate) type PFN_vkCreateShaderModule = unsafe extern "system" fn(
     VkDevice,
@@ -529,6 +581,8 @@ pub(crate) type PFN_vkEnumeratePhysicalDevices =
     unsafe extern "system" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult;
 pub(crate) type PFN_vkGetPhysicalDeviceProperties =
     unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties);
+pub(crate) type PFN_vkGetPhysicalDeviceFeatures =
+    unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures);
 pub(crate) type PFN_vkGetPhysicalDeviceFeatures2 =
     unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2);
 pub(crate) type PFN_vkGetPhysicalDeviceQueueFamilyProperties =
@@ -537,6 +591,8 @@ pub(crate) type PFN_vkGetPhysicalDeviceMemoryProperties =
     unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
 pub(crate) type PFN_vkGetPhysicalDeviceMemoryProperties2 =
     unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties2);
+pub(crate) type PFN_vkGetPhysicalDeviceProperties2 =
+    unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2);
 pub(crate) type PFN_vkCreateDevice = unsafe extern "system" fn(
     VkPhysicalDevice,
     *const VkDeviceCreateInfo,
@@ -661,6 +717,8 @@ pub(crate) type PFN_vkDestroyPipelineCache =
     unsafe extern "system" fn(VkDevice, VkPipelineCache, *const c_void);
 pub(crate) type PFN_vkGetPipelineCacheData =
     unsafe extern "system" fn(VkDevice, VkPipelineCache, *mut usize, *mut c_void) -> VkResult;
+pub(crate) type PFN_vkMergePipelineCaches =
+    unsafe extern "system" fn(VkDevice, VkPipelineCache, u32, *const VkPipelineCache) -> VkResult;
 pub(crate) type PFN_vkCreateQueryPool = unsafe extern "system" fn(
     VkDevice,
     *const VkQueryPoolCreateInfo,
@@ -707,6 +765,12 @@ pub(crate) type PFN_vkDestroyDebugUtilsMessengerEXT =
 pub(crate) type PFN_vkCreateRenderPass = unsafe extern "system" fn(
     VkDevice,
     *const VkRenderPassCreateInfo,
+    *const c_void,
+    *mut VkRenderPass,
+) -> VkResult;
+pub(crate) type PFN_vkCreateRenderPass2 = unsafe extern "system" fn(
+    VkDevice,
+    *const VkRenderPassCreateInfo2,
     *const c_void,
     *mut VkRenderPass,
 ) -> VkResult;
@@ -1007,6 +1071,24 @@ pub(crate) struct VkExtent3D {
     pub width: u32,
     pub height: u32,
     pub depth: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct VkFormatProperties {
+    pub linear_tiling_features: u32,
+    pub optimal_tiling_features: u32,
+    pub buffer_features: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct VkImageFormatProperties {
+    pub max_extent: VkExtent3D,
+    pub max_mip_levels: u32,
+    pub max_array_layers: u32,
+    pub sample_counts: u32,
+    pub max_resource_size: u64,
 }
 
 #[repr(C)]
@@ -1359,6 +1441,11 @@ pub(crate) struct VkPhysicalDeviceFeatures {
     pub raw: [u32; 55],
 }
 
+/// Zero-based field indices in Vulkan's `VkPhysicalDeviceFeatures` layout.
+pub(crate) const CORE_FEATURE_SAMPLER_ANISOTROPY: usize = 19;
+pub(crate) const CORE_FEATURE_TEXTURE_COMPRESSION_BC: usize = 22;
+pub(crate) const CORE_FEATURE_PIPELINE_STATISTICS_QUERY: usize = 24;
+
 impl Default for VkPhysicalDeviceFeatures {
     fn default() -> Self {
         Self { raw: [0; 55] }
@@ -1521,6 +1608,107 @@ pub(crate) struct VkRenderPassCreateInfo {
     pub subpasses: *const VkSubpassDescription,
     pub dependency_count: u32,
     pub dependencies: *const VkSubpassDependency,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct VkAttachmentDescription2 {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: u32,
+    pub format: i32,
+    pub samples: i32,
+    pub load_op: i32,
+    pub store_op: i32,
+    pub stencil_load_op: i32,
+    pub stencil_store_op: i32,
+    pub initial_layout: i32,
+    pub final_layout: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct VkAttachmentReference2 {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub attachment: u32,
+    pub layout: i32,
+    pub aspect_mask: u32,
+}
+
+#[repr(C)]
+pub(crate) struct VkSubpassDescription2 {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: u32,
+    pub pipeline_bind_point: i32,
+    pub view_mask: u32,
+    pub input_attachment_count: u32,
+    pub p_input_attachments: *const VkAttachmentReference2,
+    pub color_attachment_count: u32,
+    pub p_color_attachments: *const VkAttachmentReference2,
+    pub p_resolve_attachments: *const VkAttachmentReference2,
+    pub p_depth_stencil_attachment: *const VkAttachmentReference2,
+    pub preserve_attachment_count: u32,
+    pub p_preserve_attachments: *const u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct VkSubpassDependency2 {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub src_subpass: u32,
+    pub dst_subpass: u32,
+    pub src_stage_mask: u32,
+    pub dst_stage_mask: u32,
+    pub src_access_mask: u32,
+    pub dst_access_mask: u32,
+    pub dependency_flags: u32,
+    pub view_offset: i32,
+}
+
+#[repr(C)]
+pub(crate) struct VkRenderPassCreateInfo2 {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: u32,
+    pub attachment_count: u32,
+    pub attachments: *const VkAttachmentDescription2,
+    pub subpass_count: u32,
+    pub subpasses: *const VkSubpassDescription2,
+    pub dependency_count: u32,
+    pub dependencies: *const VkSubpassDependency2,
+    pub correlated_view_mask_count: u32,
+    pub correlated_view_masks: *const u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct VkSubpassDescriptionDepthStencilResolve {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub depth_resolve_mode: u32,
+    pub stencil_resolve_mode: u32,
+    pub p_depth_stencil_resolve_attachment: *const VkAttachmentReference2,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct VkPhysicalDeviceDepthStencilResolveProperties {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub supported_depth_resolve_modes: u32,
+    pub supported_stencil_resolve_modes: u32,
+    pub independent_resolve_none: u32,
+    pub independent_resolve: u32,
+}
+
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceProperties2 {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub properties: VkPhysicalDeviceProperties,
 }
 
 #[repr(C)]
@@ -1719,6 +1907,46 @@ pub(crate) struct VkPresentInfoKHR {
 }
 
 #[repr(C)]
+#[derive(Default)]
+pub(crate) struct VkPhysicalDevicePresentIdFeaturesKHR {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub present_id: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct VkPhysicalDevicePresentWaitFeaturesKHR {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub present_wait: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub swapchain_maintenance_1: u32,
+}
+
+#[repr(C)]
+pub(crate) struct VkPresentIdKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub swapchain_count: u32,
+    pub p_present_ids: *const u64,
+}
+
+#[repr(C)]
+pub(crate) struct VkSwapchainPresentFenceInfoKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub swapchain_count: u32,
+    pub p_fences: *const VkFence,
+}
+
+#[repr(C)]
 pub(crate) struct VkShaderModuleCreateInfo {
     pub s_type: u32,
     pub p_next: *const c_void,
@@ -1744,6 +1972,14 @@ pub(crate) struct VkDescriptorSetLayoutCreateInfo {
     pub flags: u32,
     pub binding_count: u32,
     pub p_bindings: *const VkDescriptorSetLayoutBinding,
+}
+
+#[repr(C)]
+pub(crate) struct VkDescriptorSetLayoutBindingFlagsCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub binding_count: u32,
+    pub p_binding_flags: *const u32,
 }
 
 #[repr(C)]

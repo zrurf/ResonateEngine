@@ -22,14 +22,16 @@ impl Device {
         if !self.supports_queue(desc.queue) {
             return Err(RhiError::UnsupportedQueue(desc.queue));
         }
-        let mut state = self.lock_state();
-        let handle = state
-            .command_pools
-            .insert(CommandPoolResource { desc: desc.clone() });
+        let handle = {
+            let mut state = self.lock_state();
+            state
+                .command_pools
+                .insert(CommandPoolResource { desc: desc.clone() })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_command_pool(handle, &desc)
         {
-            state.command_pools.remove(handle);
+            self.lock_state().command_pools.remove(handle);
             return Err(error);
         }
         Ok(handle)
@@ -48,23 +50,25 @@ impl Device {
     }
 
     pub fn destroy_command_pool(&self, handle: CommandPoolHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state.command_lists.values().any(|list| list.pool == handle) {
-            return Err(RhiError::ResourceInUse(
-                "command pool still has command lists",
-            ));
+        let resource = {
+            let mut state = self.lock_state();
+            if state.command_lists.values().any(|list| list.pool == handle) {
+                return Err(RhiError::ResourceInUse(
+                    "command pool still has command lists",
+                ));
+            }
+            state
+                .command_pools
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("command pool"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_command_pool(handle)
+        {
+            self.lock_state().command_pools.restore(handle, resource);
+            return Err(error);
         }
-        if state.command_pools.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("command pool"));
-        }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_command_pool(handle)?;
-        }
-        state
-            .command_pools
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("command pool"))
+        Ok(())
     }
 
     /// Reset a command pool after all of its command lists have completed.
@@ -74,24 +78,28 @@ impl Device {
     /// list handles remain valid and return to the initial state with their
     /// recorded commands cleared.
     pub fn reset_command_pool(&self, handle: CommandPoolHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state.command_pools.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("command pool"));
-        }
-        if state.command_lists.values().any(|list| {
-            list.pool == handle
-                && matches!(
-                    list.state,
-                    CommandListState::Recording | CommandListState::Executable
-                )
-        }) {
-            return Err(RhiError::ResourceInUse(
-                "command pool still has unfinished command lists",
-            ));
+        {
+            let state = self.lock_state();
+            if state.command_pools.get(handle).is_none() {
+                return Err(RhiError::InvalidHandle("command pool"));
+            }
+            if state.command_lists.values().any(|list| {
+                list.pool == handle
+                    && (list.submitting
+                        || matches!(
+                            list.state,
+                            CommandListState::Recording | CommandListState::Executable
+                        ))
+            }) {
+                return Err(RhiError::ResourceInUse(
+                    "command pool still has unfinished command lists",
+                ));
+            }
         }
         if let Some(backend) = &self.backend_device {
             backend.reset_command_pool(handle)?;
         }
+        let mut state = self.lock_state();
         for list in state.command_lists.values_mut() {
             if list.pool == handle {
                 list.reset();
@@ -104,87 +112,106 @@ impl Device {
         &self,
         pool: CommandPoolHandle,
     ) -> Result<CommandListHandle, RhiError> {
-        let mut state = self.lock_state();
-        if state.command_pools.get(pool).is_none() {
-            return Err(RhiError::InvalidHandle("command pool"));
-        }
-        let handle = state.command_lists.insert(CommandListResource::new(pool));
+        let handle = {
+            let mut state = self.lock_state();
+            if state.command_pools.get(pool).is_none() {
+                return Err(RhiError::InvalidHandle("command pool"));
+            }
+            state.command_lists.insert(CommandListResource::new(pool))
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_command_list(handle, pool)
         {
-            state.command_lists.remove(handle);
+            self.lock_state().command_lists.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_command_list(&self, handle: CommandListHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        let list = state
-            .command_lists
-            .get(handle)
-            .ok_or(RhiError::InvalidHandle("command list"))?;
-        if list.state == CommandListState::Recording {
-            return Err(RhiError::ResourceInUse("command list is still recording"));
+        let resource = {
+            let mut state = self.lock_state();
+            let list = state
+                .command_lists
+                .get(handle)
+                .ok_or(RhiError::InvalidHandle("command list"))?;
+            if list.state == CommandListState::Recording {
+                return Err(RhiError::ResourceInUse("command list is still recording"));
+            }
+            if list.submitting {
+                return Err(RhiError::ResourceInUse("command list is being submitted"));
+            }
+            state
+                .command_lists
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("command list"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_command_list(handle)
+        {
+            self.lock_state().command_lists.restore(handle, resource);
+            return Err(error);
         }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_command_list(handle)?;
-        }
-        state
-            .command_lists
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("command list"))
+        Ok(())
     }
 
     pub fn begin_command_list(&self, handle: CommandListHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        let list = state
-            .command_lists
-            .get(handle)
-            .ok_or(RhiError::InvalidHandle("command list"))?;
-        match list.state {
-            CommandListState::Initial => {}
-            CommandListState::Recording
-            | CommandListState::Executable
-            | CommandListState::Submitted => return Err(RhiError::CommandListAlreadyUsed),
+        {
+            let state = self.lock_state();
+            let list = state
+                .command_lists
+                .get(handle)
+                .ok_or(RhiError::InvalidHandle("command list"))?;
+            match list.state {
+                CommandListState::Initial => {}
+                CommandListState::Recording
+                | CommandListState::Executable
+                | CommandListState::Submitted => return Err(RhiError::CommandListAlreadyUsed),
+            }
         }
         if let Some(backend) = &self.backend_device {
             backend.begin_command_list(handle)?;
         }
+        let mut state = self.lock_state();
         let list = state
             .command_lists
             .get_mut(handle)
-            .expect("validated command list remains present");
+            .ok_or(RhiError::InvalidHandle("command list"))?;
         list.state = CommandListState::Recording;
+        list.recording_thread = Some(std::thread::current().id());
         list.encoder = None;
         Ok(())
     }
 
     pub fn end_command_list(&self, handle: CommandListHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        let list = state
-            .command_lists
-            .get(handle)
-            .ok_or(RhiError::InvalidHandle("command list"))?;
-        match list.state {
-            CommandListState::Recording => {
-                if list.encoder.is_some() {
-                    return Err(RhiError::EncoderStillOpen);
+        {
+            let state = self.lock_state();
+            let list = state
+                .command_lists
+                .get(handle)
+                .ok_or(RhiError::InvalidHandle("command list"))?;
+            match list.state {
+                CommandListState::Recording => {
+                    check_recording_thread(list)?;
+                    if list.encoder.is_some() {
+                        return Err(RhiError::EncoderStillOpen);
+                    }
                 }
+                CommandListState::Initial
+                | CommandListState::Executable
+                | CommandListState::Submitted => return Err(RhiError::CommandListNotRecording),
             }
-            CommandListState::Initial
-            | CommandListState::Executable
-            | CommandListState::Submitted => return Err(RhiError::CommandListNotRecording),
         }
         if let Some(backend) = &self.backend_device {
             backend.end_command_list(handle)?;
         }
+        let mut state = self.lock_state();
         let list = state
             .command_lists
             .get_mut(handle)
-            .expect("validated command list remains present");
+            .ok_or(RhiError::InvalidHandle("command list"))?;
         list.state = CommandListState::Executable;
+        list.recording_thread = None;
         Ok(())
     }
 
@@ -281,7 +308,7 @@ impl Device {
         offset: u64,
         size: u64,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         check_recording_encoder(&state, list, "copy_buffer", &[EncoderKind::Transfer])?;
         let src_desc = state
             .buffers
@@ -334,9 +361,11 @@ impl Device {
                 size: dst_desc.size,
             });
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.record_copy_buffer(list, src, dst, offset, size)?;
         }
+        let mut state = self.lock_state();
         let list = state
             .command_lists
             .get_mut(list)
@@ -359,7 +388,7 @@ impl Device {
         size: u64,
         data: u32,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         check_recording_encoder(&state, list, "fill_buffer", &[EncoderKind::Transfer])?;
         let desc = state
             .buffers
@@ -391,9 +420,11 @@ impl Device {
                 desc.size
             )));
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.record_fill_buffer(list, dst, offset, size, data)?;
         }
+        let mut state = self.lock_state();
         let list = state
             .command_lists
             .get_mut(list)
@@ -413,7 +444,7 @@ impl Device {
         list: CommandListHandle,
         barriers: &[Barrier],
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         check_recording_encoder(
             &state,
             list,
@@ -482,9 +513,11 @@ impl Device {
                 }
             }
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.record_barrier(list, barriers)?;
         }
+        let mut state = self.lock_state();
         let list = state
             .command_lists
             .get_mut(list)
@@ -510,6 +543,7 @@ impl Device {
             if command_list.state != CommandListState::Recording {
                 return Err(RhiError::CommandListNotRecording);
             }
+            check_recording_thread(command_list)?;
             if command_list.encoder.is_some() {
                 return Err(RhiError::EncoderAlreadyOpen);
             }
@@ -558,47 +592,68 @@ impl Device {
         expected: OpenEncoder,
         force: bool,
     ) -> Result<(), RhiError> {
+        let open = {
+            let state = self.lock_state();
+            let command_list = state
+                .command_lists
+                .get(list)
+                .ok_or(RhiError::InvalidHandle("command list"))?;
+            if command_list.state != CommandListState::Recording {
+                return Err(RhiError::CommandListNotRecording);
+            }
+            check_recording_thread(command_list)?;
+            match command_list.encoder {
+                Some(open) if open == expected => {
+                    let unbalanced = if !command_list.encoder_state.active_queries.is_empty() {
+                        Some("active queries must be ended before closing the encoder")
+                    } else if command_list.encoder_state.debug_label_depth != 0 {
+                        Some("debug label scopes must be ended before closing the encoder")
+                    } else {
+                        None
+                    };
+                    if let Some(message) = unbalanced
+                        && !force
+                    {
+                        return Err(RhiError::UnbalancedEncoderScope(message.to_string()));
+                    }
+                    open
+                }
+                Some(_) => {
+                    return Err(RhiError::InvalidArgument(
+                        "encoder end does not match the open encoder".to_string(),
+                    ));
+                }
+                None => {
+                    return Err(RhiError::InvalidArgument(
+                        "no matching encoder is open on the command list".to_string(),
+                    ));
+                }
+            }
+        };
+        let backend_result = if matches!(open, OpenEncoder::RenderPass { .. })
+            && let Some(backend) = &self.backend_device
+        {
+            backend.end_render_pass(list)
+        } else {
+            Ok(())
+        };
         let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
             .ok_or(RhiError::InvalidHandle("command list"))?;
-        if command_list.state != CommandListState::Recording {
-            return Err(RhiError::CommandListNotRecording);
-        }
-        match command_list.encoder {
-            Some(open) if open == expected => {
-                let unbalanced = if !command_list.encoder_state.active_queries.is_empty() {
-                    Some("active queries must be ended before closing the encoder")
-                } else if command_list.encoder_state.debug_label_depth != 0 {
-                    Some("debug label scopes must be ended before closing the encoder")
-                } else {
-                    None
-                };
-                if let Some(message) = unbalanced
-                    && !force
-                {
-                    return Err(RhiError::UnbalancedEncoderScope(message.to_string()));
-                }
-                let backend_result = if matches!(open, OpenEncoder::RenderPass { .. })
-                    && let Some(backend) = &self.backend_device
-                {
-                    backend.end_render_pass(list)
-                } else {
-                    Ok(())
-                };
-                command_list.encoder = None;
-                command_list.encoder_state = crate::state::EncoderState::default();
-                backend_result?;
-                Ok(())
-            }
-            Some(_) => Err(RhiError::InvalidArgument(
-                "encoder end does not match the open encoder".to_string(),
-            )),
-            None => Err(RhiError::InvalidArgument(
-                "no matching encoder is open on the command list".to_string(),
-            )),
-        }
+        command_list.encoder = None;
+        command_list.encoder_state = crate::state::EncoderState::default();
+        backend_result?;
+        Ok(())
+    }
+}
+
+pub(crate) fn check_recording_thread(list: &CommandListResource) -> Result<(), RhiError> {
+    if list.recording_thread != Some(std::thread::current().id()) {
+        Err(RhiError::CommandListWrongThread)
+    } else {
+        Ok(())
     }
 }
 
@@ -615,6 +670,7 @@ pub(crate) fn check_recording_encoder(
     if list.state != CommandListState::Recording {
         return Err(RhiError::CommandListNotRecording);
     }
+    check_recording_thread(list)?;
     if let Some(encoder) = list.encoder {
         if !allowed.contains(&encoder.kind()) {
             return Err(RhiError::InvalidCommandForEncoder {

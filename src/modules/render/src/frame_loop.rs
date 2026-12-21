@@ -263,6 +263,7 @@ impl RenderFrameLoop {
         let pool = device.create_query_pool(QueryPoolDesc {
             query_type: QueryType::Timestamp,
             count,
+            ..Default::default()
         })?;
         self.timing = Some(FrameTimingState {
             pool,
@@ -562,7 +563,8 @@ impl RenderFrameLoop {
             ((base_extent.width as f32 * scale).round() as u32).clamp(1, base_extent.width.max(1));
         let height = ((base_extent.height as f32 * scale).round() as u32)
             .clamp(1, base_extent.height.max(1));
-        let resolution = graph.resolve(ViewportExtent { width, height })?;
+        let resolution =
+            graph.resolve_with_caps(ViewportExtent { width, height }, &device.caps())?;
         self.set_resolution(device, graph, &resolution)
     }
 
@@ -609,10 +611,13 @@ impl RenderFrameLoop {
         pass_recorder: &mut dyn PassRecorder,
     ) -> Result<resonate_rhi::SwapchainInfo, FrameLoopError> {
         let info = self.resize(device, width, height, pass_recorder)?;
-        let resolution = graph.resolve(ViewportExtent {
-            width: info.width,
-            height: info.height,
-        })?;
+        let resolution = graph.resolve_with_caps(
+            ViewportExtent {
+                width: info.width,
+                height: info.height,
+            },
+            &device.caps(),
+        )?;
         self.set_resolution(device, graph, &resolution)?;
         self.driver.drain_retired(device);
         Ok(info)

@@ -1,14 +1,18 @@
 //! Vulkan validation-layer diagnostics collected from debug utils callbacks.
 
+use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
+use resonate_rhi::{RhiDiagnostic, RhiDiagnosticSeverity};
 
 use crate::ffi::{
     VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT, VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
     VkDebugUtilsMessengerCallbackDataEXT,
 };
+
+const MAX_PENDING_DIAGNOSTICS: usize = 256;
 
 /// Aggregated validation-layer messages delivered through the Vulkan debug
 /// utils messenger. The report is safe to read from host threads while the
@@ -18,6 +22,7 @@ pub struct ValidationReport {
     errors: AtomicU64,
     warnings: AtomicU64,
     last_message: Mutex<Option<String>>,
+    pending: Mutex<VecDeque<RhiDiagnostic>>,
 }
 
 impl ValidationReport {
@@ -33,13 +38,30 @@ impl ValidationReport {
         self.last_message.lock().clone()
     }
 
+    /// Drain queued validation messages for forwarding to engine diagnostics.
+    pub fn drain_messages(&self) -> Vec<RhiDiagnostic> {
+        self.pending.lock().drain(..).collect()
+    }
+
     fn record(&self, severity: u32, message: String) {
-        if severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT != 0 {
+        let diagnostic_severity = if severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT != 0 {
             self.errors.fetch_add(1, Ordering::Relaxed);
+            RhiDiagnosticSeverity::Error
         } else if severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT != 0 {
             self.warnings.fetch_add(1, Ordering::Relaxed);
+            RhiDiagnosticSeverity::Warning
         } else {
             return;
+        };
+        {
+            let mut pending = self.pending.lock();
+            while pending.len() >= MAX_PENDING_DIAGNOSTICS {
+                pending.pop_front();
+            }
+            pending.push_back(RhiDiagnostic {
+                severity: diagnostic_severity,
+                message: message.clone(),
+            });
         }
         if let Some(mut slot) = self.last_message.try_lock() {
             *slot = Some(message);
@@ -76,4 +98,32 @@ pub(crate) unsafe extern "system" fn validation_callback(
     };
     report.record(severity, message);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation_report_drains_bounded_diagnostics() {
+        let report = ValidationReport::default();
+        report.record(
+            VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+            "first warning".to_string(),
+        );
+        report.record(
+            VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+            "second error".to_string(),
+        );
+        let drained = report.drain_messages();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].severity, RhiDiagnosticSeverity::Warning);
+        assert_eq!(drained[0].message, "first warning");
+        assert_eq!(drained[1].severity, RhiDiagnosticSeverity::Error);
+        assert_eq!(drained[1].message, "second error");
+        assert!(report.drain_messages().is_empty());
+        assert_eq!(report.error_count(), 1);
+        assert_eq!(report.warning_count(), 1);
+        assert_eq!(report.last_message().as_deref(), Some("second error"));
+    }
 }

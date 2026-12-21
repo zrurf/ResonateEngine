@@ -350,3 +350,470 @@ fn lowering_emits_region_scoped_subpass_dependencies() {
 "
     ));
 }
+
+#[test]
+fn lowering_pairs_resolve_source_and_target_and_excludes_target_from_attachments() {
+    let mut graph = RenderGraph::new();
+    let msaa_color = graph
+        .create_resource(
+            ResourceDesc::new(
+                "scene.msaa",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_formats([TextureFormat::Rgba8Unorm])
+            .with_sample_counts([4]),
+        )
+        .unwrap();
+    let resolved = graph
+        .create_resource(
+            ResourceDesc::new(
+                "scene.resolved",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_formats([TextureFormat::Rgba8Unorm])
+            .with_sample_counts([1]),
+        )
+        .unwrap();
+    let pass = graph
+        .add_pass(
+            PassDesc::new("resolve", PassKind::Graphics)
+                .read_with(msaa_color, ResourceAccess::ResolveSource)
+                .write_with(
+                    msaa_color,
+                    color(AttachmentLoadOp::Clear, AttachmentStoreOp::Store),
+                )
+                .write_with(resolved, ResourceAccess::ResolveTarget)
+                .side_effect(),
+        )
+        .unwrap();
+    let plan = graph.compile().unwrap();
+    assert_eq!(plan.render_pass_groups().len(), 1);
+    let group = plan.render_pass_group(0).unwrap();
+    assert_eq!(group.passes, vec![pass]);
+    assert_eq!(group.attachments, vec![msaa_color]);
+    let lowering = plan.render_pass_group_lowering(0).unwrap();
+    assert_eq!(lowering.attachments.len(), 1);
+    let attachment = &lowering.attachments[0];
+    assert_eq!(attachment.resource, msaa_color);
+    assert_eq!(attachment.role, AttachmentRole::Color);
+    assert_eq!(attachment.resolve_target, Some(resolved));
+    assert_eq!(attachment.store_op, AttachmentStoreOp::DontCare);
+    assert!(attachment.memoryless_candidate);
+    assert!(plan.lifetime(resolved).is_some());
+    let dump = graph.dump_plan(&plan);
+    assert!(dump.contains(&format!("resolve=scene.resolved#{}\n", resolved.0)));
+}
+
+#[test]
+fn resolve_target_prevents_merging_with_a_later_color_attachment_pass() {
+    let mut graph = RenderGraph::new();
+    let msaa_color = graph
+        .create_resource(
+            ResourceDesc::new(
+                "scene.msaa",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_formats([TextureFormat::Rgba8Unorm])
+            .with_sample_counts([4]),
+        )
+        .unwrap();
+    let resolved = graph
+        .create_resource(
+            ResourceDesc::new(
+                "scene.resolved",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_formats([TextureFormat::Rgba8Unorm])
+            .with_sample_counts([1]),
+        )
+        .unwrap();
+    let resolve_pass = graph
+        .add_pass(
+            PassDesc::new("resolve", PassKind::Graphics)
+                .read_with(msaa_color, ResourceAccess::ResolveSource)
+                .write_with(
+                    msaa_color,
+                    color(AttachmentLoadOp::Clear, AttachmentStoreOp::Store),
+                )
+                .write_with(resolved, ResourceAccess::ResolveTarget),
+        )
+        .unwrap();
+    let post_pass = graph
+        .add_pass(
+            PassDesc::new("post", PassKind::Graphics)
+                .write_with(
+                    resolved,
+                    color(AttachmentLoadOp::Load, AttachmentStoreOp::Store),
+                )
+                .side_effect(),
+        )
+        .unwrap();
+    let plan = graph.compile().unwrap();
+    assert_eq!(plan.render_pass_groups().len(), 2);
+    assert_eq!(
+        plan.render_pass_group(0).unwrap().passes,
+        vec![resolve_pass]
+    );
+    assert_eq!(plan.render_pass_group(1).unwrap().passes, vec![post_pass]);
+    assert_eq!(
+        plan.render_pass_group(1).unwrap().attachments,
+        vec![resolved]
+    );
+}
+
+#[test]
+fn add_pass_rejects_unpaired_or_incompatible_resolve_accesses() {
+    let mut graph = RenderGraph::new();
+    let msaa_color = graph
+        .create_resource(
+            ResourceDesc::new("msaa", ResourceKind::Texture2D, ResourceLifetime::Transient)
+                .with_formats([TextureFormat::Rgba8Unorm])
+                .with_sample_counts([4]),
+        )
+        .unwrap();
+    let single = graph
+        .create_resource(
+            ResourceDesc::new(
+                "single",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_formats([TextureFormat::Rgba8Unorm])
+            .with_sample_counts([1]),
+        )
+        .unwrap();
+    let other_format = graph
+        .create_resource(
+            ResourceDesc::new(
+                "other-format",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_formats([TextureFormat::Rgba16Float])
+            .with_sample_counts([1]),
+        )
+        .unwrap();
+
+    let unpaired = graph
+        .add_pass(
+            PassDesc::new("unpaired", PassKind::Graphics)
+                .read_with(msaa_color, ResourceAccess::ResolveSource)
+                .write_with(
+                    msaa_color,
+                    color(AttachmentLoadOp::Clear, AttachmentStoreOp::DontCare),
+                )
+                .side_effect(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        unpaired,
+        resonate_render::graph::GraphError::InvalidResolve { .. }
+    ));
+
+    let non_multisampled_source = graph
+        .add_pass(
+            PassDesc::new("non-msaa-source", PassKind::Graphics)
+                .read_with(single, ResourceAccess::ResolveSource)
+                .write_with(
+                    single,
+                    color(AttachmentLoadOp::Clear, AttachmentStoreOp::DontCare),
+                )
+                .write_with(other_format, ResourceAccess::ResolveTarget)
+                .side_effect(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        non_multisampled_source,
+        resonate_render::graph::GraphError::InvalidResolve { .. }
+    ));
+
+    let mismatched_format = graph
+        .add_pass(
+            PassDesc::new("mismatched-format", PassKind::Graphics)
+                .read_with(msaa_color, ResourceAccess::ResolveSource)
+                .write_with(
+                    msaa_color,
+                    color(AttachmentLoadOp::Clear, AttachmentStoreOp::DontCare),
+                )
+                .write_with(other_format, ResourceAccess::ResolveTarget)
+                .side_effect(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        mismatched_format,
+        resonate_render::graph::GraphError::InvalidResolve { .. }
+    ));
+}
+
+#[test]
+fn transfer_pass_resolve_validation_rejects_unpaired_and_depth_pairs() {
+    let mut graph = RenderGraph::new();
+    let msaa_color = graph
+        .create_resource(
+            ResourceDesc::new("msaa", ResourceKind::Texture2D, ResourceLifetime::Transient)
+                .with_formats([TextureFormat::Rgba8Unorm])
+                .with_sample_counts([4]),
+        )
+        .unwrap();
+    let resolved = graph
+        .create_resource(
+            ResourceDesc::new(
+                "resolved",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_formats([TextureFormat::Rgba8Unorm])
+            .with_sample_counts([1]),
+        )
+        .unwrap();
+    let unpaired = graph
+        .add_pass(
+            PassDesc::new("transfer-unpaired", PassKind::Transfer)
+                .read_with(msaa_color, ResourceAccess::ResolveSource)
+                .side_effect(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        unpaired,
+        resonate_render::graph::GraphError::InvalidResolve { .. }
+    ));
+
+    let depth_msaa = graph
+        .create_resource(
+            ResourceDesc::new(
+                "depth-msaa",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_formats([TextureFormat::D32Float])
+            .with_sample_counts([4]),
+        )
+        .unwrap();
+    let depth_single = graph
+        .create_resource(
+            ResourceDesc::new(
+                "depth-single",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_formats([TextureFormat::D32Float])
+            .with_sample_counts([1]),
+        )
+        .unwrap();
+    let depth_resolve = graph
+        .add_pass(
+            PassDesc::new("transfer-depth-resolve", PassKind::Transfer)
+                .read_with(depth_msaa, ResourceAccess::ResolveSource)
+                .write_with(depth_single, ResourceAccess::ResolveTarget)
+                .side_effect(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        depth_resolve,
+        resonate_render::graph::GraphError::InvalidResolve { .. }
+    ));
+
+    // A valid transfer resolve can still be declared once the invalid ones are rejected.
+    let paired = graph.add_pass(
+        PassDesc::new("transfer-resolve", PassKind::Transfer)
+            .read_with(msaa_color, ResourceAccess::ResolveSource)
+            .write_with(resolved, ResourceAccess::ResolveTarget)
+            .side_effect(),
+    );
+    assert!(paired.is_ok());
+}
+
+#[test]
+fn lowering_supports_color_to_input_attachment_transition_between_subpasses() {
+    let mut graph = RenderGraph::new();
+    let color_target = texture(
+        &mut graph,
+        "color",
+        TextureFormat::Rgba8Unorm,
+        ResourceLifetime::Transient,
+    );
+    let p0 = graph
+        .add_pass(
+            PassDesc::new("p0", PassKind::Graphics)
+                .write_with(
+                    color_target,
+                    color(AttachmentLoadOp::Clear, AttachmentStoreOp::Store),
+                )
+                .side_effect(),
+        )
+        .unwrap();
+    let p1 = graph
+        .add_pass(
+            PassDesc::new("p1", PassKind::Graphics)
+                .read_with(color_target, ResourceAccess::InputAttachmentRead)
+                .side_effect(),
+        )
+        .unwrap();
+    let plan = graph.compile().unwrap();
+    assert_eq!(plan.render_pass_groups().len(), 1);
+    assert_eq!(plan.render_pass_group(0).unwrap().passes, vec![p0, p1]);
+    let lowering = plan.render_pass_group_lowering(0).unwrap();
+    let color_plan = lowering
+        .attachments
+        .iter()
+        .find(|attachment| attachment.resource == color_target)
+        .unwrap();
+    assert_eq!(color_plan.role, AttachmentRole::Color);
+    assert_eq!(color_plan.first_pass, p0);
+    assert_eq!(color_plan.last_pass, p1);
+
+    assert_eq!(lowering.subpasses[0].color_attachments, vec![color_target]);
+    assert!(lowering.subpasses[0].input_attachments.is_empty());
+    assert!(lowering.subpasses[1].color_attachments.is_empty());
+    assert_eq!(lowering.subpasses[1].input_attachments, vec![color_target]);
+    let dependency = lowering.subpasses[1]
+        .dependencies_before
+        .iter()
+        .find(|dependency| dependency.resource == color_target)
+        .unwrap();
+    assert_eq!(
+        dependency.kind,
+        DependencyReason::ReadAfterWrite {
+            resource: color_target
+        }
+    );
+    assert_eq!(dependency.src_role, AttachmentRole::Color);
+    assert_eq!(dependency.dst_role, AttachmentRole::Input);
+    assert!(dependency.region_scoped);
+}
+
+#[test]
+fn lowering_preserves_gap_attachments_across_intermediate_subpasses() {
+    let mut graph = RenderGraph::new();
+    let color_a = texture(
+        &mut graph,
+        "color-a",
+        TextureFormat::Rgba8Unorm,
+        ResourceLifetime::Transient,
+    );
+    let color_b = texture(
+        &mut graph,
+        "color-b",
+        TextureFormat::Rgba8Unorm,
+        ResourceLifetime::Transient,
+    );
+    let p0 = graph
+        .add_pass(
+            PassDesc::new("p0", PassKind::Graphics)
+                .write_with(
+                    color_a,
+                    color(AttachmentLoadOp::Clear, AttachmentStoreOp::Store),
+                )
+                .side_effect(),
+        )
+        .unwrap();
+    let p1 = graph
+        .add_pass(
+            PassDesc::new("p1", PassKind::Graphics)
+                .write_with(
+                    color_b,
+                    color(AttachmentLoadOp::Clear, AttachmentStoreOp::Store),
+                )
+                .side_effect(),
+        )
+        .unwrap();
+    let p2 = graph
+        .add_pass(
+            PassDesc::new("p2", PassKind::Graphics)
+                .write_with(
+                    color_a,
+                    color(AttachmentLoadOp::Load, AttachmentStoreOp::Store),
+                )
+                .side_effect(),
+        )
+        .unwrap();
+    let plan = graph.compile().unwrap();
+    assert_eq!(plan.render_pass_groups().len(), 1);
+    assert_eq!(plan.render_pass_group(0).unwrap().passes, vec![p0, p1, p2]);
+    let lowering = plan.render_pass_group_lowering(0).unwrap();
+    assert!(lowering.subpasses[0].preserve_attachments.is_empty());
+    assert_eq!(lowering.subpasses[1].preserve_attachments, vec![color_a]);
+    assert_eq!(lowering.subpasses[1].color_attachments, vec![color_b]);
+    assert!(lowering.subpasses[2].preserve_attachments.is_empty());
+}
+
+#[test]
+fn lowering_pairs_depth_resolve_and_preserves_resolve_modes() {
+    use resonate_render::graph::DepthStencilResolveMode;
+
+    let mut graph = RenderGraph::new();
+    let depth_msaa = graph
+        .create_resource(
+            ResourceDesc::new(
+                "depth.msaa",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_formats([TextureFormat::D32Float])
+            .with_sample_counts([4]),
+        )
+        .unwrap();
+    let depth_resolved = graph
+        .create_resource(
+            ResourceDesc::new(
+                "depth.resolved",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_formats([TextureFormat::D32Float])
+            .with_sample_counts([1]),
+        )
+        .unwrap();
+    let pass = graph
+        .add_pass(
+            PassDesc::new("depth-resolve", PassKind::Graphics)
+                .read_with(depth_msaa, ResourceAccess::ResolveSource)
+                .write_with(
+                    depth_msaa,
+                    depth(AttachmentLoadOp::Clear, AttachmentStoreOp::DontCare),
+                )
+                .write_with(depth_resolved, ResourceAccess::ResolveTarget)
+                .with_depth_resolve_modes(
+                    DepthStencilResolveMode::Average,
+                    DepthStencilResolveMode::SampleZero,
+                )
+                .side_effect(),
+        )
+        .unwrap();
+    let plan = graph.compile().unwrap();
+    assert_eq!(plan.render_pass_groups().len(), 1);
+    let group = plan.render_pass_group(0).unwrap();
+    assert_eq!(group.passes, vec![pass]);
+    assert_eq!(group.attachments, vec![depth_msaa]);
+    let lowering = plan.render_pass_group_lowering(0).unwrap();
+    assert_eq!(lowering.attachments.len(), 1);
+    let attachment = &lowering.attachments[0];
+    assert_eq!(attachment.resource, depth_msaa);
+    assert_eq!(attachment.role, AttachmentRole::DepthStencil);
+    assert_eq!(attachment.resolve_target, Some(depth_resolved));
+    assert_eq!(
+        attachment.depth_resolve_mode,
+        DepthStencilResolveMode::Average
+    );
+    assert_eq!(
+        attachment.stencil_resolve_mode,
+        DepthStencilResolveMode::SampleZero
+    );
+    assert_eq!(attachment.store_op, AttachmentStoreOp::DontCare);
+    assert!(attachment.memoryless_candidate);
+    let subpass = &lowering.subpasses[0];
+    assert_eq!(subpass.depth_stencil, Some(depth_msaa));
+    assert_eq!(subpass.resolve_attachments, vec![depth_resolved]);
+    let target_barrier = plan
+        .barriers_before(pass)
+        .find(|barrier| barrier.resource == depth_resolved)
+        .expect("resolve target has an initial transition barrier");
+    assert_eq!(
+        target_barrier.after,
+        resonate_render::graph::ResourceState::ResolveTarget
+    );
+}

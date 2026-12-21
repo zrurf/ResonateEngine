@@ -111,6 +111,7 @@ fn encoder_queue_compatibility_and_scope_balance_are_enforced() {
         .create_query_pool(QueryPoolDesc {
             query_type: QueryType::Occlusion,
             count: 1,
+            ..Default::default()
         })
         .unwrap();
     let encoder = device.begin_compute_encoder(query_list).unwrap();
@@ -232,8 +233,10 @@ fn framebuffer_validation_checks_usage_mip_shape_and_resolve_usage() {
             }],
             depth_stencil: None,
             input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
             subpass_count: 1,
             subpass_dependencies: Vec::new(),
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
     let view_for = |texture: resonate_rhi::TextureHandle,
@@ -313,8 +316,10 @@ fn framebuffer_validation_checks_usage_mip_shape_and_resolve_usage() {
             }],
             depth_stencil: None,
             input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
             subpass_count: 1,
             subpass_dependencies: Vec::new(),
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
     let resolve_target = device

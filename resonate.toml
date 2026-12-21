@@ -9,3 +9,13 @@ include = ["."]
 
 [build]
 default_profile = "dev"
+
+[third_party.vma]
+git = "https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git"
+tag = "v3.5.0"
+commit = "0f1a757da579831283413295cc7f3b47eb521c77"
+
+[third_party.vulkan_headers]
+git = "https://github.com/KhronosGroup/Vulkan-Headers.git"
+tag = "vulkan-sdk-1.4.370.0"
+commit = "ca4ece43971296ea761ab4d80425b2bdc142db71"

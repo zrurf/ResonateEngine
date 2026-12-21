@@ -318,4 +318,97 @@ fn pass_kind_and_memoryless_access_restrictions_are_enforced() {
                 .side_effect(),
         )
         .unwrap();
+    graph.compile().unwrap();
+    graph.mark_output(memoryless).unwrap();
+    assert!(matches!(
+        graph.compile(),
+        Err(GraphError::InvalidContract { resource, .. }) if resource == memoryless
+    ));
+}
+
+#[test]
+fn same_pass_attachment_feedback_loops_are_rejected() {
+    let mut graph = RenderGraph::new();
+    let color = texture(
+        &mut graph,
+        "color",
+        ResourceLifetime::Transient,
+        ResourceFlags::NONE,
+    );
+    assert!(matches!(
+        graph.add_pass(
+            PassDesc::new("color-input-feedback", PassKind::Graphics)
+                .read_with(color, ResourceAccess::InputAttachmentRead)
+                .write_with(
+                    color,
+                    ResourceAccess::ColorAttachmentWrite {
+                        load: AttachmentLoadOp::Clear,
+                        store: AttachmentStoreOp::DontCare,
+                    },
+                )
+        ),
+        Err(GraphError::InvalidAccess { resource, .. }) if resource == color
+    ));
+    let msaa = graph
+        .create_resource(
+            ResourceDesc::new("msaa", ResourceKind::Texture2D, ResourceLifetime::Transient)
+                .with_size(SizeExpr::FixedExtent {
+                    width: 16,
+                    height: 16,
+                    depth: 1,
+                })
+                .with_formats([TextureFormat::Rgba8Unorm])
+                .with_sample_counts([4]),
+        )
+        .unwrap();
+    let resolved = texture(
+        &mut graph,
+        "resolved",
+        ResourceLifetime::Transient,
+        ResourceFlags::NONE,
+    );
+    graph
+        .add_pass(
+            PassDesc::new("resolve", PassKind::Graphics)
+                .read_with(msaa, ResourceAccess::ResolveSource)
+                .write_with(
+                    msaa,
+                    ResourceAccess::ColorAttachmentWrite {
+                        load: AttachmentLoadOp::Clear,
+                        store: AttachmentStoreOp::DontCare,
+                    },
+                )
+                .write_with(resolved, ResourceAccess::ResolveTarget)
+                .side_effect(),
+        )
+        .unwrap();
+    let depth = graph
+        .create_resource(
+            ResourceDesc::new(
+                "depth",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_size(SizeExpr::FixedExtent {
+                width: 16,
+                height: 16,
+                depth: 1,
+            })
+            .with_formats([TextureFormat::D32Float]),
+        )
+        .unwrap();
+    graph
+        .add_pass(
+            PassDesc::new("depth-rmw", PassKind::Graphics)
+                .read_with(depth, ResourceAccess::DepthStencilRead)
+                .write_with(
+                    depth,
+                    ResourceAccess::DepthStencilAttachmentWrite {
+                        load: AttachmentLoadOp::Clear,
+                        store: AttachmentStoreOp::DontCare,
+                    },
+                )
+                .side_effect(),
+        )
+        .unwrap();
 }

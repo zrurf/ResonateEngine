@@ -150,43 +150,77 @@ impl Device {
                 "mapped buffer range size {size} does not fit host address space"
             ))
         })?;
-        let mut state = self.lock_state();
-        let buffer = state
-            .buffers
-            .get_mut(handle)
-            .ok_or(RhiError::InvalidHandle("buffer"))?;
-        if buffer.desc.memory == MemoryKind::DeviceLocal {
-            return Err(RhiError::InvalidArgument(
-                "DeviceLocal buffer memory is not host mappable".to_string(),
-            ));
-        }
-        if end > buffer.desc.size {
-            return Err(RhiError::InvalidArgument(format!(
-                "mapped buffer range [{offset}, {end}) exceeds buffer size {}",
-                buffer.desc.size
-            )));
-        }
-        if buffer.mapped {
-            return Err(RhiError::ResourceInUse("buffer is already mapped"));
-        }
-        let ptr = if let Some(backend) = &self.backend_device {
-            let ptr = backend.map_buffer(handle, offset, size)?;
-            if ptr.is_null() {
-                return Err(RhiError::BackendInitFailed(
-                    "backend returned a null mapped pointer".to_string(),
+        let null_mapped_ptr = {
+            let mut state = self.lock_state();
+            let buffer = state
+                .buffers
+                .get_mut(handle)
+                .ok_or(RhiError::InvalidHandle("buffer"))?;
+            if buffer.desc.memory == MemoryKind::DeviceLocal {
+                return Err(RhiError::InvalidArgument(
+                    "DeviceLocal buffer memory is not host mappable".to_string(),
                 ));
             }
-            ptr
-        } else {
-            let host_data = buffer.host_data.as_mut().ok_or(RhiError::InvalidArgument(
-                "buffer has no host-visible memory".to_string(),
-            ))?;
-            // SAFETY: `offset + size <= desc.size`, which matches host_data len
-            // for null-backend host-visible buffers.
-            unsafe { host_data.as_mut_ptr().add(offset as usize) }
+            if end > buffer.desc.size {
+                return Err(RhiError::InvalidArgument(format!(
+                    "mapped buffer range [{offset}, {end}) exceeds buffer size {}",
+                    buffer.desc.size
+                )));
+            }
+            if buffer.mapped {
+                return Err(RhiError::ResourceInUse("buffer is already mapped"));
+            }
+            buffer.mapped = true;
+            if self.backend_device.is_none() {
+                if let Some(host_data) = buffer.host_data.as_mut() {
+                    // SAFETY: `offset + size <= desc.size`, which matches host_data len
+                    // for null-backend host-visible buffers.
+                    Some(unsafe { host_data.as_mut_ptr().add(offset as usize) })
+                } else if let Some(allocation_handle) = buffer.allocation {
+                    let allocation = state
+                        .allocations
+                        .get_mut(allocation_handle)
+                        .ok_or(RhiError::InvalidHandle("allocation"))?;
+                    let host_data =
+                        allocation
+                            .host_data
+                            .as_mut()
+                            .ok_or(RhiError::InvalidArgument(
+                                "buffer allocation has no host-visible memory".to_string(),
+                            ))?;
+                    // SAFETY: `offset + size <= buffer desc size`, which was
+                    // validated against the allocation size at creation.
+                    Some(unsafe { host_data.as_mut_ptr().add(offset as usize) })
+                } else {
+                    return Err(RhiError::InvalidArgument(
+                        "buffer has no host-visible memory".to_string(),
+                    ));
+                }
+            } else {
+                None
+            }
         };
-        buffer.mapped = true;
-        drop(state);
+        let ptr = if let Some(backend) = &self.backend_device {
+            match backend.map_buffer(handle, offset, size) {
+                Ok(ptr) if !ptr.is_null() => ptr,
+                Ok(_) => {
+                    if let Some(buffer) = self.lock_state().buffers.get_mut(handle) {
+                        buffer.mapped = false;
+                    }
+                    return Err(RhiError::BackendInitFailed(
+                        "backend returned a null mapped pointer".to_string(),
+                    ));
+                }
+                Err(error) => {
+                    if let Some(buffer) = self.lock_state().buffers.get_mut(handle) {
+                        buffer.mapped = false;
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            null_mapped_ptr.expect("null backend path computed a host pointer")
+        };
         Ok(MappedBuffer {
             device: self,
             handle,
@@ -197,21 +231,27 @@ impl Device {
     }
 
     pub(crate) fn unmap_buffer_inner(&self, handle: BufferHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        let buffer = state
-            .buffers
-            .get_mut(handle)
-            .ok_or(RhiError::InvalidHandle("buffer"))?;
-        if !buffer.mapped {
-            return Err(RhiError::InvalidArgument(
-                "buffer is not mapped".to_string(),
-            ));
+        {
+            let mut state = self.lock_state();
+            let buffer = state
+                .buffers
+                .get_mut(handle)
+                .ok_or(RhiError::InvalidHandle("buffer"))?;
+            if !buffer.mapped {
+                return Err(RhiError::InvalidArgument(
+                    "buffer is not mapped".to_string(),
+                ));
+            }
+            buffer.mapped = false;
         }
-        let backend_result = match &self.backend_device {
-            Some(backend) => backend.unmap_buffer(handle),
-            None => Ok(()),
-        };
-        buffer.mapped = false;
-        backend_result
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.unmap_buffer(handle)
+        {
+            if let Some(buffer) = self.lock_state().buffers.get_mut(handle) {
+                buffer.mapped = true;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 }

@@ -17,7 +17,7 @@
 //! a [`ContentVolume`] for random-access reads.
 
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -136,19 +136,28 @@ impl PackBuilder {
             ALIGNMENT,
         );
         let mut entries = Vec::with_capacity(self.chunks.len());
+        let mut payloads: BTreeMap<ContentHash, (u64, u64)> = BTreeMap::new();
         let mut cursor = payload_offset;
         for (locator, bytes) in &self.chunks {
-            let offset = align_up(cursor, ALIGNMENT);
-            let length = bytes.len() as u64;
+            let hash = ContentHash::hash(bytes);
+            let (offset, length) = if let Some(&payload) = payloads.get(&hash) {
+                payload
+            } else {
+                let offset = align_up(cursor, ALIGNMENT);
+                let length = bytes.len() as u64;
+                let next = offset
+                    .checked_add(length)
+                    .ok_or_else(|| AssetError::InvalidPack("pack payload overflow".to_string()))?;
+                payloads.insert(hash, (offset, length));
+                cursor = next;
+                (offset, length)
+            };
             entries.push(IndexEntry {
                 locator: locator.clone(),
-                hash: ContentHash::hash(bytes),
+                hash,
                 offset,
                 length,
             });
-            cursor = offset
-                .checked_add(length)
-                .ok_or_else(|| AssetError::InvalidPack("pack payload overflow".to_string()))?;
         }
         let file_length = cursor;
         let mut output = Vec::with_capacity(file_length as usize);
@@ -174,7 +183,11 @@ impl PackBuilder {
             output.extend_from_slice(&entry.length.to_le_bytes());
         }
         output.resize(payload_offset as usize, 0);
+        let mut written_offsets = BTreeSet::new();
         for entry in &entries {
+            if !written_offsets.insert(entry.offset) {
+                continue;
+            }
             output.resize(entry.offset as usize, 0);
             output.extend_from_slice(&self.chunks[&entry.locator]);
         }
@@ -324,6 +337,18 @@ impl Pack {
         self.chunks.len()
     }
 
+    /// Number of distinct payload ranges stored in the pack (deduplicated chunks share one).
+    pub fn payload_count(&self) -> usize {
+        let mut ranges: Vec<(u64, u64)> = self
+            .chunks
+            .values()
+            .map(|entry| (entry.offset, entry.length))
+            .collect();
+        ranges.sort_unstable();
+        ranges.dedup();
+        ranges.len()
+    }
+
     /// Verify one chunk's payload hash.
     pub fn verify_chunk(&self, locator: &str) -> Result<ContentHash, AssetError> {
         let entry = self.entry(locator)?;
@@ -336,6 +361,14 @@ impl Pack {
             });
         }
         Ok(actual)
+    }
+
+    /// Verify every indexed chunk payload against its declared BLAKE3 hash.
+    pub fn verify_all(&self) -> Result<(), AssetError> {
+        for locator in &self.locators {
+            self.verify_chunk(locator)?;
+        }
+        Ok(())
     }
 
     fn entry(&self, locator: &str) -> Result<&IndexEntry, AssetError> {
@@ -490,7 +523,44 @@ fn parse_index(
             "trailing bytes in pack index".to_string(),
         ));
     }
+    validate_payload_ranges(&chunks)?;
     Ok((chunks, locators))
+}
+
+fn validate_payload_ranges(chunks: &FastHashMap<String, IndexEntry>) -> Result<(), AssetError> {
+    let mut ranges: Vec<(u64, u64, ContentHash)> = chunks
+        .values()
+        .map(|entry| (entry.offset, entry.length, entry.hash))
+        .collect();
+    ranges.sort_by_key(|(offset, length, _)| (*offset, *length));
+    let mut unique: Vec<(u64, u64, ContentHash)> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = unique.last()
+            && last.0 == range.0
+            && last.1 == range.1
+        {
+            if last.2 != range.2 {
+                return Err(AssetError::InvalidPack(
+                    "pack entries sharing a payload range disagree on content hash".to_string(),
+                ));
+            }
+            continue;
+        }
+        unique.push(range);
+    }
+    for pair in unique.windows(2) {
+        let (offset, length, _) = pair[0];
+        let next_offset = pair[1].0;
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > next_offset)
+        {
+            return Err(AssetError::InvalidPack(
+                "pack chunk payload ranges overlap".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {

@@ -297,6 +297,14 @@ fn render_resources_validate_bindings_and_translate_states() {
         TextureLayout::ColorAttachmentOptimal
     );
     assert_eq!(
+        texture_state_for(ResourceState::ResolveSource).layout,
+        TextureLayout::ColorAttachmentOptimal
+    );
+    assert_eq!(
+        texture_state_for(ResourceState::ResolveTarget).layout,
+        TextureLayout::ColorAttachmentOptimal
+    );
+    assert_eq!(
         texture_state_for(ResourceState::Present).layout,
         TextureLayout::PresentSrc
     );
@@ -313,4 +321,192 @@ fn render_resources_validate_bindings_and_translate_states() {
             .access
             .contains(resonate_rhi::AccessFlags::SHADER_STORAGE_WRITE)
     );
+}
+
+#[test]
+fn render_resources_use_resolved_sample_count() {
+    let device = make_device();
+    let mut graph = RenderGraph::new();
+    let color = graph
+        .create_resource(
+            ResourceDesc::new(
+                "scene.color",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_size(SizeExpr::FixedExtent {
+                width: 16,
+                height: 16,
+                depth: 1,
+            })
+            .with_formats([TextureFormat::Rgba16Float])
+            .with_sample_counts([4, 1]),
+        )
+        .unwrap();
+    graph
+        .add_pass(
+            PassDesc::new("graphics", PassKind::Graphics)
+                .write_with(
+                    color,
+                    ResourceAccess::ColorAttachmentWrite {
+                        load: AttachmentLoadOp::Clear,
+                        store: AttachmentStoreOp::Store,
+                    },
+                )
+                .side_effect(),
+        )
+        .unwrap();
+    let plan = graph.compile().unwrap();
+    let resolution = graph
+        .resolve(ViewportExtent {
+            width: 16,
+            height: 16,
+        })
+        .unwrap();
+    let resources =
+        RenderResources::create(&graph, &plan, &resolution, &device, &BTreeMap::new()).unwrap();
+    let handle = resources.get(color).unwrap().as_texture().unwrap();
+    assert_eq!(device.texture_desc(handle).unwrap().sample_count, 4);
+}
+
+#[test]
+fn render_resources_reject_external_sample_count_not_matching_resolution() {
+    let device = make_device();
+    let mut graph = RenderGraph::new();
+    let external = graph
+        .create_resource(
+            ResourceDesc::new(
+                "present.image",
+                ResourceKind::Texture2D,
+                ResourceLifetime::External,
+            )
+            .with_size(SizeExpr::FixedExtent {
+                width: 64,
+                height: 64,
+                depth: 1,
+            })
+            .with_formats([TextureFormat::Bgra8Unorm])
+            .with_sample_counts([4, 1])
+            .with_initial_state(ResourceState::SampledRead),
+        )
+        .unwrap();
+    graph
+        .add_pass(
+            PassDesc::new("read", PassKind::Graphics)
+                .read_with(external, ResourceAccess::SampledRead)
+                .side_effect(),
+        )
+        .unwrap();
+    let plan = graph.compile().unwrap();
+    let resolution = graph
+        .resolve(ViewportExtent {
+            width: 64,
+            height: 64,
+        })
+        .unwrap();
+    assert_eq!(resolution.resource_sample_count(external), Some(4));
+    let handle = external_texture(&device);
+    let mut bindings = BTreeMap::new();
+    bindings.insert(external, GpuResource::Texture(handle));
+    assert!(matches!(
+        RenderResources::create(&graph, &plan, &resolution, &device, &bindings),
+        Err(RenderError::ExternalContractMismatch { resource, message, .. })
+            if resource == external && message.contains("resolved sample count 4")
+    ));
+}
+
+#[test]
+fn render_resources_use_resolved_texture_format() {
+    let device = make_device();
+    let mut graph = RenderGraph::new();
+    let color = graph
+        .create_resource(
+            ResourceDesc::new(
+                "scene.color",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_size(SizeExpr::FixedExtent {
+                width: 16,
+                height: 16,
+                depth: 1,
+            })
+            .with_formats([TextureFormat::Rgba16Float, TextureFormat::Rgba8Unorm]),
+        )
+        .unwrap();
+    graph
+        .add_pass(
+            PassDesc::new("graphics", PassKind::Graphics)
+                .write_with(
+                    color,
+                    ResourceAccess::ColorAttachmentWrite {
+                        load: AttachmentLoadOp::Clear,
+                        store: AttachmentStoreOp::Store,
+                    },
+                )
+                .side_effect(),
+        )
+        .unwrap();
+    let plan = graph.compile().unwrap();
+    let resolution = graph
+        .resolve(ViewportExtent {
+            width: 16,
+            height: 16,
+        })
+        .unwrap();
+    let resources =
+        RenderResources::create(&graph, &plan, &resolution, &device, &BTreeMap::new()).unwrap();
+    let handle = resources.get(color).unwrap().as_texture().unwrap();
+    assert_eq!(
+        device.texture_desc(handle).unwrap().format,
+        TextureFormat::Rgba16Float
+    );
+}
+
+#[test]
+fn render_resources_reject_external_format_not_matching_resolution() {
+    let device = make_device();
+    let mut graph = RenderGraph::new();
+    let external = graph
+        .create_resource(
+            ResourceDesc::new(
+                "present.image",
+                ResourceKind::Texture2D,
+                ResourceLifetime::External,
+            )
+            .with_size(SizeExpr::FixedExtent {
+                width: 64,
+                height: 64,
+                depth: 1,
+            })
+            .with_formats([TextureFormat::Rgba8Unorm, TextureFormat::Bgra8Unorm])
+            .with_initial_state(ResourceState::SampledRead),
+        )
+        .unwrap();
+    graph
+        .add_pass(
+            PassDesc::new("read", PassKind::Graphics)
+                .read_with(external, ResourceAccess::SampledRead)
+                .side_effect(),
+        )
+        .unwrap();
+    let plan = graph.compile().unwrap();
+    let resolution = graph
+        .resolve(ViewportExtent {
+            width: 64,
+            height: 64,
+        })
+        .unwrap();
+    assert_eq!(
+        resolution.resource_format(external),
+        Some(TextureFormat::Rgba8Unorm)
+    );
+    let handle = external_texture(&device);
+    let mut bindings = BTreeMap::new();
+    bindings.insert(external, GpuResource::Texture(handle));
+    assert!(matches!(
+        RenderResources::create(&graph, &plan, &resolution, &device, &bindings),
+        Err(RenderError::ExternalContractMismatch { resource, message, .. })
+            if resource == external && message.contains("does not match resolved format Rgba8Unorm")
+    ));
 }

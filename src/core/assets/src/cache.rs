@@ -260,6 +260,28 @@ impl AssetCache {
         self.remove_matching(|key| key.mount_id == mount_id)
     }
 
+    /// Remove all entries for one mount and catalog generation.
+    pub fn invalidate_generation(
+        &self,
+        mount_id: MountId,
+        catalog_generation: u64,
+    ) -> Vec<Arc<LoadedAsset>> {
+        self.remove_matching(|key| {
+            key.mount_id == mount_id && key.catalog_generation == catalog_generation
+        })
+    }
+
+    /// Remove entries for a mount whose catalog generation is not current.
+    pub fn invalidate_other_generations(
+        &self,
+        mount_id: MountId,
+        current_generation: u64,
+    ) -> Vec<Arc<LoadedAsset>> {
+        self.remove_matching(|key| {
+            key.mount_id == mount_id && key.catalog_generation != current_generation
+        })
+    }
+
     /// Remove all entries for one asset id across mounts and generations.
     pub fn invalidate_asset(&self, asset_id: AssetId) -> Vec<Arc<LoadedAsset>> {
         self.remove_matching(|key| key.asset_id == asset_id)

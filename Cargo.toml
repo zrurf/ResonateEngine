@@ -16,6 +16,7 @@ members = [
     "src/core/runtime",
     "src/core/rhi",
     "src/core/rhi-vulkan",
+    "src/core/vma-sys",
     "src/core/scene",
     "src/modules/render",
     "src/tools/schemac",
@@ -45,9 +46,13 @@ resonate-runtime = { path = "src/core/runtime" }
 resonate-scene = { path = "src/core/scene" }
 resonate-schemas = { path = "src/core/schemas" }
 resonate-task = { path = "src/common/task" }
+resonate-vma-sys = { path = "src/core/vma-sys" }
 
 blake3 = "1"
+cc = "1"
 clap = { version = "4.6", features = ["derive"] }
+cxx = "1"
+cxx-build = "1"
 hashbrown = { version = "0.17", default-features = false, features = ["inline-more", "allocator-api2", "equivalent", "raw-entry"] }
 mimalloc = { git = "https://github.com/microsoft/mimalloc", tag = "v3.7.2" }
 parking_lot = "0.13"

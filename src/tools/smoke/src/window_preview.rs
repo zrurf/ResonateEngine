@@ -457,11 +457,16 @@ mod platform {
                 .read_with(present_resource, ResourceAccess::Present)
                 .side_effect(),
         )?;
-        let plan = graph.compile()?;
-        let resolution = graph.resolve(resonate_render::graph::ViewportExtent {
-            width: swapchain_info.width,
-            height: swapchain_info.height,
-        })?;
+        let plan = graph.compile_with_options(
+            resonate_render::graph::GraphCompileOptions::from_device_caps(&device.caps()),
+        )?;
+        let resolution = graph.resolve_with_caps(
+            resonate_render::graph::ViewportExtent {
+                width: swapchain_info.width,
+                height: swapchain_info.height,
+            },
+            &device.caps(),
+        )?;
         let mut frame_loop = RenderFrameLoop::new(
             &device,
             presenter,
@@ -476,7 +481,7 @@ mod platform {
         let mut initial_cache_data = Vec::new();
         if let Some(path) = &pipeline_cache_path {
             match PipelineCacheBlob::load(path) {
-                Ok(Some(blob)) if blob.backend == device.backend() => {
+                Ok(Some(blob)) if blob.matches_device(&device) => {
                     println!(
                         "loaded pipeline cache: {} bytes from {}",
                         blob.data.len(),
@@ -485,9 +490,12 @@ mod platform {
                     initial_cache_data = blob.data;
                 }
                 Ok(Some(blob)) => eprintln!(
-                    "ignoring pipeline cache {} from backend {:?}",
+                    "ignoring pipeline cache {} for incompatible device/driver (backend {:?}, vendor=0x{:04X}, device=0x{:04X}, driver=0x{:08X})",
                     path.display(),
-                    blob.backend
+                    blob.backend,
+                    blob.vendor_id,
+                    blob.device_id,
+                    blob.driver_version
                 ),
                 Ok(None) => println!(
                     "pipeline cache {} not found; starting with an empty cache",
@@ -549,7 +557,7 @@ mod platform {
         if let Some(path) = &pipeline_cache_path {
             match recorder.pipeline_cache_data(&device) {
                 Ok(data) => {
-                    let blob = PipelineCacheBlob::new(device.backend(), data);
+                    let blob = PipelineCacheBlob::for_device(&device, data);
                     match blob.save(path) {
                         Ok(()) => println!(
                             "saved pipeline cache: {} bytes to {}",
@@ -576,6 +584,12 @@ mod platform {
                 .destroy_queue(graphics_queue)
                 .map_err(|error| Box::new(error) as Box<dyn Error>),
         );
+        for diagnostic in device.drain_diagnostics() {
+            eprintln!(
+                "RHI diagnostic ({:?}): {}",
+                diagnostic.severity, diagnostic.message
+            );
+        }
         if let Some(vulkan) = resonate_rhi_vulkan::vulkan_instance(&instance)
             && let Some(report) = vulkan.validation_report()
             && (report.error_count() > 0 || report.warning_count() > 0)

@@ -166,6 +166,10 @@ fn tampered_chunk_payload_fails_hash_verification() {
     let file = NamedTempFile::new().unwrap();
     std::fs::write(file.path(), &tampered).unwrap();
     let pack = Pack::open(file.path()).unwrap();
+    assert!(matches!(
+        pack.verify_all(),
+        Err(AssetError::HashMismatch { .. })
+    ));
     let target = chunks
         .iter()
         .find(|(locator, _, _)| {
@@ -199,4 +203,99 @@ fn pack_builder_rejects_duplicate_and_invalid_locators() {
     let pack = Pack::open(file.path()).unwrap();
     assert_eq!(pack.chunk_count(), 0);
     assert_eq!(pack.locators().count(), 0);
+}
+
+#[test]
+fn pack_builder_deduplicates_identical_payloads_and_verifies_all() {
+    let manifest = PackManifest::new("base", "com.example.dedup", "1.0.0");
+    let mut builder = PackBuilder::new(manifest.clone());
+    builder
+        .add_chunk("chunks/aa/first", b"shared-payload".to_vec())
+        .unwrap();
+    builder
+        .add_chunk("chunks/bb/second", b"shared-payload".to_vec())
+        .unwrap();
+    builder
+        .add_chunk("chunks/cc/third", b"unique-payload".to_vec())
+        .unwrap();
+    assert_eq!(builder.chunk_count(), 3);
+    let bytes = builder.to_bytes().unwrap();
+    assert_eq!(bytes, builder.to_bytes().unwrap());
+
+    let file = NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &bytes).unwrap();
+    let pack = Pack::open(file.path()).unwrap();
+    assert_eq!(pack.chunk_count(), 3);
+    assert_eq!(pack.payload_count(), 2);
+    assert_eq!(pack.read_all("chunks/aa/first").unwrap(), b"shared-payload");
+    assert_eq!(
+        pack.read_all("chunks/bb/second").unwrap(),
+        b"shared-payload"
+    );
+    assert_eq!(pack.read_all("chunks/cc/third").unwrap(), b"unique-payload");
+    pack.verify_all().unwrap();
+    assert_eq!(
+        pack.verify_chunk("chunks/aa/first").unwrap(),
+        pack.verify_chunk("chunks/bb/second").unwrap()
+    );
+}
+
+fn index_entry_offset_fields(bytes: &[u8]) -> Vec<usize> {
+    let index_offset = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let count =
+        u32::from_le_bytes(bytes[index_offset..index_offset + 4].try_into().unwrap()) as usize;
+    let mut cursor = index_offset + 4;
+    let mut fields = Vec::with_capacity(count);
+    for _ in 0..count {
+        let locator_len =
+            u16::from_le_bytes(bytes[cursor..cursor + 2].try_into().unwrap()) as usize;
+        cursor += 2 + locator_len + 32;
+        fields.push(cursor);
+        cursor += 16;
+    }
+    fields
+}
+
+#[test]
+fn pack_open_rejects_overlapping_payload_ranges_and_hash_conflicts() {
+    let manifest = PackManifest::new("base", "com.example.overlap", "1.0.0");
+    let mut builder = PackBuilder::new(manifest);
+    builder
+        .add_chunk("chunks/aa/first", b"first-payload".to_vec())
+        .unwrap();
+    builder
+        .add_chunk("chunks/bb/second", b"second-payload".to_vec())
+        .unwrap();
+    let bytes = builder.to_bytes().unwrap();
+    let fields = index_entry_offset_fields(&bytes);
+    assert_eq!(fields.len(), 2);
+
+    let mut hash_conflict = bytes.clone();
+    let first_range = hash_conflict[fields[0]..fields[0] + 16].to_vec();
+    hash_conflict[fields[1]..fields[1] + 16].copy_from_slice(&first_range);
+    let file = NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &hash_conflict).unwrap();
+    let error = Pack::open(file.path()).unwrap_err();
+    assert!(
+        error.to_string().contains("disagree on content hash"),
+        "unexpected error: {error}"
+    );
+
+    let mut overlapping = bytes.clone();
+    let first_offset =
+        u64::from_le_bytes(overlapping[fields[0]..fields[0] + 8].try_into().unwrap());
+    let first_length = u64::from_le_bytes(
+        overlapping[fields[0] + 8..fields[0] + 16]
+            .try_into()
+            .unwrap(),
+    );
+    overlapping[fields[1]..fields[1] + 8].copy_from_slice(&(first_offset + 1).to_le_bytes());
+    overlapping[fields[1] + 8..fields[1] + 16].copy_from_slice(&(first_length - 1).to_le_bytes());
+    let file = NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &overlapping).unwrap();
+    let error = Pack::open(file.path()).unwrap_err();
+    assert!(
+        error.to_string().contains("payload ranges overlap"),
+        "unexpected error: {error}"
+    );
 }

@@ -184,6 +184,22 @@ impl ContentStore {
             .map(|mount| mount.catalog.generation())
     }
 
+    /// Replace a mount's catalog and prune cached entries from superseded generations.
+    pub fn replace_catalog_pruning_cache(
+        &mut self,
+        mount_id: MountId,
+        catalog: Arc<AssetCatalog>,
+        cache: &AssetCache,
+    ) -> Result<Option<Arc<AssetCatalog>>, AssetError> {
+        let previous = self.replace_catalog(mount_id, catalog)?;
+        if previous.is_some()
+            && let Some(current_generation) = self.catalog_generation(mount_id)
+        {
+            cache.invalidate_other_generations(mount_id, current_generation);
+        }
+        Ok(previous)
+    }
+
     /// Resolve an asset record across mounted catalog layers.
     pub fn resolve_record(&self, asset_id: AssetId) -> Result<Option<ResolvedRecord>, AssetError> {
         let mut best: Option<(i32, MountId, &Mount)> = None;

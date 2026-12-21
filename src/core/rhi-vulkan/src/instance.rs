@@ -5,37 +5,58 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
 
 use resonate_rhi::{
-    AdapterInfo, BackendDevice, BackendInstance, BackendKind, DeviceCaps, DeviceDesc, DeviceType,
-    Instance, InstanceDesc, QueueSupport, RhiError,
+    AdapterInfo, BackendDevice, BackendInstance, BackendKind, BindlessCaps,
+    DepthStencilResolveCaps, DepthStencilResolveModeSet, DeviceCaps, DeviceDesc, DeviceType,
+    FormatFeatureSet, FormatFeatures, Instance, InstanceDesc, QueueSupport, RhiError, SampleCounts,
+    TextureFormat,
 };
 
 #[cfg(windows)]
 use crate::ffi::PFN_vkCreateWin32SurfaceKHR;
 use crate::ffi::{
-    PFN_vkCreateDebugUtilsMessengerEXT, PFN_vkCreateDevice, PFN_vkCreateInstance,
-    PFN_vkDestroyDebugUtilsMessengerEXT, PFN_vkDestroyInstance, PFN_vkDestroySurfaceKHR,
-    PFN_vkEnumerateDeviceExtensionProperties, PFN_vkEnumerateInstanceExtensionProperties,
-    PFN_vkEnumerateInstanceLayerProperties, PFN_vkEnumeratePhysicalDevices,
-    PFN_vkGetDeviceProcAddr, PFN_vkGetPhysicalDeviceFeatures2,
-    PFN_vkGetPhysicalDeviceMemoryProperties, PFN_vkGetPhysicalDeviceMemoryProperties2,
-    PFN_vkGetPhysicalDeviceProperties, PFN_vkGetPhysicalDeviceQueueFamilyProperties,
+    CORE_FEATURE_PIPELINE_STATISTICS_QUERY, CORE_FEATURE_SAMPLER_ANISOTROPY,
+    CORE_FEATURE_TEXTURE_COMPRESSION_BC, PFN_vkCreateDebugUtilsMessengerEXT, PFN_vkCreateDevice,
+    PFN_vkCreateInstance, PFN_vkDestroyDebugUtilsMessengerEXT, PFN_vkDestroyInstance,
+    PFN_vkDestroySurfaceKHR, PFN_vkEnumerateDeviceExtensionProperties,
+    PFN_vkEnumerateInstanceExtensionProperties, PFN_vkEnumerateInstanceLayerProperties,
+    PFN_vkEnumeratePhysicalDevices, PFN_vkGetDeviceProcAddr, PFN_vkGetPhysicalDeviceFeatures,
+    PFN_vkGetPhysicalDeviceFeatures2, PFN_vkGetPhysicalDeviceFormatProperties,
+    PFN_vkGetPhysicalDeviceImageFormatProperties, PFN_vkGetPhysicalDeviceMemoryProperties,
+    PFN_vkGetPhysicalDeviceMemoryProperties2, PFN_vkGetPhysicalDeviceProperties,
+    PFN_vkGetPhysicalDeviceProperties2, PFN_vkGetPhysicalDeviceQueueFamilyProperties,
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, PFN_vkGetPhysicalDeviceSurfaceFormatsKHR,
     PFN_vkGetPhysicalDeviceSurfacePresentModesKHR, PFN_vkGetPhysicalDeviceSurfaceSupportKHR,
     VK_API_VERSION_1_0, VK_API_VERSION_1_2, VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
     VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT, VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
     VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
     VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT, VK_ERROR_INCOMPATIBLE_DRIVER,
-    VK_PHYSICAL_DEVICE_TYPE_CPU, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
-    VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU,
-    VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, VK_QUEUE_TRANSFER_BIT,
-    VK_STRUCTURE_TYPE_APPLICATION_INFO, VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
-    VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+    VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT,
+    VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT,
+    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,
+    VK_FORMAT_FEATURE_TRANSFER_DST_BIT, VK_FORMAT_FEATURE_TRANSFER_SRC_BIT,
+    VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_PHYSICAL_DEVICE_TYPE_CPU,
+    VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+    VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT,
+    VK_QUEUE_TRANSFER_BIT, VK_RESOLVE_MODE_AVERAGE_BIT, VK_RESOLVE_MODE_MAX_BIT,
+    VK_RESOLVE_MODE_MIN_BIT, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, VK_STRUCTURE_TYPE_APPLICATION_INFO,
+    VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+    VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, VK_SUCCESS, VkApplicationInfo,
     VkDebugUtilsMessengerCreateInfoEXT, VkDebugUtilsMessengerEXT, VkExtensionProperties,
-    VkInstance, VkInstanceCreateInfo, VkLayerProperties, VkPhysicalDevice,
+    VkFormatProperties, VkImageFormatProperties, VkInstance, VkInstanceCreateInfo,
+    VkLayerProperties, VkPhysicalDevice, VkPhysicalDeviceDepthStencilResolveProperties,
     VkPhysicalDeviceFeatures, VkPhysicalDeviceFeatures2, VkPhysicalDeviceMemoryProperties,
-    VkPhysicalDeviceProperties, VkPhysicalDeviceVulkan12Features, VkQueueFamilyProperties,
-    VkResult,
+    VkPhysicalDevicePresentIdFeaturesKHR, VkPhysicalDevicePresentWaitFeaturesKHR,
+    VkPhysicalDeviceProperties, VkPhysicalDeviceProperties2,
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR, VkPhysicalDeviceVulkan12Features,
+    VkQueueFamilyProperties, VkResult,
 };
 
 use crate::loader::VulkanLibrary;
@@ -58,7 +79,13 @@ pub(crate) struct InstanceInner {
     pub(crate) get_memory_properties2: Option<PFN_vkGetPhysicalDeviceMemoryProperties2>,
     pub(crate) timeline_semaphore_supported: Vec<bool>,
     pub(crate) host_query_reset_supported: Vec<bool>,
+    pub(crate) bindless_supported: Vec<bool>,
+    pub(crate) present_id_supported: Vec<bool>,
+    pub(crate) present_wait_supported: Vec<bool>,
+    pub(crate) swapchain_maintenance_supported: Vec<bool>,
     pub(crate) surface_extensions_enabled: bool,
+    pub(crate) surface_maintenance_khr_enabled: bool,
+    pub(crate) surface_maintenance_ext_enabled: bool,
     pub(crate) destroy_surface: Option<PFN_vkDestroySurfaceKHR>,
     pub(crate) get_surface_capabilities: Option<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>,
     pub(crate) get_surface_formats: Option<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>,
@@ -131,6 +158,10 @@ struct InstanceFunctions {
     get_queue_family_properties: PFN_vkGetPhysicalDeviceQueueFamilyProperties,
     get_memory_properties: PFN_vkGetPhysicalDeviceMemoryProperties,
     get_memory_properties2: Option<PFN_vkGetPhysicalDeviceMemoryProperties2>,
+    get_properties2: Option<PFN_vkGetPhysicalDeviceProperties2>,
+    get_format_properties: PFN_vkGetPhysicalDeviceFormatProperties,
+    get_image_format_properties: PFN_vkGetPhysicalDeviceImageFormatProperties,
+    get_features: Option<PFN_vkGetPhysicalDeviceFeatures>,
     get_features2: Option<PFN_vkGetPhysicalDeviceFeatures2>,
     enumerate_physical_devices: PFN_vkEnumeratePhysicalDevices,
     enumerate_device_extension_properties: Option<PFN_vkEnumerateDeviceExtensionProperties>,
@@ -214,6 +245,12 @@ impl VulkanInstance {
         let engine_name = CString::new("Resonate Engine").expect("static string has no NUL");
         let surface_extensions = surface_instance_extensions(&loader);
         let has_surface_extensions = !surface_extensions.is_empty();
+        let has_surface_maintenance_khr = surface_extensions
+            .iter()
+            .any(|name| name.as_bytes() == b"VK_KHR_surface_maintenance1");
+        let has_surface_maintenance_ext = surface_extensions
+            .iter()
+            .any(|name| name.as_bytes() == b"VK_EXT_surface_maintenance1");
         let has_debug_utils = available_instance_extensions(&loader)
             .iter()
             .any(|extension| extension == "VK_EXT_debug_utils");
@@ -265,6 +302,8 @@ impl VulkanInstance {
                         used_layers && validation_layer_available,
                         use_extensions && has_surface_extensions,
                         use_extensions && has_debug_utils,
+                        use_extensions && has_surface_maintenance_khr,
+                        use_extensions && has_surface_maintenance_ext,
                     ));
                     break;
                 }
@@ -277,6 +316,8 @@ impl VulkanInstance {
             validation_enabled,
             surface_extensions_requested,
             debug_utils_extensions_enabled,
+            surface_maintenance_khr_enabled,
+            surface_maintenance_ext_enabled,
         )) = created
         else {
             return Err(last_error.unwrap_or_else(|| {
@@ -369,6 +410,10 @@ impl VulkanInstance {
             let mut memory_properties = Vec::with_capacity(physical_devices.len());
             let mut timeline_semaphore_supported = Vec::with_capacity(physical_devices.len());
             let mut host_query_reset_supported = Vec::with_capacity(physical_devices.len());
+            let mut bindless_supported = Vec::with_capacity(physical_devices.len());
+            let mut present_id_supported = Vec::with_capacity(physical_devices.len());
+            let mut present_wait_supported = Vec::with_capacity(physical_devices.len());
+            let mut swapchain_maintenance_supported = Vec::with_capacity(physical_devices.len());
             let mut adapters = Vec::with_capacity(physical_devices.len());
             for &physical_device in &physical_devices {
                 let mut properties = VkPhysicalDeviceProperties::default();
@@ -379,20 +424,58 @@ impl VulkanInstance {
                 let mut memory = VkPhysicalDeviceMemoryProperties::default();
                 // SAFETY: physical device belongs to the live instance.
                 unsafe { (functions.get_memory_properties)(physical_device, &mut memory) };
-                let (timeline_supported, host_query_reset) = query_vulkan12_features(
+                let (timeline_supported, host_query_reset, bindless) = query_vulkan12_features(
                     api_version,
                     properties.api_version,
                     functions.get_features2,
                     physical_device,
                 );
-                let features = query_core_features(functions.get_features2, physical_device);
-                adapters.push(adapter_info(&properties, &families, timeline_supported));
+                let features = query_core_features(
+                    functions.get_features2,
+                    functions.get_features,
+                    physical_device,
+                );
+                let format_features = query_format_features(
+                    functions.get_format_properties,
+                    functions.get_image_format_properties,
+                    physical_device,
+                );
+                let resolve_caps = query_depth_stencil_resolve_caps(
+                    api_version,
+                    properties.api_version,
+                    functions.get_properties2,
+                    physical_device,
+                );
+                let (present_id, present_wait, swapchain_maintenance) = query_presentation_features(
+                    functions.get_features2,
+                    functions.enumerate_device_extension_properties,
+                    physical_device,
+                    surface_maintenance_khr_enabled,
+                    surface_maintenance_ext_enabled,
+                );
+                adapters.push(adapter_info(
+                    &properties,
+                    &families,
+                    timeline_supported,
+                    &features,
+                    &memory,
+                    format_features,
+                    resolve_caps,
+                    present_id,
+                    present_wait,
+                    swapchain_maintenance,
+                    bindless,
+                ));
                 physical_properties.push(properties);
                 physical_features.push(features);
                 queue_families.push(families);
                 memory_properties.push(memory);
                 timeline_semaphore_supported.push(timeline_supported);
                 host_query_reset_supported.push(host_query_reset);
+                bindless_supported.push(bindless);
+                present_id_supported.push(present_id);
+                present_wait_supported.push(present_wait);
+                swapchain_maintenance_supported.push(swapchain_maintenance);
             }
             Ok((
                 physical_devices,
@@ -402,6 +485,10 @@ impl VulkanInstance {
                 memory_properties,
                 timeline_semaphore_supported,
                 host_query_reset_supported,
+                bindless_supported,
+                present_id_supported,
+                present_wait_supported,
+                swapchain_maintenance_supported,
                 adapters,
             ))
         })();
@@ -414,6 +501,10 @@ impl VulkanInstance {
             memory_properties,
             timeline_semaphore_supported,
             host_query_reset_supported,
+            bindless_supported,
+            present_id_supported,
+            present_wait_supported,
+            swapchain_maintenance_supported,
             adapters,
         ) = match setup {
             Ok(values) => values,
@@ -445,7 +536,13 @@ impl VulkanInstance {
             get_memory_properties2: functions.get_memory_properties2,
             timeline_semaphore_supported,
             host_query_reset_supported,
+            bindless_supported,
+            present_id_supported,
+            present_wait_supported,
+            swapchain_maintenance_supported,
             surface_extensions_enabled,
+            surface_maintenance_khr_enabled,
+            surface_maintenance_ext_enabled,
             destroy_surface: surface_functions.as_ref().map(|f| f.destroy_surface),
             get_surface_capabilities: surface_functions.as_ref().map(|f| f.get_capabilities),
             get_surface_formats: surface_functions.as_ref().map(|f| f.get_formats),
@@ -546,6 +643,28 @@ fn resolve_instance_functions(
                 .instance_function::<PFN_vkGetPhysicalDeviceMemoryProperties2>(
                     raw,
                     c"vkGetPhysicalDeviceMemoryProperties2",
+                )
+                .ok(),
+            get_properties2: loader
+                .instance_function::<PFN_vkGetPhysicalDeviceProperties2>(
+                    raw,
+                    c"vkGetPhysicalDeviceProperties2",
+                )
+                .ok(),
+            get_format_properties: loader
+                .instance_function::<PFN_vkGetPhysicalDeviceFormatProperties>(
+                    raw,
+                    c"vkGetPhysicalDeviceFormatProperties",
+                )?,
+            get_image_format_properties: loader
+                .instance_function::<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+                    raw,
+                    c"vkGetPhysicalDeviceImageFormatProperties",
+                )?,
+            get_features: loader
+                .instance_function::<PFN_vkGetPhysicalDeviceFeatures>(
+                    raw,
+                    c"vkGetPhysicalDeviceFeatures",
                 )
                 .ok(),
             get_features2: loader
@@ -696,17 +815,34 @@ fn surface_instance_extensions(loader: &VulkanLibrary) -> Vec<CString> {
         return Vec::new();
     }
     let available = available_instance_extensions(loader);
-    if required
+    if !required
         .iter()
         .all(|name| available.iter().any(|available| available == name))
     {
-        required
-            .into_iter()
-            .filter_map(|name| CString::new(name).ok())
-            .collect()
-    } else {
-        Vec::new()
+        return Vec::new();
     }
+    let mut extensions: Vec<String> = required.into_iter().map(str::to_string).collect();
+    let has_capabilities2 = available
+        .iter()
+        .any(|name| name == "VK_KHR_get_surface_capabilities2");
+    if has_capabilities2 {
+        extensions.push("VK_KHR_get_surface_capabilities2".to_string());
+        if available
+            .iter()
+            .any(|name| name == "VK_KHR_surface_maintenance1")
+        {
+            extensions.push("VK_KHR_surface_maintenance1".to_string());
+        } else if available
+            .iter()
+            .any(|name| name == "VK_EXT_surface_maintenance1")
+        {
+            extensions.push("VK_EXT_surface_maintenance1".to_string());
+        }
+    }
+    extensions
+        .into_iter()
+        .filter_map(|name| CString::new(name).ok())
+        .collect()
 }
 
 fn enumerate_physical_devices(
@@ -734,19 +870,26 @@ fn enumerate_physical_devices(
 
 fn query_core_features(
     get_features2: Option<PFN_vkGetPhysicalDeviceFeatures2>,
+    get_features: Option<PFN_vkGetPhysicalDeviceFeatures>,
     physical_device: VkPhysicalDevice,
 ) -> VkPhysicalDeviceFeatures {
-    let Some(get_features2) = get_features2 else {
-        return VkPhysicalDeviceFeatures::default();
-    };
-    let mut features2 = VkPhysicalDeviceFeatures2 {
-        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-        p_next: std::ptr::null_mut(),
-        features: VkPhysicalDeviceFeatures::default(),
-    };
-    // SAFETY: physical device is valid and features2 uses the matching sType.
-    unsafe { get_features2(physical_device, &mut features2) };
-    features2.features
+    if let Some(get_features2) = get_features2 {
+        let mut features2 = VkPhysicalDeviceFeatures2 {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            p_next: std::ptr::null_mut(),
+            features: VkPhysicalDeviceFeatures::default(),
+        };
+        // SAFETY: physical device is valid and features2 uses the matching sType.
+        unsafe { get_features2(physical_device, &mut features2) };
+        return features2.features;
+    }
+    if let Some(get_features) = get_features {
+        let mut features = VkPhysicalDeviceFeatures::default();
+        // SAFETY: physical device is valid and the output pointer is valid.
+        unsafe { get_features(physical_device, &mut features) };
+        return features;
+    }
+    VkPhysicalDeviceFeatures::default()
 }
 
 fn query_vulkan12_features(
@@ -754,12 +897,12 @@ fn query_vulkan12_features(
     device_api_version: u32,
     get_features2: Option<PFN_vkGetPhysicalDeviceFeatures2>,
     physical_device: VkPhysicalDevice,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     if instance_api_version < VK_API_VERSION_1_2 || device_api_version < VK_API_VERSION_1_2 {
-        return (false, false);
+        return (false, false, false);
     }
     let Some(get_features2) = get_features2 else {
-        return (false, false);
+        return (false, false, false);
     };
     let mut features12 = VkPhysicalDeviceVulkan12Features {
         s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
@@ -773,9 +916,166 @@ fn query_vulkan12_features(
     // SAFETY: physical device is valid and the feature chain uses Vulkan 1.2
     // structures with the matching sType.
     unsafe { get_features2(physical_device, &mut features2) };
+    let bindless = features12.descriptor_indexing != 0
+        && features12.shader_uniform_buffer_array_non_uniform_indexing != 0
+        && features12.shader_sampled_image_array_non_uniform_indexing != 0
+        && features12.shader_storage_buffer_array_non_uniform_indexing != 0
+        && features12.shader_storage_image_array_non_uniform_indexing != 0
+        && features12.descriptor_binding_partially_bound != 0
+        && features12.runtime_descriptor_array != 0;
     (
         features12.timeline_semaphore != 0,
         features12.host_query_reset != 0,
+        bindless,
+    )
+}
+
+fn resolve_mode_set(flags: u32) -> DepthStencilResolveModeSet {
+    let mut set = DepthStencilResolveModeSet::NONE;
+    if flags & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT != 0 {
+        set = set | DepthStencilResolveModeSet::SAMPLE_ZERO;
+    }
+    if flags & VK_RESOLVE_MODE_AVERAGE_BIT != 0 {
+        set = set | DepthStencilResolveModeSet::AVERAGE;
+    }
+    if flags & VK_RESOLVE_MODE_MIN_BIT != 0 {
+        set = set | DepthStencilResolveModeSet::MIN;
+    }
+    if flags & VK_RESOLVE_MODE_MAX_BIT != 0 {
+        set = set | DepthStencilResolveModeSet::MAX;
+    }
+    set
+}
+
+fn query_depth_stencil_resolve_caps(
+    instance_api_version: u32,
+    device_api_version: u32,
+    get_properties2: Option<PFN_vkGetPhysicalDeviceProperties2>,
+    physical_device: VkPhysicalDevice,
+) -> DepthStencilResolveCaps {
+    if instance_api_version < VK_API_VERSION_1_2 || device_api_version < VK_API_VERSION_1_2 {
+        return DepthStencilResolveCaps::NONE;
+    }
+    let Some(get_properties2) = get_properties2 else {
+        return DepthStencilResolveCaps::NONE;
+    };
+    let mut properties = VkPhysicalDeviceDepthStencilResolveProperties {
+        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES,
+        ..Default::default()
+    };
+    let mut properties2 = VkPhysicalDeviceProperties2 {
+        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        p_next: (&mut properties as *mut VkPhysicalDeviceDepthStencilResolveProperties).cast(),
+        properties: VkPhysicalDeviceProperties::default(),
+    };
+    // SAFETY: physical device is valid and the property chain uses matching sType values.
+    unsafe { get_properties2(physical_device, &mut properties2) };
+    DepthStencilResolveCaps {
+        depth_modes: resolve_mode_set(properties.supported_depth_resolve_modes),
+        stencil_modes: resolve_mode_set(properties.supported_stencil_resolve_modes),
+        independent_resolve_none: properties.independent_resolve_none != 0,
+        independent_resolve: properties.independent_resolve != 0,
+    }
+}
+
+fn raw_device_extension_supported(
+    enumerate: Option<PFN_vkEnumerateDeviceExtensionProperties>,
+    physical_device: VkPhysicalDevice,
+    name: &CStr,
+) -> bool {
+    let Some(enumerate) = enumerate else {
+        return false;
+    };
+    let mut count = 0u32;
+    // SAFETY: physical device is valid; null array requests the count.
+    let result = unsafe {
+        enumerate(
+            physical_device,
+            std::ptr::null(),
+            &mut count,
+            std::ptr::null_mut(),
+        )
+    };
+    if result != VK_SUCCESS && result != crate::ffi::VK_INCOMPLETE {
+        return false;
+    }
+    if count == 0 {
+        return false;
+    }
+    let mut properties = vec![VkExtensionProperties::default(); count as usize];
+    // SAFETY: output slice has room for `count` entries.
+    let result = unsafe {
+        enumerate(
+            physical_device,
+            std::ptr::null(),
+            &mut count,
+            properties.as_mut_ptr(),
+        )
+    };
+    if result != VK_SUCCESS && result != crate::ffi::VK_INCOMPLETE {
+        return false;
+    }
+    properties.truncate(count as usize);
+    properties.iter().any(|property| {
+        // SAFETY: Vulkan returns a NUL-terminated extension name.
+        let name_ptr = property.extension_name.as_ptr();
+        let property_name = unsafe { CStr::from_ptr(name_ptr) };
+        property_name == name
+    })
+}
+
+fn query_presentation_features(
+    get_features2: Option<PFN_vkGetPhysicalDeviceFeatures2>,
+    enumerate: Option<PFN_vkEnumerateDeviceExtensionProperties>,
+    physical_device: VkPhysicalDevice,
+    surface_maintenance_khr: bool,
+    surface_maintenance_ext: bool,
+) -> (bool, bool, bool) {
+    let present_id_ext =
+        raw_device_extension_supported(enumerate, physical_device, c"VK_KHR_present_id");
+    let present_wait_ext =
+        raw_device_extension_supported(enumerate, physical_device, c"VK_KHR_present_wait");
+    let maintenance_ext = (surface_maintenance_khr
+        && raw_device_extension_supported(
+            enumerate,
+            physical_device,
+            c"VK_KHR_swapchain_maintenance1",
+        ))
+        || (surface_maintenance_ext
+            && raw_device_extension_supported(
+                enumerate,
+                physical_device,
+                c"VK_EXT_swapchain_maintenance1",
+            ));
+    let Some(get_features2) = get_features2 else {
+        return (false, false, false);
+    };
+    let mut present_id = VkPhysicalDevicePresentIdFeaturesKHR {
+        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
+        ..Default::default()
+    };
+    let mut present_wait = VkPhysicalDevicePresentWaitFeaturesKHR {
+        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR,
+        ..Default::default()
+    };
+    let mut maintenance = VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR {
+        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
+        ..Default::default()
+    };
+    maintenance.p_next = (&mut present_wait as *mut VkPhysicalDevicePresentWaitFeaturesKHR).cast();
+    present_wait.p_next = (&mut present_id as *mut VkPhysicalDevicePresentIdFeaturesKHR).cast();
+    let mut features2 = VkPhysicalDeviceFeatures2 {
+        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        p_next: (&mut maintenance as *mut VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR).cast(),
+        features: VkPhysicalDeviceFeatures::default(),
+    };
+    // SAFETY: physical device is valid and every chained structure uses its
+    // matching sType and remains live for the duration of the call.
+    unsafe { get_features2(physical_device, &mut features2) };
+    (
+        present_id_ext && present_id.present_id != 0,
+        present_id_ext && present_wait_ext && present_wait.present_wait != 0,
+        maintenance_ext && maintenance.swapchain_maintenance_1 != 0,
     )
 }
 
@@ -899,10 +1199,97 @@ fn queue_support_for_flags(flags: u32) -> QueueSupport {
     }
 }
 
+fn memory_type_supports(memory: &VkPhysicalDeviceMemoryProperties, property: u32) -> bool {
+    let count = memory
+        .memory_type_count
+        .min(memory.memory_types.len() as u32);
+    (0..count).any(|index| memory.memory_types[index as usize].property_flags & property != 0)
+}
+
+fn query_format_features(
+    get_format_properties: PFN_vkGetPhysicalDeviceFormatProperties,
+    get_image_format_properties: PFN_vkGetPhysicalDeviceImageFormatProperties,
+    physical_device: VkPhysicalDevice,
+) -> FormatFeatureSet {
+    let mut set = FormatFeatureSet::empty();
+    for format in TextureFormat::ALL {
+        let Ok(vk_format) = crate::convert::vk_format(format) else {
+            continue;
+        };
+        let mut properties = VkFormatProperties::default();
+        // SAFETY: physical device is valid and format is a core Vulkan format.
+        unsafe { get_format_properties(physical_device, vk_format, &mut properties) };
+        let optimal = properties.optimal_tiling_features;
+        let attachment_usage = if format.is_depth_stencil() {
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+        } else {
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+        };
+        let mut image_properties = VkImageFormatProperties::default();
+        // SAFETY: physical device is valid and all arguments are valid Vulkan
+        // image creation parameters for this format.
+        let result = unsafe {
+            get_image_format_properties(
+                physical_device,
+                vk_format,
+                VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL,
+                attachment_usage,
+                0,
+                &mut image_properties,
+            )
+        };
+        let mut sample_counts = SampleCounts::NONE;
+        if result == VK_SUCCESS {
+            if image_properties.sample_counts & 1 != 0 {
+                sample_counts = sample_counts | SampleCounts::ONE;
+            }
+            if image_properties.sample_counts & 2 != 0 {
+                sample_counts = sample_counts | SampleCounts::TWO;
+            }
+            if image_properties.sample_counts & 4 != 0 {
+                sample_counts = sample_counts | SampleCounts::FOUR;
+            }
+            if image_properties.sample_counts & 8 != 0 {
+                sample_counts = sample_counts | SampleCounts::EIGHT;
+            }
+        }
+        let color_attachment = optimal & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT != 0;
+        let depth_stencil_attachment =
+            optimal & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT != 0;
+        set.set(
+            format,
+            FormatFeatures {
+                sample_counts,
+                sampled: optimal & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT != 0,
+                storage: optimal & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT != 0,
+                color_attachment,
+                depth_stencil_attachment,
+                input_attachment: color_attachment || depth_stencil_attachment,
+                blended_color_attachment: optimal & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT
+                    != 0,
+                linear_filter: optimal & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT != 0,
+                transfer_src: optimal & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT != 0,
+                transfer_dst: optimal & VK_FORMAT_FEATURE_TRANSFER_DST_BIT != 0,
+            },
+        );
+    }
+    set
+}
+
+#[allow(clippy::too_many_arguments)]
 fn adapter_info(
     properties: &VkPhysicalDeviceProperties,
     families: &[VkQueueFamilyProperties],
     timeline_semaphore_supported: bool,
+    features: &VkPhysicalDeviceFeatures,
+    memory: &VkPhysicalDeviceMemoryProperties,
+    format_features: FormatFeatureSet,
+    depth_stencil_resolve: DepthStencilResolveCaps,
+    present_id: bool,
+    present_wait: bool,
+    swapchain_maintenance: bool,
+    bindless: bool,
 ) -> AdapterInfo {
     let support = select_queue_family(families)
         .map(|(_, family)| queue_support_for_flags(family.queue_flags))
@@ -915,6 +1302,48 @@ fn adapter_info(
     let mut caps = DeviceCaps::null();
     caps.queue_support = support;
     caps.features.timeline_semaphores = timeline_semaphore_supported;
+    caps.features.memoryless_attachments =
+        memory_type_supports(memory, crate::ffi::VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+    caps.features.render_pass_subpasses = true;
+    caps.features.bindless = bindless;
+    caps.bindless = if bindless {
+        let limits = &properties.limits;
+        let sampled_images = limits
+            .maxPerStageDescriptorSampledImages
+            .min(limits.maxDescriptorSetSampledImages);
+        BindlessCaps {
+            max_sampled_images: sampled_images,
+            max_samplers: limits
+                .maxPerStageDescriptorSamplers
+                .min(limits.maxDescriptorSetSamplers),
+            max_storage_images: limits
+                .maxPerStageDescriptorStorageImages
+                .min(limits.maxDescriptorSetStorageImages),
+            max_storage_buffers: limits
+                .maxPerStageDescriptorStorageBuffers
+                .min(limits.maxDescriptorSetStorageBuffers),
+            max_uniform_buffers: limits
+                .maxPerStageDescriptorUniformBuffers
+                .min(limits.maxDescriptorSetUniformBuffers),
+            max_combined_image_samplers: sampled_images,
+            max_input_attachments: limits
+                .maxPerStageDescriptorInputAttachments
+                .min(limits.maxDescriptorSetInputAttachments),
+        }
+    } else {
+        BindlessCaps::NONE
+    };
+    caps.features.sampler_anisotropy = features.raw[CORE_FEATURE_SAMPLER_ANISOTROPY] != 0;
+    caps.features.texture_compression_bc = features.raw[CORE_FEATURE_TEXTURE_COMPRESSION_BC] != 0;
+    caps.features.pipeline_statistics_queries =
+        features.raw[CORE_FEATURE_PIPELINE_STATISTICS_QUERY] != 0;
+    caps.features.depth_stencil_resolve = depth_stencil_resolve.depth_modes.bits() != 0
+        || depth_stencil_resolve.stencil_modes.bits() != 0;
+    caps.depth_stencil_resolve = depth_stencil_resolve;
+    caps.presentation.present_id = present_id;
+    caps.presentation.present_wait = present_wait;
+    caps.presentation.present_fence = swapchain_maintenance;
+    caps.format_features = format_features;
     let limits = &properties.limits;
     caps.limits.max_buffer_size = u64::from(
         limits
@@ -954,6 +1383,8 @@ fn adapter_info(
         },
         vendor_id: properties.vendor_id,
         device_id: properties.device_id,
+        driver_version: properties.driver_version,
+        pipeline_cache_uuid: properties.pipeline_cache_uuid,
         caps,
     }
 }

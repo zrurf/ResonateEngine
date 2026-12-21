@@ -14,8 +14,8 @@ use crate::state::{BufferResource, DeviceState, FenceResource, QueueResource, Te
 use crate::sync::{Barrier, TextureLayout, array_layer_count};
 use crate::types::{
     AdapterInfo, BufferDesc, DeviceCaps, DeviceDesc, DeviceType, FenceSignal, FenceWait,
-    InstanceDesc, MemoryInfo, MemoryKind, QueueKind, RecordedCommand, SubmissionIndex, SubmitInfo,
-    TextureDesc, TextureDimension,
+    InstanceDesc, MemoryInfo, MemoryKind, QueueKind, RecordedCommand, RhiDiagnostic,
+    SubmissionIndex, SubmitInfo, TextureDesc, TextureDimension,
 };
 
 /// RHI entry point enumerating adapters for one backend.
@@ -37,6 +37,8 @@ impl Instance {
                     device_type: DeviceType::Cpu,
                     vendor_id: 0,
                     device_id: 0,
+                    driver_version: 0,
+                    pipeline_cache_uuid: [0; 16],
                     caps: DeviceCaps::null(),
                 }],
                 backend_instance: None,
@@ -84,11 +86,13 @@ impl Instance {
         Ok(Device {
             backend: self.backend,
             caps: adapter.caps,
+            adapter: adapter.clone(),
             validation: desc.enable_validation,
             state: Mutex::new(DeviceState {
                 next_submission: 1,
                 ..DeviceState::default()
             }),
+            queue_gates: Mutex::new(BTreeMap::new()),
             backend_device,
         })
     }
@@ -98,8 +102,12 @@ impl Instance {
 pub struct Device {
     backend: BackendKind,
     caps: DeviceCaps,
+    adapter: AdapterInfo,
     validation: bool,
     pub(crate) state: Mutex<DeviceState>,
+    /// Per-queue gates serialize submission/presentation on a queue without
+    /// holding the global state lock across backend calls.
+    queue_gates: Mutex<BTreeMap<QueueHandle, Arc<Mutex<()>>>>,
     pub(crate) backend_device: Option<Arc<dyn BackendDevice>>,
 }
 
@@ -119,12 +127,25 @@ impl Device {
         self.state.lock()
     }
 
+    pub(crate) fn queue_gate(&self, queue: QueueHandle) -> Result<Arc<Mutex<()>>, RhiError> {
+        self.queue_gates
+            .lock()
+            .get(&queue)
+            .cloned()
+            .ok_or(RhiError::InvalidHandle("queue"))
+    }
+
     pub fn backend(&self) -> BackendKind {
         self.backend
     }
 
     pub fn caps(&self) -> DeviceCaps {
         self.caps
+    }
+
+    /// Adapter identity and capabilities this device was created from.
+    pub fn adapter_info(&self) -> &AdapterInfo {
+        &self.adapter
     }
 
     pub fn validation_enabled(&self) -> bool {
@@ -134,6 +155,17 @@ impl Device {
     /// Access the registered native backend device, when one is present.
     pub fn backend_device(&self) -> Option<&Arc<dyn BackendDevice>> {
         self.backend_device.as_ref()
+    }
+
+    /// Drain queued backend or validation-layer diagnostics since the last call.
+    ///
+    /// The core RHI stays logging-agnostic; callers can forward these entries
+    /// to the engine diagnostics/trace service or a custom error callback.
+    pub fn drain_diagnostics(&self) -> Vec<RhiDiagnostic> {
+        self.backend_device
+            .as_ref()
+            .map(|backend| backend.drain_diagnostics())
+            .unwrap_or_default()
     }
 
     /// Query device memory allocation statistics and heap budget information.
@@ -151,7 +183,17 @@ impl Device {
         let mut allocation_count = 0u64;
         let mut allocated_bytes = 0u64;
         let mut mapped_bytes = 0u64;
+        for allocation in state.allocations.values() {
+            allocation_count = allocation_count.saturating_add(1);
+            allocated_bytes = allocated_bytes.saturating_add(allocation.desc.size);
+            if allocation.mapped {
+                mapped_bytes = mapped_bytes.saturating_add(allocation.desc.size);
+            }
+        }
         for buffer in state.buffers.values() {
+            if buffer.allocation.is_some() {
+                continue;
+            }
             allocation_count = allocation_count.saturating_add(1);
             allocated_bytes = allocated_bytes.saturating_add(buffer.desc.size);
             if buffer.mapped {
@@ -159,7 +201,7 @@ impl Device {
             }
         }
         for texture in state.textures.values() {
-            if texture.swapchain_owned {
+            if texture.swapchain_owned || texture.allocation.is_some() {
                 continue;
             }
             allocation_count = allocation_count.saturating_add(1);
@@ -171,6 +213,51 @@ impl Device {
             mapped_bytes,
             heaps: Vec::new(),
         })
+    }
+
+    /// Query allocator-wide block and allocation statistics.
+    ///
+    /// Native memory managers (VMA/D3D12MA) report exact block and allocation
+    /// counts; backends without detailed accounting fall back to the core
+    /// resource snapshot.
+    pub fn memory_statistics(&self) -> Result<crate::MemoryStatistics, RhiError> {
+        if let Some(backend) = &self.backend_device
+            && let Some(statistics) = backend.memory_statistics()?
+        {
+            return Ok(statistics);
+        }
+        let info = self.memory_info()?;
+        let allocation_count = u32::try_from(info.allocation_count).unwrap_or(u32::MAX);
+        Ok(crate::MemoryStatistics {
+            block_count: allocation_count,
+            allocation_count,
+            block_bytes: info.allocated_bytes,
+            allocation_bytes: info.allocated_bytes,
+            unused_range_count: 0,
+        })
+    }
+
+    /// Query per-heap allocator statistics together with budget and usage.
+    pub fn memory_heap_budgets(&self) -> Result<Vec<crate::MemoryHeapBudget>, RhiError> {
+        if let Some(backend) = &self.backend_device
+            && let Some(budgets) = backend.memory_heap_budgets()?
+        {
+            return Ok(budgets);
+        }
+        let info = self.memory_info()?;
+        Ok(info
+            .heaps
+            .into_iter()
+            .map(|heap| crate::MemoryHeapBudget {
+                heap_index: heap.index,
+                block_count: 0,
+                allocation_count: 0,
+                block_bytes: 0,
+                allocation_bytes: 0,
+                usage_bytes: heap.usage_bytes.unwrap_or(0),
+                budget_bytes: heap.budget_bytes.unwrap_or(heap.size_bytes),
+            })
+            .collect())
     }
 
     pub fn supports_queue(&self, kind: QueueKind) -> bool {
@@ -190,50 +277,61 @@ impl Device {
         } else {
             None
         };
-        let mut state = self.lock_state();
-        let handle = state.buffers.insert(BufferResource {
-            desc: desc.clone(),
-            mapped: false,
-            host_data,
-        });
+        let handle = {
+            let mut state = self.lock_state();
+            state.buffers.insert(BufferResource {
+                desc: desc.clone(),
+                mapped: false,
+                host_data,
+                allocation: None,
+            })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_buffer(handle, &desc)
         {
-            state.buffers.remove(handle);
+            self.lock_state().buffers.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_buffer(&self, handle: BufferHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state
-            .buffers
-            .get(handle)
-            .is_some_and(|buffer| buffer.mapped)
+        let resource = {
+            let mut state = self.lock_state();
+            if state
+                .buffers
+                .get(handle)
+                .is_some_and(|buffer| buffer.mapped)
+            {
+                return Err(RhiError::ResourceInUse("buffer is still mapped"));
+            }
+            if state.binding_sets.values().any(|set| {
+                set.writes
+                    .values()
+                    .any(|resource| resource.references_buffer(handle))
+            }) {
+                return Err(RhiError::ResourceInUse(
+                    "buffer is still referenced by a binding set",
+                ));
+            }
+            state
+                .buffers
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("buffer"))?
+        };
+        let allocation = resource.allocation;
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_buffer(handle)
         {
-            return Err(RhiError::ResourceInUse("buffer is still mapped"));
+            self.lock_state().buffers.restore(handle, resource);
+            return Err(error);
         }
-        if state.binding_sets.values().any(|set| {
-            set.writes
-                .values()
-                .any(|resource| resource.references_buffer(handle))
-        }) {
-            return Err(RhiError::ResourceInUse(
-                "buffer is still referenced by a binding set",
-            ));
+        if let Some(allocation) = allocation
+            && let Some(resource) = self.lock_state().allocations.get_mut(allocation)
+        {
+            resource.bound = false;
         }
-        if state.buffers.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("buffer"));
-        }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_buffer(handle)?;
-        }
-        state
-            .buffers
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("buffer"))
+        Ok(())
     }
 
     pub fn buffer_desc(&self, handle: BufferHandle) -> Result<BufferDesc, RhiError> {
@@ -250,51 +348,62 @@ impl Device {
         let subresources =
             desc.mip_levels as usize * crate::sync::array_layer_count(&desc) as usize;
         let layouts = vec![desc.initial_state.layout; subresources];
-        let mut state = self.lock_state();
-        let handle = state.textures.insert(TextureResource {
-            desc: desc.clone(),
-            layouts,
-            swapchain_owned: false,
-        });
+        let handle = {
+            let mut state = self.lock_state();
+            state.textures.insert(TextureResource {
+                desc: desc.clone(),
+                layouts,
+                swapchain_owned: false,
+                allocation: None,
+            })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_texture(handle, &desc)
         {
-            state.textures.remove(handle);
+            self.lock_state().textures.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_texture(&self, handle: TextureHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state
-            .textures
-            .get(handle)
-            .ok_or(RhiError::InvalidHandle("texture"))?
-            .swapchain_owned
+        let resource = {
+            let mut state = self.lock_state();
+            if state
+                .textures
+                .get(handle)
+                .ok_or(RhiError::InvalidHandle("texture"))?
+                .swapchain_owned
+            {
+                return Err(RhiError::ResourceInUse(
+                    "swapchain-owned textures cannot be destroyed directly",
+                ));
+            }
+            if state
+                .texture_views
+                .values()
+                .any(|view| view.desc.texture == handle)
+            {
+                return Err(RhiError::ResourceInUse("texture still has texture views"));
+            }
+            state
+                .textures
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("texture"))?
+        };
+        let allocation = resource.allocation;
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_texture(handle)
         {
-            return Err(RhiError::ResourceInUse(
-                "swapchain-owned textures cannot be destroyed directly",
-            ));
+            self.lock_state().textures.restore(handle, resource);
+            return Err(error);
         }
-        if state
-            .texture_views
-            .values()
-            .any(|view| view.desc.texture == handle)
+        if let Some(allocation) = allocation
+            && let Some(resource) = self.lock_state().allocations.get_mut(allocation)
         {
-            return Err(RhiError::ResourceInUse("texture still has texture views"));
+            resource.bound = false;
         }
-        if state.textures.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("texture"));
-        }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_texture(handle)?;
-        }
-        state
-            .textures
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("texture"))
+        Ok(())
     }
 
     pub fn texture_desc(&self, handle: TextureHandle) -> Result<TextureDesc, RhiError> {
@@ -334,30 +443,40 @@ impl Device {
         if !self.supports_queue(kind) {
             return Err(RhiError::UnsupportedQueue(kind));
         }
-        let mut state = self.lock_state();
-        let handle = state.queues.insert(QueueResource { kind });
+        let handle = {
+            let mut state = self.lock_state();
+            state.queues.insert(QueueResource { kind })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_queue(handle, kind)
         {
-            state.queues.remove(handle);
+            self.lock_state().queues.remove(handle);
             return Err(error);
         }
+        self.queue_gates
+            .lock()
+            .insert(handle, Arc::new(Mutex::new(())));
         Ok(handle)
     }
 
     pub fn destroy_queue(&self, handle: QueueHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state.queues.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("queue"));
+        let gate = self.queue_gate(handle)?;
+        let _guard = gate.lock();
+        let resource = {
+            let mut state = self.lock_state();
+            state
+                .queues
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("queue"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_queue(handle)
+        {
+            self.lock_state().queues.restore(handle, resource);
+            return Err(error);
         }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_queue(handle)?;
-        }
-        state
-            .queues
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("queue"))
+        self.queue_gates.lock().remove(&handle);
+        Ok(())
     }
 
     pub fn queue_kind(&self, handle: QueueHandle) -> Result<QueueKind, RhiError> {
@@ -368,16 +487,18 @@ impl Device {
     }
 
     pub fn create_fence(&self) -> Result<FenceHandle, RhiError> {
-        let mut state = self.lock_state();
-        let handle = state.fences.insert(FenceResource {
-            timeline: false,
-            signaled: false,
-            value: 0,
-        });
+        let handle = {
+            let mut state = self.lock_state();
+            state.fences.insert(FenceResource {
+                timeline: false,
+                signaled: false,
+                value: 0,
+            })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_fence(handle, false, 0)
         {
-            state.fences.remove(handle);
+            self.lock_state().fences.remove(handle);
             return Err(error);
         }
         Ok(handle)
@@ -390,34 +511,38 @@ impl Device {
                 feature: "timeline semaphores",
             });
         }
-        let mut state = self.lock_state();
-        let handle = state.fences.insert(FenceResource {
-            timeline: true,
-            signaled: false,
-            value: initial_value,
-        });
+        let handle = {
+            let mut state = self.lock_state();
+            state.fences.insert(FenceResource {
+                timeline: true,
+                signaled: false,
+                value: initial_value,
+            })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_fence(handle, true, initial_value)
         {
-            state.fences.remove(handle);
+            self.lock_state().fences.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_fence(&self, handle: FenceHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state.fences.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("fence"));
+        let resource = {
+            let mut state = self.lock_state();
+            state
+                .fences
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("fence"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_fence(handle)
+        {
+            self.lock_state().fences.restore(handle, resource);
+            return Err(error);
         }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_fence(handle)?;
-        }
-        state
-            .fences
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("fence"))
+        Ok(())
     }
 
     /// Convenience query: binary fences report whether they are signaled;
@@ -505,8 +630,8 @@ impl Device {
 
     /// Reset a binary fence to unsignaled for reuse.
     pub fn reset_fence(&self, handle: FenceHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
         {
+            let state = self.lock_state();
             let fence = state
                 .fences
                 .get(handle)
@@ -520,10 +645,11 @@ impl Device {
         if let Some(backend) = &self.backend_device {
             backend.reset_fence(handle)?;
         }
+        let mut state = self.lock_state();
         let fence = state
             .fences
             .get_mut(handle)
-            .expect("validated fence remains present");
+            .ok_or(RhiError::InvalidHandle("fence"))?;
         fence.signaled = false;
         fence.value = 0;
         Ok(())
@@ -565,7 +691,13 @@ impl Device {
     ///
     /// On the null backend submission completes immediately; waits must already
     /// be satisfied and signaled fence values become the completed values.
+    ///
+    /// The per-queue submission gate is held across backend submission so
+    /// submissions to the same queue stay ordered, while the global device
+    /// state lock is released so other threads can query and create resources.
     pub fn submit_with_info(&self, info: SubmitInfo) -> Result<SubmissionIndex, RhiError> {
+        let gate = self.queue_gate(info.queue)?;
+        let _queue_guard = gate.lock();
         let mut state = self.lock_state();
         let queue_kind = state
             .queue_kind(info.queue)
@@ -611,6 +743,9 @@ impl Device {
                 .command_lists
                 .get(list)
                 .ok_or(RhiError::InvalidHandle("command list"))?;
+            if resource.submitting {
+                return Err(RhiError::CommandListAlreadyUsed);
+            }
             match resource.state {
                 crate::CommandListState::Executable => {}
                 crate::CommandListState::Submitted => {
@@ -635,32 +770,46 @@ impl Device {
 
         let query_ops = collect_query_submit_ops(&state, &info.command_lists)?;
         let staged_layouts = stage_submitted_texture_layouts(&state, &info.command_lists)?;
-        if let Some(backend) = &self.backend_device {
-            backend.submit(&info)?;
+        for &list in &info.command_lists {
+            state
+                .command_lists
+                .get_mut(list)
+                .expect("validated command list remains present")
+                .submitting = true;
+        }
+        drop(state);
+
+        let backend_result = match &self.backend_device {
+            Some(backend) => backend.submit(&info),
+            None => Ok(()),
+        };
+        let mut state = self.lock_state();
+        if let Err(error) = backend_result {
+            for &list in &info.command_lists {
+                if let Some(resource) = state.command_lists.get_mut(list) {
+                    resource.submitting = false;
+                }
+            }
+            return Err(error);
         }
         for (handle, layouts) in staged_layouts {
-            state
-                .textures
-                .get_mut(handle)
-                .expect("validated texture remains present")
-                .layouts = layouts;
+            if let Some(texture) = state.textures.get_mut(handle) {
+                texture.layouts = layouts;
+            }
         }
         if self.backend_device.is_none() {
             apply_query_submit_ops(&mut state, &query_ops);
         }
         for &list in &info.command_lists {
-            let resource = state
-                .command_lists
-                .get_mut(list)
-                .expect("validated command list remains present");
-            resource.state = crate::CommandListState::Submitted;
-            resource.simulated_layouts.clear();
+            if let Some(resource) = state.command_lists.get_mut(list) {
+                resource.submitting = false;
+                resource.state = crate::CommandListState::Submitted;
+                resource.simulated_layouts.clear();
+            }
         }
-        if let Some(signal) = info.signal {
-            let fence = state
-                .fences
-                .get_mut(signal.fence)
-                .expect("validated fence remains present");
+        if let Some(signal) = info.signal
+            && let Some(fence) = state.fences.get_mut(signal.fence)
+        {
             if fence.timeline {
                 fence.value = signal.value;
             } else {
@@ -793,7 +942,12 @@ fn apply_query_submit_ops(state: &mut DeviceState, ops: &[QuerySubmitOp]) {
                     .query_pools
                     .get_mut(pool)
                     .expect("validated query pool remains present");
-                resource.results[query as usize] = Some(0);
+                if resource.desc.query_type == crate::types::QueryType::PipelineStatistics {
+                    let value_count = resource.desc.pipeline_statistics.count() as usize;
+                    resource.statistic_results[query as usize] = Some(vec![0; value_count]);
+                } else {
+                    resource.results[query as usize] = Some(0);
+                }
             }
         }
     }
@@ -851,7 +1005,7 @@ fn validate_fence_signal(state: &DeviceState, signal: FenceSignal) -> Result<(),
     Ok(())
 }
 
-fn validate_buffer_desc(caps: &DeviceCaps, desc: &BufferDesc) -> Result<(), RhiError> {
+pub(crate) fn validate_buffer_desc(caps: &DeviceCaps, desc: &BufferDesc) -> Result<(), RhiError> {
     if desc.size == 0 {
         return Err(RhiError::InvalidArgument(
             "buffer size must be greater than zero".to_string(),
@@ -866,6 +1020,11 @@ fn validate_buffer_desc(caps: &DeviceCaps, desc: &BufferDesc) -> Result<(), RhiE
     if desc.usage.is_empty() {
         return Err(RhiError::InvalidArgument(
             "buffer usage must not be empty".to_string(),
+        ));
+    }
+    if desc.memory == MemoryKind::Lazy {
+        return Err(RhiError::InvalidArgument(
+            "lazy memory is only valid for transient attachment textures".to_string(),
         ));
     }
     Ok(())
@@ -924,6 +1083,97 @@ pub(crate) fn validate_texture_desc(caps: &DeviceCaps, desc: &TextureDesc) -> Re
         return Err(RhiError::InvalidArgument(
             "multisampled textures must have one mip level".to_string(),
         ));
+    }
+    let format_features = caps.format_features.get(desc.format);
+    let usage = desc.usage;
+    if usage.contains(crate::TextureUsage::SAMPLED) && !format_features.sampled {
+        return Err(RhiError::InvalidArgument(format!(
+            "texture format {:?} does not support SAMPLED usage",
+            desc.format
+        )));
+    }
+    if usage.contains(crate::TextureUsage::STORAGE) && !format_features.storage {
+        return Err(RhiError::InvalidArgument(format!(
+            "texture format {:?} does not support STORAGE usage",
+            desc.format
+        )));
+    }
+    if usage.contains(crate::TextureUsage::COLOR_ATTACHMENT) && !format_features.color_attachment {
+        return Err(RhiError::InvalidArgument(format!(
+            "texture format {:?} does not support COLOR_ATTACHMENT usage",
+            desc.format
+        )));
+    }
+    if usage.contains(crate::TextureUsage::DEPTH_STENCIL_ATTACHMENT)
+        && !format_features.depth_stencil_attachment
+    {
+        return Err(RhiError::InvalidArgument(format!(
+            "texture format {:?} does not support DEPTH_STENCIL_ATTACHMENT usage",
+            desc.format
+        )));
+    }
+    if usage.contains(crate::TextureUsage::INPUT_ATTACHMENT) && !format_features.input_attachment {
+        return Err(RhiError::InvalidArgument(format!(
+            "texture format {:?} does not support INPUT_ATTACHMENT usage",
+            desc.format
+        )));
+    }
+    if usage.contains(crate::TextureUsage::COPY_SRC) && !format_features.transfer_src {
+        return Err(RhiError::InvalidArgument(format!(
+            "texture format {:?} does not support COPY_SRC usage",
+            desc.format
+        )));
+    }
+    if usage.contains(crate::TextureUsage::COPY_DST) && !format_features.transfer_dst {
+        return Err(RhiError::InvalidArgument(format!(
+            "texture format {:?} does not support COPY_DST usage",
+            desc.format
+        )));
+    }
+    if desc.sample_count > 1 {
+        let sample_flag = crate::SampleCounts::from_sample_count(desc.sample_count)
+            .expect("sample count validated above");
+        if !format_features.sample_counts.contains(sample_flag) {
+            return Err(RhiError::InvalidArgument(format!(
+                "texture format {:?} does not support sample count {}",
+                desc.format, desc.sample_count
+            )));
+        }
+    }
+    let transient_usage = desc
+        .usage
+        .contains(crate::TextureUsage::TRANSIENT_ATTACHMENT);
+    if desc.memory == MemoryKind::Lazy || transient_usage {
+        if desc.memory != MemoryKind::Lazy || !transient_usage {
+            return Err(RhiError::InvalidArgument(
+                "lazy memory and TRANSIENT_ATTACHMENT usage must be specified together".to_string(),
+            ));
+        }
+        if !caps.features.memoryless_attachments {
+            return Err(RhiError::UnsupportedFeature {
+                feature: "memoryless attachments",
+            });
+        }
+        let attachment_bits = crate::TextureUsage::COLOR_ATTACHMENT.bits()
+            | crate::TextureUsage::DEPTH_STENCIL_ATTACHMENT.bits()
+            | crate::TextureUsage::INPUT_ATTACHMENT.bits();
+        if desc.usage.bits() & attachment_bits == 0 {
+            return Err(RhiError::InvalidArgument(
+                "transient attachment textures require color, depth/stencil, or input attachment usage"
+                    .to_string(),
+            ));
+        }
+        let forbidden_bits = crate::TextureUsage::SAMPLED.bits()
+            | crate::TextureUsage::STORAGE.bits()
+            | crate::TextureUsage::COPY_SRC.bits()
+            | crate::TextureUsage::COPY_DST.bits()
+            | crate::TextureUsage::PRESENT.bits();
+        if desc.usage.bits() & forbidden_bits != 0 {
+            return Err(RhiError::InvalidArgument(
+                "transient attachment textures cannot use sampled, storage, copy, or present usage"
+                    .to_string(),
+            ));
+        }
     }
     if desc.format.is_depth_stencil() && desc.usage.contains(crate::TextureUsage::COLOR_ATTACHMENT)
     {
@@ -996,4 +1246,69 @@ fn estimate_texture_bytes(desc: &TextureDesc) -> u64 {
         .saturating_mul(bpp)
         .saturating_mul(layers)
         .saturating_mul(samples)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_texture_desc;
+    use crate::sync::{AccessFlags, PipelineStage, TextureLayout, TextureState};
+    use crate::types::{
+        DeviceCaps, MemoryKind, SampleCounts, TextureDesc, TextureDimension, TextureFormat,
+        TextureUsage,
+    };
+
+    fn texture_desc(format: TextureFormat, usage: TextureUsage) -> TextureDesc {
+        TextureDesc {
+            dimension: TextureDimension::D2,
+            width: 16,
+            height: 16,
+            depth_or_layers: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            format,
+            usage,
+            memory: MemoryKind::DeviceLocal,
+            initial_state: TextureState::new(
+                PipelineStage::NONE,
+                AccessFlags::NONE,
+                TextureLayout::Undefined,
+            ),
+        }
+    }
+
+    #[test]
+    fn format_features_gate_texture_usage_and_sample_counts() {
+        let mut caps = DeviceCaps::null();
+        let format = TextureFormat::Rgba8Unorm;
+        let mut features = caps.format_features.get(format);
+        features = crate::FormatFeatures {
+            sampled: false,
+            color_attachment: false,
+            storage: false,
+            sample_counts: SampleCounts::ONE | SampleCounts::TWO,
+            ..features
+        };
+        caps.format_features.set(format, features);
+
+        assert!(matches!(
+            validate_texture_desc(&caps, &texture_desc(format, TextureUsage::SAMPLED)),
+            Err(crate::RhiError::InvalidArgument(message)) if message.contains("SAMPLED")
+        ));
+        assert!(matches!(
+            validate_texture_desc(
+                &caps,
+                &texture_desc(format, TextureUsage::COLOR_ATTACHMENT)
+            ),
+            Err(crate::RhiError::InvalidArgument(message)) if message.contains("COLOR_ATTACHMENT")
+        ));
+        let mut four_samples = texture_desc(format, TextureUsage::COPY_DST);
+        four_samples.sample_count = 4;
+        assert!(matches!(
+            validate_texture_desc(&caps, &four_samples),
+            Err(crate::RhiError::InvalidArgument(message)) if message.contains("sample count 4")
+        ));
+        let mut two_samples = texture_desc(format, TextureUsage::COPY_DST);
+        two_samples.sample_count = 2;
+        assert!(validate_texture_desc(&caps, &two_samples).is_ok());
+    }
 }

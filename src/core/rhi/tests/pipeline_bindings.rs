@@ -456,10 +456,15 @@ fn pipeline_and_binding_resources_validate_contracts_and_references() {
                 store_op: AttachmentStoreOp::DontCare,
                 stencil_load_op: None,
                 stencil_store_op: None,
+                resolve_format: None,
+                depth_resolve_mode: resonate_rhi::DepthStencilResolveMode::SampleZero,
+                stencil_resolve_mode: resonate_rhi::DepthStencilResolveMode::SampleZero,
             }),
             input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
             subpass_count: 1,
             subpass_dependencies: Vec::new(),
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
     let color_only_pass = device
@@ -472,8 +477,10 @@ fn pipeline_and_binding_resources_validate_contracts_and_references() {
             }],
             depth_stencil: None,
             input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
             subpass_count: 1,
             subpass_dependencies: Vec::new(),
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
 
@@ -677,8 +684,10 @@ fn encoders_record_validated_bindings_draws_and_dispatches() {
             }],
             depth_stencil: None,
             input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
             subpass_count: 1,
             subpass_dependencies: Vec::new(),
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
     let target = device

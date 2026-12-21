@@ -1,0 +1,16 @@
+[package]
+name = "resonate-vma-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cxx.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+cxx-build.workspace = true

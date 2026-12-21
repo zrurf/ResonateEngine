@@ -1,6 +1,6 @@
 //! Scoped command encoders that enforce single-open-encoder rules.
 
-use crate::commands::queue_supports_encoder;
+use crate::commands::{check_recording_thread, queue_supports_encoder};
 use crate::device::Device;
 use crate::error::RhiError;
 use crate::handles::{
@@ -395,7 +395,7 @@ impl Drop for TransferEncoder<'_> {
 
 impl Device {
     pub(crate) fn command_next_subpass(&self, list: CommandListHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let command_list = state
             .command_lists
             .get(list)
@@ -403,6 +403,7 @@ impl Device {
         if command_list.state != crate::CommandListState::Recording {
             return Err(RhiError::CommandListNotRecording);
         }
+        check_recording_thread(command_list)?;
         let framebuffer = match command_list.encoder {
             Some(OpenEncoder::RenderPass { framebuffer }) => framebuffer,
             None => return Err(RhiError::EncoderNotOpen),
@@ -434,9 +435,11 @@ impl Device {
                 "render pass has {subpass_count} subpasses; cannot advance to subpass {next}"
             )));
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.next_subpass(list)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -459,35 +462,38 @@ impl Device {
         list: CommandListHandle,
         info: RenderPassBeginInfo,
     ) -> Result<RenderPassEncoder<'_>, RhiError> {
-        let mut state = self.lock_state();
-        let pool = {
-            let command_list = state
-                .command_lists
-                .get(list)
-                .ok_or(RhiError::InvalidHandle("command list"))?;
-            if command_list.state != CommandListState::Recording {
-                return Err(RhiError::CommandListNotRecording);
+        {
+            let state = self.lock_state();
+            let pool = {
+                let command_list = state
+                    .command_lists
+                    .get(list)
+                    .ok_or(RhiError::InvalidHandle("command list"))?;
+                if command_list.state != CommandListState::Recording {
+                    return Err(RhiError::CommandListNotRecording);
+                }
+                check_recording_thread(command_list)?;
+                if command_list.encoder.is_some() {
+                    return Err(RhiError::EncoderAlreadyOpen);
+                }
+                command_list.pool
+            };
+            let queue = state
+                .command_pools
+                .get(pool)
+                .ok_or(RhiError::InvalidHandle("command pool"))?
+                .desc
+                .queue;
+            if !queue_supports_encoder(queue, EncoderKind::RenderPass) {
+                return Err(RhiError::EncoderUnsupportedForQueue {
+                    encoder: "render pass",
+                    queue,
+                });
             }
-            if command_list.encoder.is_some() {
-                return Err(RhiError::EncoderAlreadyOpen);
+            validate_render_pass_begin(&state, &info)?;
+            if self.validation_enabled() {
+                validate_render_pass_attachment_layouts(&state, list, info.framebuffer)?;
             }
-            command_list.pool
-        };
-        let queue = state
-            .command_pools
-            .get(pool)
-            .ok_or(RhiError::InvalidHandle("command pool"))?
-            .desc
-            .queue;
-        if !queue_supports_encoder(queue, EncoderKind::RenderPass) {
-            return Err(RhiError::EncoderUnsupportedForQueue {
-                encoder: "render pass",
-                queue,
-            });
-        }
-        validate_render_pass_begin(&state, &info)?;
-        if self.validation_enabled() {
-            validate_render_pass_attachment_layouts(&state, list, info.framebuffer)?;
         }
         if let Some(backend) = &self.backend_device {
             backend.begin_render_pass(list, &info)?;
@@ -499,6 +505,7 @@ impl Device {
             clear_colors: info.clear_colors,
             clear_depth_stencil: info.clear_depth_stencil,
         };
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)

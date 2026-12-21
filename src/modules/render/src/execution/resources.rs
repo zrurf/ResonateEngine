@@ -70,6 +70,8 @@ pub enum RenderError {
         name: String,
         size: u64,
     },
+    #[error("texture resource {resource:?} '{name}' requires a resolved sample count")]
+    UnresolvedResourceSampleCount { resource: ResourceId, name: String },
     #[error("texture resource {resource:?} '{name}' must declare at least one format")]
     MissingTextureFormat { resource: ResourceId, name: String },
     #[error("resource kind {kind:?} is not supported for resource {resource:?} '{name}'")]
@@ -136,6 +138,13 @@ impl RenderResources {
             }
         }
 
+        let memoryless_candidates: BTreeSet<ResourceId> = plan
+            .render_pass_group_lowerings()
+            .iter()
+            .flat_map(|lowering| lowering.attachments.iter())
+            .filter(|attachment| attachment.memoryless_candidate)
+            .map(|attachment| attachment.resource)
+            .collect();
         let mut resources = BTreeMap::new();
         let mut owned: Vec<(ResourceId, GpuResource)> = Vec::new();
         let mut external_ids = BTreeSet::new();
@@ -155,6 +164,8 @@ impl RenderResources {
                     resource,
                     desc,
                     resolution.resource_size(resource),
+                    resolution.resource_sample_count(resource),
+                    resolution.resource_format(resource),
                     binding,
                 )?;
                 external_ids.insert(resource);
@@ -166,7 +177,12 @@ impl RenderResources {
                 plan,
                 resource,
                 desc,
-                resolution.resource_size(resource),
+                ResolvedResource {
+                    size: resolution.resource_size(resource),
+                    samples: resolution.resource_sample_count(resource),
+                    format: resolution.resource_format(resource),
+                    memoryless_candidate: memoryless_candidates.contains(&resource),
+                },
             ) {
                 Ok(created) => created,
                 Err(error) => {
@@ -231,6 +247,8 @@ impl RenderResources {
                 resource,
                 desc,
                 resolution.resource_size(resource),
+                resolution.resource_sample_count(resource),
+                resolution.resource_format(resource),
                 binding,
             )?;
             if self.owned.iter().any(|(owned, _)| *owned == resource) {
@@ -306,6 +324,8 @@ fn validate_external_binding(
     resource: ResourceId,
     desc: &ResourceDesc,
     resolved: Option<ResourceSize>,
+    selected_samples: Option<u8>,
+    selected_format: Option<TextureFormat>,
     binding: GpuResource,
 ) -> Result<(), RenderError> {
     if desc.kind.is_texture() {
@@ -318,12 +338,14 @@ fn validate_external_binding(
                 actual: binding.kind_name(),
             })?;
         let texture = device.texture_desc(handle)?;
-        if !desc.formats.is_empty() && !desc.formats.contains(&texture.format) {
+        if let Some(selected) = selected_format
+            && texture.format != selected
+        {
             return Err(RenderError::ExternalContractMismatch {
                 resource,
                 name: desc.name.clone(),
                 message: format!(
-                    "texture format {:?} is not one of {:?}",
+                    "texture format {:?} does not match resolved format {selected:?} (declared candidates {:?})",
                     texture.format, desc.formats
                 ),
             });
@@ -335,6 +357,18 @@ fn validate_external_binding(
                 message: format!(
                     "sample count {} is not one of {:?}",
                     texture.sample_count, desc.sample_counts
+                ),
+            });
+        }
+        if let Some(selected) = selected_samples
+            && texture.sample_count != selected
+        {
+            return Err(RenderError::ExternalContractMismatch {
+                resource,
+                name: desc.name.clone(),
+                message: format!(
+                    "sample count {} does not match resolved sample count {selected}",
+                    texture.sample_count
                 ),
             });
         }
@@ -400,18 +434,26 @@ fn validate_external_binding(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct ResolvedResource {
+    size: Option<ResourceSize>,
+    samples: Option<u8>,
+    format: Option<TextureFormat>,
+    memoryless_candidate: bool,
+}
+
 fn create_owned_resource(
     device: &Device,
     plan: &ExecutionPlan,
     resource: ResourceId,
     desc: &ResourceDesc,
-    resolved: Option<ResourceSize>,
+    resolved: ResolvedResource,
 ) -> Result<GpuResource, RenderError> {
     if desc.kind.is_texture() {
         return create_texture(device, plan, resource, desc, resolved).map(GpuResource::Texture);
     }
     if desc.kind.is_buffer() {
-        return create_buffer(device, plan, resource, desc, resolved).map(GpuResource::Buffer);
+        return create_buffer(device, plan, resource, desc, resolved.size).map(GpuResource::Buffer);
     }
     Err(RenderError::UnsupportedResourceKind {
         resource,
@@ -498,9 +540,10 @@ fn create_texture(
     plan: &ExecutionPlan,
     resource: ResourceId,
     desc: &ResourceDesc,
-    resolved: Option<ResourceSize>,
+    resolved: ResolvedResource,
 ) -> Result<TextureHandle, RenderError> {
-    let extent = match resolved {
+    let memoryless = resolved.memoryless_candidate && device.caps().features.memoryless_attachments;
+    let extent = match resolved.size {
         Some(ResourceSize::TextureExtent(extent)) => extent,
         other => {
             return Err(RenderError::UnresolvedResourceSize {
@@ -510,9 +553,15 @@ fn create_texture(
             });
         }
     };
-    let format = *desc
-        .formats
-        .first()
+    let sample_count =
+        resolved
+            .samples
+            .ok_or_else(|| RenderError::UnresolvedResourceSampleCount {
+                resource,
+                name: desc.name.clone(),
+            })?;
+    let format = resolved
+        .format
         .ok_or_else(|| RenderError::MissingTextureFormat {
             resource,
             name: desc.name.clone(),
@@ -545,7 +594,10 @@ fn create_texture(
                 usage = usage | TextureUsage::SAMPLED | TextureUsage::DEPTH_STENCIL_ATTACHMENT;
             }
             ResourceAccess::InputAttachmentRead => {
-                usage = usage | TextureUsage::SAMPLED | TextureUsage::INPUT_ATTACHMENT;
+                usage = usage | TextureUsage::INPUT_ATTACHMENT;
+                if !format.is_depth_stencil() {
+                    usage = usage | TextureUsage::SAMPLED;
+                }
             }
             ResourceAccess::StorageRead
             | ResourceAccess::StorageWrite
@@ -557,10 +609,22 @@ fn create_texture(
                 usage = usage | TextureUsage::DEPTH_STENCIL_ATTACHMENT;
             }
             ResourceAccess::ResolveSource => {
-                usage = usage | TextureUsage::COLOR_ATTACHMENT | TextureUsage::COPY_SRC;
+                usage = usage
+                    | if format.is_depth_stencil() {
+                        TextureUsage::DEPTH_STENCIL_ATTACHMENT
+                    } else {
+                        TextureUsage::COLOR_ATTACHMENT
+                    }
+                    | TextureUsage::COPY_SRC;
             }
             ResourceAccess::ResolveTarget => {
-                usage = usage | TextureUsage::COLOR_ATTACHMENT | TextureUsage::COPY_DST;
+                usage = usage
+                    | if format.is_depth_stencil() {
+                        TextureUsage::DEPTH_STENCIL_ATTACHMENT
+                    } else {
+                        TextureUsage::COLOR_ATTACHMENT
+                    }
+                    | TextureUsage::COPY_DST;
             }
             ResourceAccess::CopySource => usage = usage | TextureUsage::COPY_SRC,
             ResourceAccess::CopyTarget | ResourceAccess::Clear => {
@@ -580,7 +644,26 @@ fn create_texture(
     if usage.is_empty() {
         usage = TextureUsage::SAMPLED;
     }
-    let sample_count = desc.sample_counts.first().copied().unwrap_or(1);
+    if memoryless {
+        let mut transient_usage = TextureUsage::TRANSIENT_ATTACHMENT;
+        for required in [
+            TextureUsage::COLOR_ATTACHMENT,
+            TextureUsage::DEPTH_STENCIL_ATTACHMENT,
+            TextureUsage::INPUT_ATTACHMENT,
+        ] {
+            if usage.contains(required) {
+                transient_usage = transient_usage | required;
+            }
+        }
+        usage = transient_usage;
+    }
+    let memory = if memoryless {
+        MemoryKind::Lazy
+    } else if host_readback {
+        MemoryKind::Readback
+    } else {
+        MemoryKind::DeviceLocal
+    };
     Ok(device.create_texture(TextureDesc {
         dimension,
         width: extent.width,
@@ -590,12 +673,8 @@ fn create_texture(
         sample_count,
         format,
         usage,
-        memory: if host_readback {
-            MemoryKind::Readback
-        } else {
-            MemoryKind::DeviceLocal
-        },
-        initial_state: texture_state_for(desc.initial_state),
+        memory,
+        initial_state: texture_state_for_format(desc.initial_state, format),
     })?)
 }
 
@@ -655,13 +734,13 @@ fn rhi_state_parts(state: ResourceState) -> (PipelineStage, AccessFlags, Texture
         ),
         ResourceState::ResolveSource => (
             PipelineStage::RENDER_TARGET,
-            AccessFlags::COLOR_ATTACHMENT_READ | AccessFlags::TRANSFER_READ,
-            TextureLayout::General,
+            AccessFlags::COLOR_ATTACHMENT_READ,
+            TextureLayout::ColorAttachmentOptimal,
         ),
         ResourceState::ResolveTarget => (
             PipelineStage::RENDER_TARGET,
-            AccessFlags::COLOR_ATTACHMENT_WRITE | AccessFlags::TRANSFER_WRITE,
-            TextureLayout::General,
+            AccessFlags::COLOR_ATTACHMENT_WRITE,
+            TextureLayout::ColorAttachmentOptimal,
         ),
         ResourceState::CopySource => (
             PipelineStage::TRANSFER,
@@ -721,6 +800,38 @@ pub fn buffer_state_for(state: ResourceState) -> BufferState {
 pub fn texture_state_for(state: ResourceState) -> TextureState {
     let (stage, access, layout) = rhi_state_parts(state);
     TextureState::new(stage, access, layout)
+}
+
+/// Translate a semantic RenderGraph texture state using the texture format,
+/// mapping inline resolve states to depth/stencil layouts for depth formats.
+pub fn texture_state_for_format(state: ResourceState, format: TextureFormat) -> TextureState {
+    if format.is_depth_stencil() {
+        match state {
+            ResourceState::ResolveSource => {
+                return TextureState::new(
+                    PipelineStage::DEPTH_STENCIL,
+                    AccessFlags::DEPTH_STENCIL_READ,
+                    TextureLayout::DepthStencilAttachmentOptimal,
+                );
+            }
+            ResourceState::ResolveTarget => {
+                return TextureState::new(
+                    PipelineStage::DEPTH_STENCIL,
+                    AccessFlags::DEPTH_STENCIL_WRITE,
+                    TextureLayout::DepthStencilAttachmentOptimal,
+                );
+            }
+            ResourceState::InputAttachment => {
+                return TextureState::new(
+                    PipelineStage::FRAGMENT_SHADER,
+                    AccessFlags::INPUT_ATTACHMENT_READ,
+                    TextureLayout::DepthStencilReadOnlyOptimal,
+                );
+            }
+            _ => {}
+        }
+    }
+    texture_state_for(state)
 }
 
 /// Pick the first concrete texture format declared by a resource contract.

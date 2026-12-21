@@ -14,7 +14,9 @@ use crate::extensions::ExtensionRegistry;
 use crate::inspection::RuntimeInspection;
 use crate::module::{ModuleContributions, ModuleDescriptor, ModuleVersion};
 use crate::service::Services;
-use crate::settings::SettingsRegistry;
+use crate::settings::{SettingLayer, SettingsRegistry};
+use crate::settings_migration::SettingsMigrator;
+use crate::settings_store::{SettingsLoadReport, SettingsStore};
 use crate::uri::UriSchemeRegistry;
 
 /// Coarse initialization phase; earlier phases initialize first.
@@ -62,10 +64,17 @@ pub struct DisabledModule {
     pub reason: String,
 }
 
+struct PersistedSettings {
+    store: SettingsStore,
+    layer: SettingLayer,
+    migrator: SettingsMigrator,
+}
+
 /// Collects module declarations and hooks and initializes them in canonical order.
 pub struct RuntimeBuilder {
     modules: BTreeMap<String, ModuleEntry>,
     build_manifest: Option<ModuleBuildManifest>,
+    persisted_settings: Option<PersistedSettings>,
 }
 
 impl std::fmt::Debug for RuntimeBuilder {
@@ -73,6 +82,7 @@ impl std::fmt::Debug for RuntimeBuilder {
         f.debug_struct("RuntimeBuilder")
             .field("modules", &self.modules.len())
             .field("has_build_manifest", &self.build_manifest.is_some())
+            .field("has_persisted_settings", &self.persisted_settings.is_some())
             .finish()
     }
 }
@@ -88,12 +98,29 @@ impl RuntimeBuilder {
         Self {
             modules: BTreeMap::new(),
             build_manifest: None,
+            persisted_settings: None,
         }
     }
 
     /// Attach the Builder-generated module manifest; validated before initialization.
     pub fn with_build_manifest(mut self, manifest: ModuleBuildManifest) -> Self {
         self.build_manifest = Some(manifest);
+        self
+    }
+
+    /// Load migrated persisted settings into `layer` after modules register settings
+    /// and before registries are frozen.
+    pub fn with_persisted_settings(
+        mut self,
+        store: SettingsStore,
+        layer: SettingLayer,
+        migrator: SettingsMigrator,
+    ) -> Self {
+        self.persisted_settings = Some(PersistedSettings {
+            store,
+            layer,
+            migrator,
+        });
         self
     }
 
@@ -155,6 +182,7 @@ impl RuntimeBuilder {
     /// Validate the module graph, initialize modules in dependency order, and freeze services.
     pub fn start(mut self) -> Result<Runtime, RuntimeError> {
         let build_manifest = self.build_manifest.take();
+        let persisted_settings = self.persisted_settings.take();
         if let Some(manifest) = &build_manifest {
             manifest.validate()?;
             let descriptors: Vec<ModuleDescriptor> = self
@@ -241,6 +269,20 @@ impl RuntimeBuilder {
             }
         }
 
+        let settings_load_report = match persisted_settings {
+            Some(persisted) => match persisted.store.load_and_apply(
+                services.settings(),
+                persisted.layer,
+                &persisted.migrator,
+            ) {
+                Ok(report) => Some(report),
+                Err(error) => {
+                    rollback(initialized, &services);
+                    return Err(RuntimeError::SettingsStore(error));
+                }
+            },
+            None => None,
+        };
         services.freeze();
         Ok(Runtime {
             services: Arc::new(services),
@@ -249,6 +291,7 @@ impl RuntimeBuilder {
             active_modules,
             disabled_modules,
             build_manifest,
+            settings_load_report,
         })
     }
 }
@@ -482,6 +525,7 @@ pub struct Runtime {
     active_modules: Vec<String>,
     disabled_modules: Vec<DisabledModule>,
     build_manifest: Option<ModuleBuildManifest>,
+    settings_load_report: Option<SettingsLoadReport>,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -492,6 +536,10 @@ impl std::fmt::Debug for Runtime {
             .field("disabled_modules", &self.disabled_modules.len())
             .field("state", &self.state)
             .field("has_build_manifest", &self.build_manifest.is_some())
+            .field(
+                "has_settings_load_report",
+                &self.settings_load_report.is_some(),
+            )
             .finish()
     }
 }
@@ -541,6 +589,11 @@ impl Runtime {
 
     pub fn build_manifest(&self) -> Option<&ModuleBuildManifest> {
         self.build_manifest.as_ref()
+    }
+
+    /// Outcome of loading persisted settings configured on the builder, if any.
+    pub fn settings_load_report(&self) -> Option<&SettingsLoadReport> {
+        self.settings_load_report.as_ref()
     }
 
     /// Capture module, service, and registry metadata for diagnostics/tooling.

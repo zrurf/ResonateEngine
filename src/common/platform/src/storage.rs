@@ -149,6 +149,29 @@ pub struct StorageFile {
     file: Option<File>,
 }
 
+/// Read-only memory-mapped view of one storage file.
+pub struct StorageMappedFile {
+    role: StorageRole,
+    path: PathBuf,
+    len: usize,
+    ptr: *mut u8,
+    _file: File,
+}
+
+impl std::fmt::Debug for StorageMappedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageMappedFile")
+            .field("role", &self.role)
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: the mapping is read-only and immutable through this handle; the
+// backing view stays alive for the lifetime of the struct.
+unsafe impl Send for StorageMappedFile {}
+unsafe impl Sync for StorageMappedFile {}
+
 /// Maps semantic storage roles to platform roots and provides safe file operations.
 #[derive(Debug, Clone)]
 pub struct StorageManager {
@@ -312,7 +335,7 @@ impl StorageManager {
             replace_open_files: !cfg!(windows),
             directory_fsync: cfg!(unix),
             case_sensitive_paths: !cfg!(windows) && !cfg!(target_os = "macos"),
-            memory_map: false,
+            memory_map: cfg!(any(unix, windows)),
             directory_watch: false,
         }
     }
@@ -591,6 +614,44 @@ impl StorageManager {
         result.map(|()| destination)
     }
 
+    /// Map a file read-only into memory for zero-copy reads.
+    pub fn map_file_read_only(
+        &self,
+        role: StorageRole,
+        relative: &str,
+    ) -> Result<StorageMappedFile, PlatformError> {
+        let path = self.resolve(role, relative)?;
+        let metadata =
+            std::fs::metadata(&path).map_err(|error| storage_io("map", path.clone(), error))?;
+        if !metadata.is_file() {
+            return Err(PlatformError::StorageIo {
+                operation: "map",
+                path,
+                kind: StorageIoKind::InvalidInput,
+                message: "memory mapping requires a regular file".into(),
+            });
+        }
+        let file = File::open(&path).map_err(|error| storage_io("map", path.clone(), error))?;
+        let len = usize::try_from(metadata.len()).map_err(|_| PlatformError::StorageIo {
+            operation: "map",
+            path: path.clone(),
+            kind: StorageIoKind::InvalidInput,
+            message: format!("file length {} exceeds addressable memory", metadata.len()),
+        })?;
+        let ptr = if len == 0 {
+            std::ptr::null_mut()
+        } else {
+            map_read_only_view(&file, &path, len)?
+        };
+        Ok(StorageMappedFile {
+            role,
+            path,
+            len,
+            ptr,
+            _file: file,
+        })
+    }
+
     /// Query disk space for the closest existing ancestor of the role root.
     pub fn available_space(&self, role: StorageRole) -> Result<StorageSpace, PlatformError> {
         let location = self.location(role)?;
@@ -703,6 +764,166 @@ impl StorageFile {
         }
     }
 }
+
+impl StorageMappedFile {
+    pub fn role(&self) -> StorageRole {
+        self.role
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        let ptr = if self.len == 0 {
+            std::ptr::NonNull::<u8>::dangling().as_ptr()
+        } else {
+            self.ptr.cast_const()
+        };
+        // SAFETY: ptr references a live read-only mapping of `len` bytes, or a
+        // dangling aligned pointer for an empty mapping.
+        unsafe { std::slice::from_raw_parts(ptr, self.len) }
+    }
+
+    pub fn slice(&self, offset: usize, len: usize) -> Result<&[u8], PlatformError> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| PlatformError::StorageIo {
+                operation: "map",
+                path: self.path.clone(),
+                kind: StorageIoKind::InvalidInput,
+                message: "mapped slice range overflows usize".into(),
+            })?;
+        if end > self.len {
+            return Err(PlatformError::StorageIo {
+                operation: "map",
+                path: self.path.clone(),
+                kind: StorageIoKind::InvalidInput,
+                message: format!(
+                    "mapped slice [{offset}, {end}) exceeds file length {}",
+                    self.len
+                ),
+            });
+        }
+        Ok(&self.bytes()[offset..end])
+    }
+}
+
+impl AsRef<[u8]> for StorageMappedFile {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes()
+    }
+}
+
+impl Drop for StorageMappedFile {
+    fn drop(&mut self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        unmap_view(self.ptr, self.len);
+        self.ptr = std::ptr::null_mut();
+    }
+}
+
+#[cfg(windows)]
+fn map_read_only_view(file: &File, path: &Path, _len: usize) -> Result<*mut u8, PlatformError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+    };
+    // SAFETY: file handle is valid for the duration of the call.
+    let mapping = unsafe {
+        CreateFileMappingW(
+            file.as_raw_handle(),
+            std::ptr::null(),
+            PAGE_READONLY,
+            0,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if mapping.is_null() {
+        return Err(storage_io(
+            "map",
+            path.to_path_buf(),
+            std::io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: mapping handle is valid and requests a read-only view.
+    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+    let error = if view.Value.is_null() {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    // SAFETY: mapping handle is no longer needed once the view exists.
+    unsafe {
+        CloseHandle(mapping);
+    }
+    if let Some(error) = error {
+        return Err(storage_io("map", path.to_path_buf(), error));
+    }
+    Ok(view.Value.cast())
+}
+
+#[cfg(windows)]
+fn unmap_view(view: *mut u8, _len: usize) {
+    use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+    // SAFETY: view was created by MapViewOfFile and is unmapped once.
+    unsafe {
+        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
+    }
+}
+
+#[cfg(unix)]
+fn map_read_only_view(file: &File, path: &Path, len: usize) -> Result<*mut u8, PlatformError> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: file descriptor is valid and the mapping is private/read-only.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(storage_io(
+            "map",
+            path.to_path_buf(),
+            std::io::Error::last_os_error(),
+        ));
+    }
+    Ok(ptr.cast())
+}
+
+#[cfg(unix)]
+fn unmap_view(view: *mut u8, len: usize) {
+    // SAFETY: view was created by mmap with `len` bytes and is unmapped once.
+    unsafe {
+        libc::munmap(view.cast(), len);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn map_read_only_view(_file: &File, path: &Path, _len: usize) -> Result<*mut u8, PlatformError> {
+    Err(PlatformError::StorageIo {
+        operation: "map",
+        path: path.to_path_buf(),
+        kind: StorageIoKind::Other,
+        message: "memory mapping is not supported on this platform".into(),
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn unmap_view(_view: *mut u8, _len: usize) {}
 
 fn invalid_open_options(path: PathBuf, message: &'static str) -> PlatformError {
     PlatformError::StorageIo {

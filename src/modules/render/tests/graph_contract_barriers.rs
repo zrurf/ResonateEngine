@@ -500,3 +500,90 @@ fn barriers_skip_matching_initial_reads_and_detect_write_after_write() {
     );
     assert_eq!(plan.barriers_before(PassId(0)).collect::<Vec<_>>().len(), 1);
 }
+
+#[test]
+fn attachment_access_checks_selected_texture_format() {
+    let mut graph = RenderGraph::new();
+    let depth_first = graph
+        .create_resource(
+            ResourceDesc::new(
+                "depth-first",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_size(SizeExpr::FixedExtent {
+                width: 16,
+                height: 16,
+                depth: 1,
+            })
+            .with_formats([TextureFormat::D32Float, TextureFormat::Rgba8Unorm]),
+        )
+        .unwrap();
+    let color_first = graph
+        .create_resource(
+            ResourceDesc::new(
+                "color-first",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_size(SizeExpr::FixedExtent {
+                width: 16,
+                height: 16,
+                depth: 1,
+            })
+            .with_formats([TextureFormat::Rgba8Unorm, TextureFormat::D32Float]),
+        )
+        .unwrap();
+    assert!(matches!(
+        graph.add_pass(
+            PassDesc::new("depth-first-color", PassKind::Graphics).write_with(
+                depth_first,
+                ResourceAccess::ColorAttachmentWrite {
+                    load: AttachmentLoadOp::Clear,
+                    store: AttachmentStoreOp::DontCare,
+                }
+            )
+        ),
+        Err(GraphError::InvalidAccess { resource, .. }) if resource == depth_first
+    ));
+    graph
+        .add_pass(
+            PassDesc::new("depth-first-input", PassKind::Graphics)
+                .read_with(depth_first, ResourceAccess::InputAttachmentRead)
+                .side_effect(),
+        )
+        .unwrap();
+    assert!(matches!(
+        graph.add_pass(
+            PassDesc::new("color-first-depth", PassKind::Graphics).write_with(
+                color_first,
+                ResourceAccess::DepthStencilAttachmentWrite {
+                    load: AttachmentLoadOp::Clear,
+                    store: AttachmentStoreOp::DontCare,
+                }
+            )
+        ),
+        Err(GraphError::InvalidAccess { resource, .. }) if resource == color_first
+    ));
+    assert!(matches!(
+        graph.add_pass(
+            PassDesc::new("color-first-depth-read", PassKind::Graphics)
+                .read_with(color_first, ResourceAccess::DepthStencilRead)
+        ),
+        Err(GraphError::InvalidAccess { resource, .. }) if resource == color_first
+    ));
+    graph
+        .add_pass(
+            PassDesc::new("depth-first-depth", PassKind::Graphics)
+                .read_with(depth_first, ResourceAccess::DepthStencilRead)
+                .write_with(
+                    depth_first,
+                    ResourceAccess::DepthStencilAttachmentWrite {
+                        load: AttachmentLoadOp::Clear,
+                        store: AttachmentStoreOp::DontCare,
+                    },
+                )
+                .side_effect(),
+        )
+        .unwrap();
+}

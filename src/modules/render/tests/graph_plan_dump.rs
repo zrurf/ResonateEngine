@@ -100,7 +100,7 @@ fn plan_dump_lists_passes_resources_barriers_aliases_and_resolution() {
     assert!(dump.contains("before final-write#4: slot 0 blur#1 -> final#2"));
     assert!(dump.contains("barriers:"));
     assert!(dump.contains("resolution: viewport=1280x720\n"));
-    assert!(dump.contains("scene#0 size=TextureExtent(64x64x1)\n"));
+    assert!(dump.contains("scene#0 size=TextureExtent(64x64x1) samples=1 format=Rgba8Unorm\n"));
 
     let plain = graph.dump_plan(&plan);
     assert!(!plain.contains("resolution:"));

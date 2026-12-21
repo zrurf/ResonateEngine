@@ -1,6 +1,6 @@
 use resonate_rhi::{
-    CommandPoolDesc, Device, DeviceDesc, Instance, InstanceDesc, PipelineStage, QueryPoolDesc,
-    QueryType, QueueKind, RecordedCommand, RhiError,
+    CommandPoolDesc, Device, DeviceDesc, Instance, InstanceDesc, PipelineStage,
+    PipelineStatisticFlags, QueryPoolDesc, QueryType, QueueKind, RecordedCommand, RhiError,
 };
 
 fn device() -> Device {
@@ -15,6 +15,7 @@ fn query_pools_timestamps_queries_and_debug_labels() {
         device.create_query_pool(QueryPoolDesc {
             query_type: QueryType::Timestamp,
             count: 0,
+            ..Default::default()
         }),
         Err(RhiError::InvalidArgument(_))
     ));
@@ -22,6 +23,19 @@ fn query_pools_timestamps_queries_and_debug_labels() {
         device.create_query_pool(QueryPoolDesc {
             query_type: QueryType::Timestamp,
             count: 1_000_001,
+            ..Default::default()
+        }),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        device.create_query_pool(QueryPoolDesc::new(QueryType::PipelineStatistics, 1)),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        device.create_query_pool(QueryPoolDesc {
+            query_type: QueryType::Timestamp,
+            count: 1,
+            pipeline_statistics: PipelineStatisticFlags::ALL,
         }),
         Err(RhiError::InvalidArgument(_))
     ));
@@ -30,30 +44,57 @@ fn query_pools_timestamps_queries_and_debug_labels() {
         .create_query_pool(QueryPoolDesc {
             query_type: QueryType::Timestamp,
             count: 3,
+            ..Default::default()
         })
         .unwrap();
     let occlusion = device
         .create_query_pool(QueryPoolDesc {
             query_type: QueryType::Occlusion,
             count: 1,
+            ..Default::default()
         })
         .unwrap();
     let statistics = device
-        .create_query_pool(QueryPoolDesc {
-            query_type: QueryType::PipelineStatistics,
-            count: 2,
-        })
+        .create_query_pool(
+            QueryPoolDesc::new(QueryType::PipelineStatistics, 2).with_pipeline_statistics(
+                PipelineStatisticFlags::VERTEX_SHADER_INVOCATIONS
+                    | PipelineStatisticFlags::FRAGMENT_SHADER_INVOCATIONS,
+            ),
+        )
         .unwrap();
     assert_eq!(
         device.query_pool_desc(timestamps).unwrap(),
         QueryPoolDesc {
             query_type: QueryType::Timestamp,
             count: 3,
+            ..Default::default()
         }
+    );
+    assert_eq!(
+        device
+            .query_pool_desc(statistics)
+            .unwrap()
+            .pipeline_statistics,
+        PipelineStatisticFlags::VERTEX_SHADER_INVOCATIONS
+            | PipelineStatisticFlags::FRAGMENT_SHADER_INVOCATIONS
     );
     assert_eq!(
         device.query_pool_results(timestamps, 0, 3).unwrap(),
         vec![None, None, None]
+    );
+    assert!(matches!(
+        device.query_pool_results(statistics, 0, 2),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        device.query_pool_statistics_results(timestamps, 0, 1),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    assert_eq!(
+        device
+            .query_pool_statistics_results(statistics, 0, 2)
+            .unwrap(),
+        vec![None, None]
     );
     assert!(matches!(
         device.query_pool_results(timestamps, 0, 0),
@@ -165,8 +206,10 @@ fn query_pools_timestamps_queries_and_debug_labels() {
         vec![Some(0)]
     );
     assert_eq!(
-        device.query_pool_results(statistics, 0, 2).unwrap(),
-        vec![None, Some(0)]
+        device
+            .query_pool_statistics_results(statistics, 0, 2)
+            .unwrap(),
+        vec![None, Some(vec![0, 0])]
     );
 
     let commands = device.command_list_commands(list).unwrap();

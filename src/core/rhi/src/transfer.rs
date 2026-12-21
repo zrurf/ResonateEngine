@@ -37,7 +37,7 @@ impl Device {
         copy: BufferTextureCopy,
         buffer_to_texture: bool,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let command = if buffer_to_texture {
             "copy_buffer_to_texture"
         } else {
@@ -153,9 +153,11 @@ impl Device {
                 command,
             )?;
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.record_copy_buffer_to_texture(list, &copy, buffer_to_texture)?;
         }
+        let mut state = self.lock_state();
         let list = state
             .command_lists
             .get_mut(list)
@@ -174,7 +176,7 @@ impl Device {
         list: CommandListHandle,
         copy: TextureCopy,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         check_recording_encoder(&state, list, "copy_texture", &[EncoderKind::Transfer])?;
         let src_desc = state
             .textures
@@ -248,9 +250,11 @@ impl Device {
                 "copy_texture",
             )?;
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.record_copy_texture(list, &copy)?;
         }
+        let mut state = self.lock_state();
         let list = state
             .command_lists
             .get_mut(list)
@@ -270,7 +274,7 @@ impl Device {
         list: CommandListHandle,
         resolve: TextureResolve,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         check_recording_encoder(&state, list, "resolve_texture", &[EncoderKind::Transfer])?;
         let src_desc = state
             .textures
@@ -359,9 +363,11 @@ impl Device {
                 "resolve_texture",
             )?;
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.record_resolve_texture(list, &resolve)?;
         }
+        let mut state = self.lock_state();
         let list = state
             .command_lists
             .get_mut(list)
@@ -376,7 +382,7 @@ impl Device {
         list: CommandListHandle,
         clear: TextureClear,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         check_recording_encoder(&state, list, "clear_texture", &[EncoderKind::Transfer])?;
         let desc = state
             .textures
@@ -430,9 +436,11 @@ impl Device {
                 "clear_texture",
             )?;
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.record_clear_texture(list, &clear)?;
         }
+        let mut state = self.lock_state();
         let list = state
             .command_lists
             .get_mut(list)

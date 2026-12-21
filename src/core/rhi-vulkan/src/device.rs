@@ -10,28 +10,96 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use resonate_rhi::{
-    AcquireResult, AlphaMode, BackendDevice, BackendKind, Barrier, BufferDesc, BufferHandle,
-    BufferUsage, ClearColorValue, CommandListHandle, CommandPoolDesc, CommandPoolHandle,
-    DeviceDesc, FenceHandle, FramebufferDesc, FramebufferHandle, MemoryHeapInfo, MemoryInfo,
-    MemoryKind, PipelineCacheDesc, PipelineCacheHandle, PresentMode, PresentResult, QueryPoolDesc,
+    AcquireResult, AllocationDesc, AllocationHandle, AlphaMode, BackendDevice, BackendKind,
+    Barrier, BufferDesc, BufferHandle, BufferUsage, ClearColorValue, CommandListHandle,
+    CommandPoolDesc, CommandPoolHandle, DefragmentationOptions, DefragmentationStats,
+    DefragmentationStrategy, DepthStencilResolveMode, DeviceDesc, FenceHandle, FramebufferDesc,
+    FramebufferHandle, MemoryHeapInfo, MemoryInfo, MemoryKind, PipelineCacheDesc,
+    PipelineCacheHandle, PresentMode, PresentResult, PresentWaitResult, QueryPoolDesc,
     QueryPoolHandle, QueryType, QueueHandle, QueueKind, RenderPassBeginInfo, RenderPassDesc,
     RenderPassHandle, RhiError, SamplerDesc, SamplerHandle, SubmitInfo, SubpassDependencyEndpoint,
     SurfaceCaps, SurfaceDesc, SurfaceHandle, SwapchainDesc, SwapchainHandle, SwapchainInfo,
-    TextureDesc, TextureDimension, TextureFormat, TextureHandle, TextureViewDesc,
+    TextureDesc, TextureDimension, TextureFormat, TextureHandle, TextureUsage, TextureViewDesc,
     TextureViewHandle,
 };
 
+use resonate_vma_sys::{
+    Allocator as VmaAllocator, DefragmentationAlgorithm, DefragmentationMoveOperation, MemoryClass,
+};
+
 use crate::convert::{
-    color_space_from_vk, present_mode_from_vk, texture_format_from_vk, vk_access_flags,
-    vk_address_mode, vk_border_color, vk_color_space, vk_compare_op, vk_filter, vk_format,
-    vk_format_aspect_mask, vk_image_aspect, vk_image_layout, vk_image_type, vk_image_usage,
-    vk_load_op, vk_mipmap_mode, vk_pipeline_stage, vk_present_mode, vk_sample_count, vk_store_op,
-    vk_view_type,
+    color_space_from_vk, present_mode_from_vk, texture_format_from_vk, texture_usage_from_vk,
+    vk_access_flags, vk_address_mode, vk_border_color, vk_color_space, vk_compare_op, vk_filter,
+    vk_format, vk_format_aspect_mask, vk_image_aspect, vk_image_layout, vk_image_type,
+    vk_image_usage, vk_load_op, vk_mipmap_mode, vk_pipeline_stage, vk_present_mode,
+    vk_sample_count, vk_store_op, vk_view_type,
 };
 use crate::convert::{
     vk_blend_factor, vk_blend_operation, vk_cull_mode, vk_descriptor_type, vk_dynamic_state,
     vk_front_face, vk_index_type, vk_polygon_mode, vk_primitive_topology, vk_shader_stage_flags,
     vk_vertex_format,
+};
+use crate::ffi::{
+    CORE_FEATURE_PIPELINE_STATISTICS_QUERY, PFN_vkAllocateCommandBuffers, PFN_vkBeginCommandBuffer,
+    PFN_vkCmdBeginRenderPass, PFN_vkCmdEndRenderPass, PFN_vkCmdNextSubpass,
+    PFN_vkCmdPipelineBarrier, PFN_vkCreateBuffer, PFN_vkCreateCommandPool, PFN_vkCreateFence,
+    PFN_vkCreateFramebuffer, PFN_vkCreateImage, PFN_vkCreateImageView, PFN_vkCreateRenderPass,
+    PFN_vkCreateRenderPass2, PFN_vkCreateSampler, PFN_vkCreateSemaphore, PFN_vkDestroyBuffer,
+    PFN_vkDestroyCommandPool, PFN_vkDestroyDevice, PFN_vkDestroyFence, PFN_vkDestroyFramebuffer,
+    PFN_vkDestroyImage, PFN_vkDestroyImageView, PFN_vkDestroyRenderPass, PFN_vkDestroySampler,
+    PFN_vkDestroySemaphore, PFN_vkDeviceWaitIdle, PFN_vkEndCommandBuffer, PFN_vkFreeCommandBuffers,
+    PFN_vkGetBufferMemoryRequirements, PFN_vkGetDeviceQueue, PFN_vkGetFenceStatus,
+    PFN_vkGetImageMemoryRequirements, PFN_vkGetPhysicalDeviceMemoryProperties2,
+    PFN_vkGetSemaphoreCounterValue, PFN_vkQueueSubmit, PFN_vkResetCommandPool, PFN_vkResetFences,
+    PFN_vkWaitForFences, PFN_vkWaitSemaphores, VK_API_VERSION_1_2, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+    VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE,
+    VK_ATTACHMENT_UNUSED, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT,
+    VK_COMMAND_LEVEL_PRIMARY, VK_COMPARE_OP_ALWAYS, VK_COMPONENT_SWIZZLE_IDENTITY,
+    VK_DEPENDENCY_BY_REGION_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT,
+    VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
+    VK_NOT_READY, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_QUEUE_COMPUTE_BIT,
+    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_GRAPHICS_BIT, VK_QUEUE_TRANSFER_BIT,
+    VK_RESOLVE_MODE_AVERAGE_BIT, VK_RESOLVE_MODE_MAX_BIT, VK_RESOLVE_MODE_MIN_BIT,
+    VK_RESOLVE_MODE_NONE, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, VK_SEMAPHORE_TYPE_TIMELINE,
+    VK_SHARING_MODE_EXCLUSIVE, VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+    VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+    VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+    VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+    VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+    VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+    VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+    VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2, VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+    VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, VK_STRUCTURE_TYPE_SUBMIT_INFO,
+    VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,
+    VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE,
+    VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, VK_SUBPASS_CONTENTS_INLINE,
+    VK_SUBPASS_EXTERNAL, VK_SUCCESS, VkAttachmentDescription, VkAttachmentDescription2,
+    VkAttachmentReference, VkAttachmentReference2, VkBuffer, VkBufferCreateInfo,
+    VkBufferMemoryBarrier, VkClearValue, VkCommandBuffer, VkCommandBufferAllocateInfo,
+    VkCommandBufferBeginInfo, VkCommandPool, VkCommandPoolCreateInfo, VkComponentMapping, VkDevice,
+    VkDeviceCreateInfo, VkDeviceQueueCreateInfo, VkExtent2D, VkExtent3D, VkFence,
+    VkFenceCreateInfo, VkFramebuffer, VkFramebufferCreateInfo, VkImage, VkImageCreateInfo,
+    VkImageMemoryBarrier, VkImageSubresourceRange, VkImageView, VkImageViewCreateInfo,
+    VkMemoryBarrier, VkMemoryRequirements, VkOffset2D, VkPhysicalDeviceMemoryBudgetPropertiesEXT,
+    VkPhysicalDeviceMemoryProperties, VkPhysicalDeviceMemoryProperties2,
+    VkPhysicalDeviceVulkan12Features, VkQueue, VkRect2D, VkRenderPass, VkRenderPassBeginInfo,
+    VkRenderPassCreateInfo, VkRenderPassCreateInfo2, VkSampler, VkSamplerCreateInfo, VkSemaphore,
+    VkSemaphoreCreateInfo, VkSemaphoreTypeCreateInfo, VkSemaphoreWaitInfo, VkSubmitInfo,
+    VkSubpassDependency, VkSubpassDependency2, VkSubpassDescription, VkSubpassDescription2,
+    VkSubpassDescriptionDepthStencilResolve, VkTimelineSemaphoreSubmitInfo, handle_to_ptr,
 };
 #[cfg(windows)]
 use crate::ffi::{
@@ -42,74 +110,23 @@ use crate::ffi::{
     PFN_vkCmdCopyBuffer, PFN_vkCmdCopyBufferToImage, PFN_vkCmdCopyImage,
     PFN_vkCmdCopyImageToBuffer, PFN_vkCmdFillBuffer, PFN_vkCmdResolveImage,
     PFN_vkCreateSwapchainKHR, PFN_vkDestroySwapchainKHR, PFN_vkGetSwapchainImagesKHR,
-    PFN_vkQueuePresentKHR, PFN_vkQueueWaitIdle, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
-    VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
-    VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, VK_ERROR_OUT_OF_DATE_KHR,
-    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-    VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-    VK_SUBOPTIMAL_KHR, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, VkBufferCopy, VkBufferImageCopy,
+    PFN_vkQueuePresentKHR, PFN_vkQueueWaitIdle, PFN_vkWaitForPresentKHR,
+    VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+    VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR, VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+    VK_ERROR_OUT_OF_DATE_KHR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
+    VK_STRUCTURE_TYPE_PRESENT_ID_KHR, VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+    VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+    VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR, VK_SUBOPTIMAL_KHR,
+    VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, VK_TIMEOUT, VkBufferCopy, VkBufferImageCopy,
     VkClearColorValue, VkClearDepthStencilValue, VkImageCopy, VkImageResolve,
-    VkImageSubresourceLayers, VkOffset3D, VkPresentInfoKHR, VkSurfaceKHR, VkSwapchainCreateInfoKHR,
-    VkSwapchainKHR,
-};
-use crate::ffi::{
-    PFN_vkAllocateCommandBuffers, PFN_vkAllocateMemory, PFN_vkBeginCommandBuffer,
-    PFN_vkBindBufferMemory, PFN_vkBindImageMemory, PFN_vkCmdBeginRenderPass,
-    PFN_vkCmdEndRenderPass, PFN_vkCmdNextSubpass, PFN_vkCmdPipelineBarrier, PFN_vkCreateBuffer,
-    PFN_vkCreateCommandPool, PFN_vkCreateFence, PFN_vkCreateFramebuffer, PFN_vkCreateImage,
-    PFN_vkCreateImageView, PFN_vkCreateRenderPass, PFN_vkCreateSampler, PFN_vkCreateSemaphore,
-    PFN_vkDestroyBuffer, PFN_vkDestroyCommandPool, PFN_vkDestroyDevice, PFN_vkDestroyFence,
-    PFN_vkDestroyFramebuffer, PFN_vkDestroyImage, PFN_vkDestroyImageView, PFN_vkDestroyRenderPass,
-    PFN_vkDestroySampler, PFN_vkDestroySemaphore, PFN_vkDeviceWaitIdle, PFN_vkEndCommandBuffer,
-    PFN_vkFlushMappedMemoryRanges, PFN_vkFreeCommandBuffers, PFN_vkFreeMemory,
-    PFN_vkGetBufferMemoryRequirements, PFN_vkGetDeviceQueue, PFN_vkGetFenceStatus,
-    PFN_vkGetImageMemoryRequirements, PFN_vkGetPhysicalDeviceMemoryProperties2,
-    PFN_vkGetSemaphoreCounterValue, PFN_vkInvalidateMappedMemoryRanges, PFN_vkMapMemory,
-    PFN_vkQueueSubmit, PFN_vkResetCommandPool, PFN_vkResetFences, PFN_vkUnmapMemory,
-    PFN_vkWaitForFences, PFN_vkWaitSemaphores, VK_API_VERSION_1_2, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-    VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT, VK_COMMAND_LEVEL_PRIMARY, VK_COMPARE_OP_ALWAYS,
-    VK_COMPONENT_SWIZZLE_IDENTITY, VK_DEPENDENCY_BY_REGION_BIT,
-    VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
-    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NOT_READY,
-    VK_PIPELINE_BIND_POINT_GRAPHICS, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_QUEUE_COMPUTE_BIT,
-    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_GRAPHICS_BIT, VK_QUEUE_TRANSFER_BIT,
-    VK_SEMAPHORE_TYPE_TIMELINE, VK_SHARING_MODE_EXCLUSIVE, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-    VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-    VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-    VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-    VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-    VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-    VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-    VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-    VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-    VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-    VK_STRUCTURE_TYPE_SUBMIT_INFO, VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-    VK_SUBPASS_CONTENTS_INLINE, VK_SUBPASS_EXTERNAL, VK_SUCCESS, VK_WHOLE_SIZE,
-    VkAttachmentDescription, VkAttachmentReference, VkBuffer, VkBufferCreateInfo,
-    VkBufferMemoryBarrier, VkClearValue, VkCommandBuffer, VkCommandBufferAllocateInfo,
-    VkCommandBufferBeginInfo, VkCommandPool, VkCommandPoolCreateInfo, VkComponentMapping, VkDevice,
-    VkDeviceCreateInfo, VkDeviceMemory, VkDeviceQueueCreateInfo, VkExtent2D, VkExtent3D, VkFence,
-    VkFenceCreateInfo, VkFramebuffer, VkFramebufferCreateInfo, VkImage, VkImageCreateInfo,
-    VkImageMemoryBarrier, VkImageSubresourceRange, VkImageView, VkImageViewCreateInfo,
-    VkMappedMemoryRange, VkMemoryAllocateInfo, VkMemoryBarrier, VkMemoryRequirements, VkOffset2D,
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT, VkPhysicalDeviceMemoryProperties,
-    VkPhysicalDeviceMemoryProperties2, VkPhysicalDeviceVulkan12Features, VkQueue, VkRect2D,
-    VkRenderPass, VkRenderPassBeginInfo, VkRenderPassCreateInfo, VkSampler, VkSamplerCreateInfo,
-    VkSemaphore, VkSemaphoreCreateInfo, VkSemaphoreTypeCreateInfo, VkSemaphoreWaitInfo,
-    VkSubmitInfo, VkSubpassDependency, VkSubpassDescription, VkTimelineSemaphoreSubmitInfo,
-    handle_to_ptr,
+    VkImageSubresourceLayers, VkOffset3D, VkPhysicalDevicePresentIdFeaturesKHR,
+    VkPhysicalDevicePresentWaitFeaturesKHR, VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR,
+    VkPresentIdKHR, VkPresentInfoKHR, VkSurfaceKHR, VkSwapchainCreateInfoKHR, VkSwapchainKHR,
+    VkSwapchainPresentFenceInfoKHR,
 };
 use crate::ffi::{
     PFN_vkAllocateDescriptorSets, PFN_vkCmdBindDescriptorSets, PFN_vkCmdBindIndexBuffer,
@@ -120,10 +137,12 @@ use crate::ffi::{
     PFN_vkCreateGraphicsPipelines, PFN_vkCreatePipelineLayout, PFN_vkCreateShaderModule,
     PFN_vkDestroyDescriptorPool, PFN_vkDestroyDescriptorSetLayout, PFN_vkDestroyPipeline,
     PFN_vkDestroyPipelineLayout, PFN_vkDestroyShaderModule, PFN_vkUpdateDescriptorSets,
-    VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, VK_IMAGE_LAYOUT_GENERAL,
+    VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+    VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_IMAGE_LAYOUT_GENERAL,
     VK_PIPELINE_BIND_POINT_COMPUTE, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
     VK_SHADER_STAGE_VERTEX_BIT, VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
     VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
     VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
     VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
@@ -140,14 +159,15 @@ use crate::ffi::{
     VK_VERTEX_INPUT_RATE_INSTANCE, VK_VERTEX_INPUT_RATE_VERTEX, VkComputePipelineCreateInfo,
     VkDescriptorBufferInfo, VkDescriptorImageInfo, VkDescriptorPool, VkDescriptorPoolCreateInfo,
     VkDescriptorPoolSize, VkDescriptorSet, VkDescriptorSetAllocateInfo, VkDescriptorSetLayout,
-    VkDescriptorSetLayoutBinding, VkDescriptorSetLayoutCreateInfo, VkGraphicsPipelineCreateInfo,
-    VkPipeline, VkPipelineCache, VkPipelineColorBlendAttachmentState,
-    VkPipelineColorBlendStateCreateInfo, VkPipelineDepthStencilStateCreateInfo,
-    VkPipelineDynamicStateCreateInfo, VkPipelineInputAssemblyStateCreateInfo, VkPipelineLayout,
-    VkPipelineLayoutCreateInfo, VkPipelineMultisampleStateCreateInfo,
-    VkPipelineRasterizationStateCreateInfo, VkPipelineShaderStageCreateInfo,
-    VkPipelineVertexInputStateCreateInfo, VkPipelineViewportStateCreateInfo, VkPushConstantRange,
-    VkShaderModule, VkShaderModuleCreateInfo, VkStencilOpState, VkVertexInputAttributeDescription,
+    VkDescriptorSetLayoutBinding, VkDescriptorSetLayoutBindingFlagsCreateInfo,
+    VkDescriptorSetLayoutCreateInfo, VkGraphicsPipelineCreateInfo, VkPipeline, VkPipelineCache,
+    VkPipelineColorBlendAttachmentState, VkPipelineColorBlendStateCreateInfo,
+    VkPipelineDepthStencilStateCreateInfo, VkPipelineDynamicStateCreateInfo,
+    VkPipelineInputAssemblyStateCreateInfo, VkPipelineLayout, VkPipelineLayoutCreateInfo,
+    VkPipelineMultisampleStateCreateInfo, VkPipelineRasterizationStateCreateInfo,
+    VkPipelineShaderStageCreateInfo, VkPipelineVertexInputStateCreateInfo,
+    VkPipelineViewportStateCreateInfo, VkPushConstantRange, VkShaderModule,
+    VkShaderModuleCreateInfo, VkStencilOpState, VkVertexInputAttributeDescription,
     VkVertexInputBindingDescription, VkViewport, VkWriteDescriptorSet,
 };
 use crate::ffi::{
@@ -155,8 +175,9 @@ use crate::ffi::{
     PFN_vkCmdEndQuery, PFN_vkCmdInsertDebugUtilsLabelEXT, PFN_vkCmdWriteTimestamp,
     PFN_vkCreatePipelineCache, PFN_vkCreateQueryPool, PFN_vkDestroyPipelineCache,
     PFN_vkDestroyQueryPool, PFN_vkGetPipelineCacheData, PFN_vkGetQueryPoolResults,
-    PFN_vkResetQueryPool, VK_INCOMPLETE, VK_QUERY_RESULT_64_BIT,
-    VK_QUERY_RESULT_WITH_AVAILABILITY_BIT, VK_QUERY_TYPE_OCCLUSION, VK_QUERY_TYPE_TIMESTAMP,
+    PFN_vkMergePipelineCaches, PFN_vkResetQueryPool, VK_INCOMPLETE, VK_QUERY_RESULT_64_BIT,
+    VK_QUERY_RESULT_WITH_AVAILABILITY_BIT, VK_QUERY_TYPE_OCCLUSION,
+    VK_QUERY_TYPE_PIPELINE_STATISTICS, VK_QUERY_TYPE_TIMESTAMP,
     VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT, VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
     VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, VkDebugUtilsLabelEXT, VkPipelineCacheCreateInfo,
     VkQueryPool, VkQueryPoolCreateInfo,
@@ -182,16 +203,20 @@ type FastHashMap<K, V> = hashbrown::HashMap<K, V, BuildHasherDefault<DefaultHash
 #[derive(Debug)]
 struct NativeBuffer {
     raw: VkBuffer,
-    memory: VkDeviceMemory,
+    allocation: resonate_vma_sys::Allocation,
     allocation_size: u64,
     memory_type_index: u32,
+    size: u64,
+    usage_flags: u32,
     mapped: bool,
+    owns_allocation: bool,
+    explicit_allocation: Option<AllocationHandle>,
 }
 
 #[derive(Debug)]
 struct NativeImage {
     raw: VkImage,
-    memory: VkDeviceMemory,
+    allocation: Option<resonate_vma_sys::Allocation>,
     allocation_size: u64,
     memory_type_index: u32,
     format: TextureFormat,
@@ -200,7 +225,52 @@ struct NativeImage {
     height: u32,
     depth_or_layers: u32,
     owned: bool,
+    owns_allocation: bool,
+    explicit_allocation: Option<AllocationHandle>,
     needs_initial_transition: bool,
+}
+
+#[derive(Debug)]
+struct NativeAllocation {
+    allocation: resonate_vma_sys::Allocation,
+    mapped: bool,
+    host_visible: bool,
+    bound_buffer: Option<BufferHandle>,
+    bound_texture: Option<TextureHandle>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DefragBufferSnapshot {
+    handle: BufferHandle,
+    raw: VkBuffer,
+    size: u64,
+    usage_flags: u32,
+    mapped: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DefragAllocationSnapshot {
+    handle: AllocationHandle,
+    size: u64,
+    mapped: bool,
+    host_visible: bool,
+    bound_buffer: Option<BufferHandle>,
+    bound_texture: Option<TextureHandle>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DefragPendingBuffer {
+    handle: BufferHandle,
+    old_raw: VkBuffer,
+    new_raw: VkBuffer,
+    src_vma: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DefragGpuCopy {
+    src: VkBuffer,
+    dst: VkBuffer,
+    size: u64,
 }
 
 #[derive(Debug)]
@@ -282,6 +352,7 @@ struct NativeCommandList {
     pool: VkCommandPool,
     pool_handle: CommandPoolHandle,
     recording: bool,
+    referenced_buffers: Vec<BufferHandle>,
 }
 
 #[derive(Debug)]
@@ -293,6 +364,7 @@ enum NativeFence {
 #[derive(Debug)]
 struct NativeQueryPool {
     raw: VkQueryPool,
+    statistic_count: usize,
 }
 
 #[derive(Debug)]
@@ -305,6 +377,8 @@ struct NativeRenderPass {
     raw: VkRenderPass,
     color_count: usize,
     has_depth: bool,
+    has_depth_resolve: bool,
+    resolve_color_indices: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -337,8 +411,8 @@ struct NativePipelineLayout {
 struct NativeBindingSet {
     pool: VkDescriptorPool,
     sets: [VkDescriptorSet; 4],
-    #[allow(dead_code)]
     layout: BindingLayoutHandle,
+    writes: Vec<BindingSetWrite>,
 }
 
 #[derive(Debug)]
@@ -360,23 +434,16 @@ pub struct VulkanDevice {
     queue_family_index: u32,
     queue_family_flags: u32,
     core_features: crate::ffi::VkPhysicalDeviceFeatures,
+    vma_allocator: Option<VmaAllocator>,
     destroy_device: PFN_vkDestroyDevice,
     get_device_queue: PFN_vkGetDeviceQueue,
     create_buffer: PFN_vkCreateBuffer,
     destroy_buffer_fn: PFN_vkDestroyBuffer,
     get_buffer_memory_requirements: PFN_vkGetBufferMemoryRequirements,
-    allocate_memory: PFN_vkAllocateMemory,
-    free_memory: PFN_vkFreeMemory,
-    map_memory_fn: PFN_vkMapMemory,
-    unmap_memory_fn: PFN_vkUnmapMemory,
-    flush_mapped_memory_ranges_fn: PFN_vkFlushMappedMemoryRanges,
-    invalidate_mapped_memory_ranges_fn: PFN_vkInvalidateMappedMemoryRanges,
-    bind_buffer_memory: PFN_vkBindBufferMemory,
     non_coherent_atom_size: u64,
     create_image: PFN_vkCreateImage,
     destroy_image_fn: PFN_vkDestroyImage,
     get_image_memory_requirements: PFN_vkGetImageMemoryRequirements,
-    bind_image_memory: PFN_vkBindImageMemory,
     create_image_view: PFN_vkCreateImageView,
     destroy_image_view_fn: PFN_vkDestroyImageView,
     create_sampler_fn: PFN_vkCreateSampler,
@@ -401,6 +468,7 @@ pub struct VulkanDevice {
     device_wait_idle_fn: PFN_vkDeviceWaitIdle,
     cmd_pipeline_barrier_fn: PFN_vkCmdPipelineBarrier,
     create_render_pass_fn: PFN_vkCreateRenderPass,
+    create_render_pass2_fn: Option<PFN_vkCreateRenderPass2>,
     destroy_render_pass_fn: PFN_vkDestroyRenderPass,
     create_framebuffer_fn: PFN_vkCreateFramebuffer,
     destroy_framebuffer_fn: PFN_vkDestroyFramebuffer,
@@ -454,6 +522,11 @@ pub struct VulkanDevice {
     create_pipeline_cache_fn: PFN_vkCreatePipelineCache,
     destroy_pipeline_cache_fn: PFN_vkDestroyPipelineCache,
     get_pipeline_cache_data_fn: PFN_vkGetPipelineCacheData,
+    merge_pipeline_caches_fn: PFN_vkMergePipelineCaches,
+    present_id_enabled: bool,
+    present_wait_enabled: bool,
+    swapchain_maintenance_enabled: bool,
+    wait_for_present_fn: Option<PFN_vkWaitForPresentKHR>,
     create_swapchain_fn: Option<PFN_vkCreateSwapchainKHR>,
     destroy_swapchain_fn: Option<PFN_vkDestroySwapchainKHR>,
     get_swapchain_images_fn: Option<PFN_vkGetSwapchainImagesKHR>,
@@ -462,10 +535,12 @@ pub struct VulkanDevice {
     queue_wait_idle_fn: Option<PFN_vkQueueWaitIdle>,
     swapchain_supported: bool,
     memory_budget_enabled: bool,
+    bindless_enabled: bool,
     get_memory_properties2_fn: Option<PFN_vkGetPhysicalDeviceMemoryProperties2>,
     timeline_semaphores: bool,
     host_query_reset: bool,
     queues: Mutex<FastHashMap<QueueHandle, DeviceQueueResource>>,
+    allocations: Mutex<FastHashMap<AllocationHandle, NativeAllocation>>,
     buffers: Mutex<FastHashMap<BufferHandle, NativeBuffer>>,
     images: Mutex<FastHashMap<TextureHandle, NativeImage>>,
     image_views: Mutex<FastHashMap<TextureViewHandle, NativeImageView>>,
@@ -680,14 +755,7 @@ impl Drop for VulkanDevice {
             .into_values()
             .collect();
         for image in images {
-            if image.owned {
-                // SAFETY: images were created by this device and are being
-                // released before device destruction.
-                unsafe {
-                    (self.destroy_image_fn)(self.raw_device, image.raw, std::ptr::null());
-                    (self.free_memory)(self.raw_device, image.memory, std::ptr::null());
-                }
-            }
+            self.destroy_native_image(&image);
         }
         let fences: Vec<NativeFence> = std::mem::take(&mut *self.fences.lock())
             .into_values()
@@ -730,17 +798,20 @@ impl Drop for VulkanDevice {
             .into_values()
             .collect();
         for buffer in buffers {
-            // SAFETY: buffers were created by this device and are being
-            // released before device destruction. Mapped memory must be
-            // unmapped before it is freed.
-            unsafe {
-                if buffer.mapped {
-                    (self.unmap_memory_fn)(self.raw_device, buffer.memory);
+            self.destroy_native_buffer(&buffer);
+        }
+        let allocations: Vec<NativeAllocation> = std::mem::take(&mut *self.allocations.lock())
+            .into_values()
+            .collect();
+        if let Some(allocator) = self.vma_allocator.as_ref() {
+            for allocation in allocations {
+                if allocation.mapped {
+                    allocator.unmap(allocation.allocation.handle);
                 }
-                (self.destroy_buffer_fn)(self.raw_device, buffer.raw, std::ptr::null());
-                (self.free_memory)(self.raw_device, buffer.memory, std::ptr::null());
+                allocator.free_allocation(allocation.allocation.handle);
             }
         }
+        self.vma_allocator.take();
         if !self.raw_device.is_null() {
             // SAFETY: all child Vulkan objects are owned by the core device
             // validation layer and destroyed before the backend device.
@@ -807,14 +878,11 @@ impl VulkanDevice {
     }
 
     pub fn raw_buffer_memory(&self, handle: BufferHandle) -> Option<*mut c_void> {
-        {
-            let buffers = self.buffers.lock();
-            {
-                buffers
-                    .get(&handle)
-                    .map(|buffer| handle_to_ptr(buffer.memory))
-            }
-        }
+        let buffers = self.buffers.lock();
+        let buffer = buffers.get(&handle)?;
+        let allocator = self.vma_allocator.as_ref()?;
+        let memory = allocator.device_memory(buffer.allocation.handle);
+        (memory != 0).then_some(memory as usize as *mut c_void)
     }
 
     pub fn buffer_allocation_size(&self, handle: BufferHandle) -> Option<u64> {
@@ -844,15 +912,12 @@ impl VulkanDevice {
     }
 
     pub fn raw_image_memory(&self, handle: TextureHandle) -> Option<*mut c_void> {
-        {
-            let images = self.images.lock();
-            {
-                images
-                    .get(&handle)
-                    .filter(|image| image.owned)
-                    .map(|image| handle_to_ptr(image.memory))
-            }
-        }
+        let images = self.images.lock();
+        let image = images.get(&handle).filter(|image| image.owned)?;
+        let allocation = image.allocation.as_ref()?;
+        let allocator = self.vma_allocator.as_ref()?;
+        let memory = allocator.device_memory(allocation.handle);
+        (memory != 0).then_some(memory as usize as *mut c_void)
     }
 
     pub fn image_allocation_size(&self, handle: TextureHandle) -> Option<u64> {
@@ -1046,29 +1111,30 @@ impl VulkanDevice {
         // SAFETY: image was created by this device and is no longer owned.
         unsafe {
             (self.destroy_image_fn)(self.raw_device, image.raw, std::ptr::null());
-            (self.free_memory)(self.raw_device, image.memory, std::ptr::null());
+        }
+        if image.owns_allocation
+            && let Some(allocation) = image.allocation.as_ref()
+            && let Some(allocator) = self.vma_allocator.as_ref()
+        {
+            allocator.free_allocation(allocation.handle);
         }
     }
 
     fn destroy_native_buffer(&self, buffer: &NativeBuffer) {
+        if buffer.mapped
+            && let Some(allocator) = self.vma_allocator.as_ref()
+        {
+            allocator.unmap(buffer.allocation.handle);
+        }
         // SAFETY: buffer was created by this device and is no longer owned.
         unsafe {
-            if buffer.mapped {
-                (self.unmap_memory_fn)(self.raw_device, buffer.memory);
-            }
             (self.destroy_buffer_fn)(self.raw_device, buffer.raw, std::ptr::null());
-            (self.free_memory)(self.raw_device, buffer.memory, std::ptr::null());
         }
-    }
-
-    fn buffer_memory_is_coherent(&self, memory_type_index: u32) -> bool {
-        self.inner
-            .memory_properties
-            .get(self.adapter_index)
-            .and_then(|properties| properties.memory_types.get(memory_type_index as usize))
-            .is_some_and(|memory_type| {
-                memory_type.property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT != 0
-            })
+        if buffer.owns_allocation
+            && let Some(allocator) = self.vma_allocator.as_ref()
+        {
+            allocator.free_allocation(buffer.allocation.handle);
+        }
     }
 
     fn mapped_memory_range(
@@ -1097,6 +1163,7 @@ fn choose_composite_alpha(alpha_mode: AlphaMode, supported: u32) -> u32 {
         AlphaMode::Opaque => VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
         AlphaMode::Premultiplied => VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
         AlphaMode::Straight => VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+        AlphaMode::Inherit => VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
     };
     if supported & requested != 0 {
         requested
@@ -1111,6 +1178,34 @@ fn choose_composite_alpha(alpha_mode: AlphaMode, supported: u32) -> u32 {
     } else {
         VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
     }
+}
+
+fn supported_alpha_modes(supported: u32) -> Vec<AlphaMode> {
+    let mut modes = Vec::new();
+    if supported & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR != 0 {
+        modes.push(AlphaMode::Opaque);
+    }
+    if supported & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR != 0 {
+        modes.push(AlphaMode::Premultiplied);
+    }
+    if supported & VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR != 0 {
+        modes.push(AlphaMode::Straight);
+    }
+    if supported & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR != 0 {
+        modes.push(AlphaMode::Inherit);
+    }
+    modes
+}
+
+fn validate_swapchain_usage(
+    raw_caps: &crate::ffi::VkSurfaceCapabilitiesKHR,
+    usage: TextureUsage,
+) -> Result<(), RhiError> {
+    let vk_usage = vk_image_usage(usage);
+    if vk_usage & !raw_caps.supported_usage_flags != 0 {
+        return Err(RhiError::UnsupportedSwapchainUsage(usage));
+    }
+    Ok(())
 }
 
 fn queue_kind_supported(flags: u32, kind: QueueKind) -> bool {
@@ -1146,6 +1241,87 @@ fn device_function<T: Copy>(
     Ok(unsafe { std::mem::transmute_copy::<*const c_void, T>(&raw) })
 }
 
+fn vma_memory_class(kind: MemoryKind) -> MemoryClass {
+    match kind {
+        MemoryKind::DeviceLocal => MemoryClass::DeviceLocal,
+        MemoryKind::Upload => MemoryClass::Upload,
+        MemoryKind::Readback => MemoryClass::Readback,
+        MemoryKind::Lazy => MemoryClass::Lazy,
+    }
+}
+
+fn validate_explicit_allocation_binding(
+    allocator: &VmaAllocator,
+    allocation: &resonate_vma_sys::Allocation,
+    requirements: &VkMemoryRequirements,
+) -> Result<(), RhiError> {
+    let details = allocator
+        .allocation_details(allocation.handle)
+        .map_err(|error| {
+            RhiError::BackendInitFailed(format!("VMA allocation lookup failed: {error}"))
+        })?;
+    if details.size < requirements.size {
+        return Err(RhiError::InvalidArgument(format!(
+            "explicit allocation size {} is smaller than resource requirement {}",
+            details.size, requirements.size
+        )));
+    }
+    if details.memory_type_index >= 32
+        || requirements.memory_type_bits & (1u32 << details.memory_type_index) == 0
+    {
+        return Err(RhiError::InvalidArgument(
+            "explicit allocation memory type is incompatible with resource requirements"
+                .to_string(),
+        ));
+    }
+    if requirements.alignment > 1 && details.offset % requirements.alignment != 0 {
+        return Err(RhiError::InvalidArgument(format!(
+            "explicit allocation offset {} is not aligned to resource alignment {}",
+            details.offset, requirements.alignment
+        )));
+    }
+    Ok(())
+}
+
+fn copy_defrag_allocation_contents(
+    allocator: &VmaAllocator,
+    src_vma: u64,
+    dst_vma: u64,
+    size: u64,
+) -> bool {
+    let Ok(size) = usize::try_from(size) else {
+        return false;
+    };
+    let src = match allocator.map(src_vma) {
+        Ok(pointer) if !pointer.is_null() => pointer,
+        _ => return false,
+    };
+    let dst = match allocator.map(dst_vma) {
+        Ok(pointer) if !pointer.is_null() => pointer,
+        _ => {
+            allocator.unmap(src_vma);
+            return false;
+        }
+    };
+    // SAFETY: both allocations are host-visible and have at least `size` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, size);
+    }
+    let flushed = allocator.flush(dst_vma, 0, size as u64).is_ok();
+    allocator.unmap(dst_vma);
+    allocator.unmap(src_vma);
+    flushed
+}
+
+fn resolve_mode_to_vk(mode: DepthStencilResolveMode) -> u32 {
+    match mode {
+        DepthStencilResolveMode::SampleZero => VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+        DepthStencilResolveMode::Average => VK_RESOLVE_MODE_AVERAGE_BIT,
+        DepthStencilResolveMode::Min => VK_RESOLVE_MODE_MIN_BIT,
+        DepthStencilResolveMode::Max => VK_RESOLVE_MODE_MAX_BIT,
+    }
+}
+
 fn buffer_usage_flags(usage: BufferUsage) -> u32 {
     let mut flags = 0u32;
     if usage.contains(BufferUsage::VERTEX) {
@@ -1173,44 +1349,6 @@ fn buffer_usage_flags(usage: BufferUsage) -> u32 {
         flags = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     }
     flags
-}
-
-fn find_memory_type(
-    memory: &VkPhysicalDeviceMemoryProperties,
-    type_bits: u32,
-    required: u32,
-) -> Option<u32> {
-    let count = memory
-        .memory_type_count
-        .min(memory.memory_types.len() as u32);
-    (0..count).find(|&index| {
-        (type_bits & (1 << index)) != 0
-            && (memory.memory_types[index as usize].property_flags & required) == required
-    })
-}
-
-fn select_memory_type(
-    memory: &VkPhysicalDeviceMemoryProperties,
-    type_bits: u32,
-    kind: MemoryKind,
-) -> Option<u32> {
-    let requirements: &[u32] = match kind {
-        MemoryKind::DeviceLocal => &[VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0],
-        MemoryKind::Upload => &[
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-        ],
-        MemoryKind::Readback => &[
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT
-                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-        ],
-    };
-    requirements
-        .iter()
-        .find_map(|&required| find_memory_type(memory, type_bits, required))
 }
 
 impl InstanceInner {
@@ -1262,10 +1400,42 @@ impl InstanceInner {
                 .get(adapter_index)
                 .copied()
                 .unwrap_or(false);
+        let bindless_enabled = self.api_version >= VK_API_VERSION_1_2
+            && self
+                .bindless_supported
+                .get(adapter_index)
+                .copied()
+                .unwrap_or(false);
         let swapchain_supported = self.surface_extensions_enabled
             && self.device_extension_supported(physical_device, c"VK_KHR_swapchain");
         let memory_budget_enabled = self.get_memory_properties2.is_some()
             && self.device_extension_supported(physical_device, c"VK_EXT_memory_budget");
+        let present_id_enabled = swapchain_supported
+            && self
+                .present_id_supported
+                .get(adapter_index)
+                .copied()
+                .unwrap_or(false);
+        let present_wait_enabled = present_id_enabled
+            && self
+                .present_wait_supported
+                .get(adapter_index)
+                .copied()
+                .unwrap_or(false);
+        let maintenance_khr = swapchain_supported
+            && self.surface_maintenance_khr_enabled
+            && self.device_extension_supported(physical_device, c"VK_KHR_swapchain_maintenance1");
+        let maintenance_ext = swapchain_supported
+            && !maintenance_khr
+            && self.surface_maintenance_ext_enabled
+            && self.device_extension_supported(physical_device, c"VK_EXT_swapchain_maintenance1");
+        let swapchain_maintenance_enabled = swapchain_supported
+            && self
+                .swapchain_maintenance_supported
+                .get(adapter_index)
+                .copied()
+                .unwrap_or(false)
+            && (maintenance_khr || maintenance_ext);
         let mut enabled_extension_names = Vec::new();
         if swapchain_supported {
             enabled_extension_names.push(c"VK_KHR_swapchain".as_ptr());
@@ -1273,17 +1443,71 @@ impl InstanceInner {
         if memory_budget_enabled {
             enabled_extension_names.push(c"VK_EXT_memory_budget".as_ptr());
         }
+        if present_id_enabled {
+            enabled_extension_names.push(c"VK_KHR_present_id".as_ptr());
+        }
+        if present_wait_enabled {
+            enabled_extension_names.push(c"VK_KHR_present_wait".as_ptr());
+        }
+        if swapchain_maintenance_enabled {
+            enabled_extension_names.push(if maintenance_khr {
+                c"VK_KHR_swapchain_maintenance1".as_ptr()
+            } else {
+                c"VK_EXT_swapchain_maintenance1".as_ptr()
+            });
+        }
+        let mut present_id_features = VkPhysicalDevicePresentIdFeaturesKHR {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
+            p_next: std::ptr::null_mut(),
+            present_id: u32::from(present_id_enabled),
+        };
+        let mut present_wait_features = VkPhysicalDevicePresentWaitFeaturesKHR {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR,
+            p_next: std::ptr::null_mut(),
+            present_wait: u32::from(present_wait_enabled),
+        };
+        let mut maintenance_features = VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
+            p_next: std::ptr::null_mut(),
+            swapchain_maintenance_1: u32::from(swapchain_maintenance_enabled),
+        };
+        let mut extension_chain: *mut c_void = std::ptr::null_mut();
+        if swapchain_maintenance_enabled {
+            maintenance_features.p_next = extension_chain;
+            extension_chain = (&mut maintenance_features
+                as *mut VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR)
+                .cast();
+        }
+        if present_wait_enabled {
+            present_wait_features.p_next = extension_chain;
+            extension_chain =
+                (&mut present_wait_features as *mut VkPhysicalDevicePresentWaitFeaturesKHR).cast();
+        }
+        if present_id_enabled {
+            present_id_features.p_next = extension_chain;
+            extension_chain =
+                (&mut present_id_features as *mut VkPhysicalDevicePresentIdFeaturesKHR).cast();
+        }
         let mut features12 = VkPhysicalDeviceVulkan12Features {
             s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
             host_query_reset: u32::from(host_query_reset),
             timeline_semaphore: u32::from(timeline_semaphores),
+            descriptor_indexing: u32::from(bindless_enabled),
+            shader_uniform_buffer_array_non_uniform_indexing: u32::from(bindless_enabled),
+            shader_sampled_image_array_non_uniform_indexing: u32::from(bindless_enabled),
+            shader_storage_buffer_array_non_uniform_indexing: u32::from(bindless_enabled),
+            shader_storage_image_array_non_uniform_indexing: u32::from(bindless_enabled),
+            descriptor_binding_partially_bound: u32::from(bindless_enabled),
+            runtime_descriptor_array: u32::from(bindless_enabled),
             ..Default::default()
         };
-        let features_chain: *const c_void = if timeline_semaphores || host_query_reset {
-            (&mut features12 as *mut VkPhysicalDeviceVulkan12Features).cast()
-        } else {
-            std::ptr::null()
-        };
+        let features_chain: *const c_void =
+            if timeline_semaphores || host_query_reset || bindless_enabled {
+                features12.p_next = extension_chain;
+                (&mut features12 as *mut VkPhysicalDeviceVulkan12Features).cast()
+            } else {
+                extension_chain.cast()
+            };
         let enabled_features = self
             .physical_features
             .get(adapter_index)
@@ -1327,17 +1551,9 @@ impl InstanceInner {
             create_buffer: PFN_vkCreateBuffer,
             destroy_buffer: PFN_vkDestroyBuffer,
             get_buffer_memory_requirements: PFN_vkGetBufferMemoryRequirements,
-            allocate_memory: PFN_vkAllocateMemory,
-            free_memory: PFN_vkFreeMemory,
-            map_memory: PFN_vkMapMemory,
-            unmap_memory: PFN_vkUnmapMemory,
-            flush_mapped_memory_ranges: PFN_vkFlushMappedMemoryRanges,
-            invalidate_mapped_memory_ranges: PFN_vkInvalidateMappedMemoryRanges,
-            bind_buffer_memory: PFN_vkBindBufferMemory,
             create_image: PFN_vkCreateImage,
             destroy_image: PFN_vkDestroyImage,
             get_image_memory_requirements: PFN_vkGetImageMemoryRequirements,
-            bind_image_memory: PFN_vkBindImageMemory,
             create_image_view: PFN_vkCreateImageView,
             destroy_image_view: PFN_vkDestroyImageView,
             create_sampler: PFN_vkCreateSampler,
@@ -1362,6 +1578,7 @@ impl InstanceInner {
             device_wait_idle: PFN_vkDeviceWaitIdle,
             cmd_pipeline_barrier: PFN_vkCmdPipelineBarrier,
             create_render_pass: PFN_vkCreateRenderPass,
+            create_render_pass2: Option<PFN_vkCreateRenderPass2>,
             destroy_render_pass: PFN_vkDestroyRenderPass,
             create_framebuffer: PFN_vkCreateFramebuffer,
             destroy_framebuffer: PFN_vkDestroyFramebuffer,
@@ -1415,6 +1632,8 @@ impl InstanceInner {
             create_pipeline_cache: PFN_vkCreatePipelineCache,
             destroy_pipeline_cache: PFN_vkDestroyPipelineCache,
             get_pipeline_cache_data: PFN_vkGetPipelineCacheData,
+            merge_pipeline_caches: PFN_vkMergePipelineCaches,
+            wait_for_present: Option<PFN_vkWaitForPresentKHR>,
         }
         let functions = (|| -> Result<DeviceFunctions, RhiError> {
             Ok(DeviceFunctions {
@@ -1443,39 +1662,6 @@ impl InstanceInner {
                     raw_device,
                     c"vkGetBufferMemoryRequirements",
                 )?,
-                allocate_memory: device_function::<PFN_vkAllocateMemory>(
-                    self,
-                    raw_device,
-                    c"vkAllocateMemory",
-                )?,
-                free_memory: device_function::<PFN_vkFreeMemory>(
-                    self,
-                    raw_device,
-                    c"vkFreeMemory",
-                )?,
-                map_memory: device_function::<PFN_vkMapMemory>(self, raw_device, c"vkMapMemory")?,
-                unmap_memory: device_function::<PFN_vkUnmapMemory>(
-                    self,
-                    raw_device,
-                    c"vkUnmapMemory",
-                )?,
-                flush_mapped_memory_ranges: device_function::<PFN_vkFlushMappedMemoryRanges>(
-                    self,
-                    raw_device,
-                    c"vkFlushMappedMemoryRanges",
-                )?,
-                invalidate_mapped_memory_ranges: device_function::<
-                    PFN_vkInvalidateMappedMemoryRanges,
-                >(
-                    self,
-                    raw_device,
-                    c"vkInvalidateMappedMemoryRanges",
-                )?,
-                bind_buffer_memory: device_function::<PFN_vkBindBufferMemory>(
-                    self,
-                    raw_device,
-                    c"vkBindBufferMemory",
-                )?,
                 create_image: device_function::<PFN_vkCreateImage>(
                     self,
                     raw_device,
@@ -1490,11 +1676,6 @@ impl InstanceInner {
                     self,
                     raw_device,
                     c"vkGetImageMemoryRequirements",
-                )?,
-                bind_image_memory: device_function::<PFN_vkBindImageMemory>(
-                    self,
-                    raw_device,
-                    c"vkBindImageMemory",
                 )?,
                 create_image_view: device_function::<PFN_vkCreateImageView>(
                     self,
@@ -1616,6 +1797,16 @@ impl InstanceInner {
                     raw_device,
                     c"vkCreateRenderPass",
                 )?,
+                create_render_pass2: if self.api_version >= VK_API_VERSION_1_2 {
+                    device_function::<PFN_vkCreateRenderPass2>(
+                        self,
+                        raw_device,
+                        c"vkCreateRenderPass2",
+                    )
+                    .ok()
+                } else {
+                    None
+                },
                 destroy_render_pass: device_function::<PFN_vkDestroyRenderPass>(
                     self,
                     raw_device,
@@ -1881,6 +2072,21 @@ impl InstanceInner {
                     raw_device,
                     c"vkGetPipelineCacheData",
                 )?,
+                merge_pipeline_caches: device_function::<PFN_vkMergePipelineCaches>(
+                    self,
+                    raw_device,
+                    c"vkMergePipelineCaches",
+                )?,
+                wait_for_present: if present_wait_enabled {
+                    device_function::<PFN_vkWaitForPresentKHR>(
+                        self,
+                        raw_device,
+                        c"vkWaitForPresentKHR",
+                    )
+                    .ok()
+                } else {
+                    None
+                },
             })
         })();
         let functions = match functions {
@@ -1950,6 +2156,24 @@ impl InstanceInner {
             .get(adapter_index)
             .map(|properties| properties.limits.nonCoherentAtomSize.max(1))
             .unwrap_or(64);
+        let vma_allocator = match VmaAllocator::new(
+            self.raw as usize as u64,
+            physical_device as usize as u64,
+            raw_device as usize as u64,
+            self.loader.get_instance_proc_addr() as usize as u64,
+            self.get_device_proc_addr as usize as u64,
+            self.api_version,
+            memory_budget_enabled,
+        ) {
+            Ok(allocator) => Some(allocator),
+            Err(error) => {
+                // SAFETY: the device was just created and is not published.
+                unsafe { (functions.destroy_device)(raw_device, std::ptr::null()) };
+                return Err(RhiError::BackendInitFailed(format!(
+                    "VMA allocator creation failed: {error}"
+                )));
+            }
+        };
         Ok(Arc::new(VulkanDevice {
             inner: Arc::clone(self),
             adapter_index,
@@ -1958,23 +2182,16 @@ impl InstanceInner {
             queue_family_index,
             queue_family_flags,
             core_features: enabled_features,
+            vma_allocator,
             destroy_device: functions.destroy_device,
             get_device_queue: functions.get_device_queue,
             create_buffer: functions.create_buffer,
             destroy_buffer_fn: functions.destroy_buffer,
             get_buffer_memory_requirements: functions.get_buffer_memory_requirements,
-            allocate_memory: functions.allocate_memory,
-            free_memory: functions.free_memory,
-            map_memory_fn: functions.map_memory,
-            unmap_memory_fn: functions.unmap_memory,
-            flush_mapped_memory_ranges_fn: functions.flush_mapped_memory_ranges,
-            invalidate_mapped_memory_ranges_fn: functions.invalidate_mapped_memory_ranges,
             non_coherent_atom_size,
-            bind_buffer_memory: functions.bind_buffer_memory,
             create_image: functions.create_image,
             destroy_image_fn: functions.destroy_image,
             get_image_memory_requirements: functions.get_image_memory_requirements,
-            bind_image_memory: functions.bind_image_memory,
             create_image_view: functions.create_image_view,
             destroy_image_view_fn: functions.destroy_image_view,
             create_sampler_fn: functions.create_sampler,
@@ -1999,6 +2216,7 @@ impl InstanceInner {
             device_wait_idle_fn: functions.device_wait_idle,
             cmd_pipeline_barrier_fn: functions.cmd_pipeline_barrier,
             create_render_pass_fn: functions.create_render_pass,
+            create_render_pass2_fn: functions.create_render_pass2,
             destroy_render_pass_fn: functions.destroy_render_pass,
             create_framebuffer_fn: functions.create_framebuffer,
             destroy_framebuffer_fn: functions.destroy_framebuffer,
@@ -2052,6 +2270,11 @@ impl InstanceInner {
             create_pipeline_cache_fn: functions.create_pipeline_cache,
             destroy_pipeline_cache_fn: functions.destroy_pipeline_cache,
             get_pipeline_cache_data_fn: functions.get_pipeline_cache_data,
+            merge_pipeline_caches_fn: functions.merge_pipeline_caches,
+            present_id_enabled,
+            present_wait_enabled,
+            swapchain_maintenance_enabled,
+            wait_for_present_fn: functions.wait_for_present,
             create_swapchain_fn: swapchain_functions.0,
             destroy_swapchain_fn: swapchain_functions.1,
             get_swapchain_images_fn: swapchain_functions.2,
@@ -2060,10 +2283,12 @@ impl InstanceInner {
             queue_wait_idle_fn: swapchain_functions.5,
             swapchain_supported,
             memory_budget_enabled,
+            bindless_enabled,
             get_memory_properties2_fn: self.get_memory_properties2,
             timeline_semaphores,
             host_query_reset,
             queues: Mutex::new(FastHashMap::default()),
+            allocations: Mutex::new(FastHashMap::default()),
             buffers: Mutex::new(FastHashMap::default()),
             images: Mutex::new(FastHashMap::default()),
             image_views: Mutex::new(FastHashMap::default()),
@@ -2092,6 +2317,12 @@ impl VulkanDevice {
         self.core_features.raw[index] != 0
     }
 
+    fn vma_allocator(&self) -> Result<&VmaAllocator, RhiError> {
+        self.vma_allocator
+            .as_ref()
+            .ok_or_else(|| RhiError::BackendInitFailed("VMA allocator is unavailable".to_string()))
+    }
+
     fn flush_or_invalidate_buffer_range(
         &self,
         handle: BufferHandle,
@@ -2099,6 +2330,7 @@ impl VulkanDevice {
         size: u64,
         flush: bool,
     ) -> Result<(), RhiError> {
+        let allocator = self.vma_allocator()?;
         let buffers = self.buffers.lock();
         let buffer = buffers
             .get(&handle)
@@ -2110,34 +2342,625 @@ impl VulkanDevice {
         }
         let (range_offset, range_size) =
             self.mapped_memory_range(offset, size, buffer.allocation_size)?;
-        if self.buffer_memory_is_coherent(buffer.memory_type_index) {
+        let allocation = buffer.allocation.handle;
+        let result = if flush {
+            allocator.flush(allocation, range_offset, range_size)
+        } else {
+            allocator.invalidate(allocation, range_offset, range_size)
+        };
+        result.map_err(|error| {
+            RhiError::BackendInitFailed(format!(
+                "VMA {} allocation failed: {error}",
+                if flush { "flush" } else { "invalidate" }
+            ))
+        })
+    }
+
+    fn submit_defrag_buffer_copies(&self, copies: &[DefragGpuCopy]) -> Result<(), RhiError> {
+        if copies.is_empty() {
             return Ok(());
         }
-        let range = VkMappedMemoryRange {
-            s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        let mut raw_queue: VkQueue = std::ptr::null_mut();
+        // SAFETY: device is valid and queue_family_index belongs to it.
+        unsafe {
+            (self.get_device_queue)(self.raw_device, self.queue_family_index, 0, &mut raw_queue);
+        }
+        if raw_queue.is_null() {
+            return Err(RhiError::BackendInitFailed(
+                "vkGetDeviceQueue returned a null queue for defragmentation".to_string(),
+            ));
+        }
+        let pool_info = VkCommandPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
             p_next: std::ptr::null(),
-            memory: buffer.memory,
-            offset: range_offset,
-            size: range_size,
+            flags: 0,
+            queue_family_index: self.queue_family_index,
         };
-        // SAFETY: buffer memory is mapped, the range is aligned and contained
-        // within its allocation, and the local descriptor pointer is valid.
+        let mut pool: VkCommandPool = Default::default();
+        // SAFETY: device is valid and create info points to a live local.
         let result = unsafe {
-            if flush {
-                (self.flush_mapped_memory_ranges_fn)(self.raw_device, 1, &range)
-            } else {
-                (self.invalidate_mapped_memory_ranges_fn)(self.raw_device, 1, &range)
-            }
+            (self.create_command_pool_fn)(self.raw_device, &pool_info, std::ptr::null(), &mut pool)
         };
         if result != VK_SUCCESS {
             return Err(RhiError::BackendInitFailed(format!(
-                "{} failed with VkResult {result}",
-                if flush {
-                    "vkFlushMappedMemoryRanges"
-                } else {
-                    "vkInvalidateMappedMemoryRanges"
-                }
+                "vkCreateCommandPool failed during defragmentation with VkResult {result}"
             )));
+        }
+        let destroy_pool = |pool: VkCommandPool| {
+            // SAFETY: pool was created by this device and is no longer used.
+            unsafe {
+                (self.destroy_command_pool_fn)(self.raw_device, pool, std::ptr::null());
+            }
+        };
+        let allocate_info = VkCommandBufferAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            p_next: std::ptr::null(),
+            command_pool: pool,
+            level: VK_COMMAND_LEVEL_PRIMARY,
+            command_buffer_count: 1,
+        };
+        let mut command_buffer: VkCommandBuffer = std::ptr::null_mut();
+        // SAFETY: pool is valid and output pointer is valid.
+        let result = unsafe {
+            (self.allocate_command_buffers)(self.raw_device, &allocate_info, &mut command_buffer)
+        };
+        if result != VK_SUCCESS {
+            destroy_pool(pool);
+            return Err(RhiError::BackendInitFailed(format!(
+                "vkAllocateCommandBuffers failed during defragmentation with VkResult {result}"
+            )));
+        }
+        let begin_info = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: std::ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT,
+            inheritance_info: std::ptr::null(),
+        };
+        // SAFETY: command buffer is allocated and not recording.
+        let result = unsafe { (self.begin_command_buffer)(command_buffer, &begin_info) };
+        if result != VK_SUCCESS {
+            destroy_pool(pool);
+            return Err(RhiError::BackendInitFailed(format!(
+                "vkBeginCommandBuffer failed during defragmentation with VkResult {result}"
+            )));
+        }
+        for copy in copies {
+            let region = VkBufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size: copy.size,
+            };
+            // SAFETY: both buffers are live and command buffer is recording.
+            unsafe {
+                (self.cmd_copy_buffer_fn)(command_buffer, copy.src, copy.dst, 1, &region);
+            }
+        }
+        let result = unsafe { (self.end_command_buffer)(command_buffer) };
+        if result != VK_SUCCESS {
+            destroy_pool(pool);
+            return Err(RhiError::BackendInitFailed(format!(
+                "vkEndCommandBuffer failed during defragmentation with VkResult {result}"
+            )));
+        }
+        let command_buffers = [command_buffer];
+        let submit_info = VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: std::ptr::null(),
+            wait_semaphore_count: 0,
+            wait_semaphores: std::ptr::null(),
+            wait_dst_stage_mask: std::ptr::null(),
+            command_buffer_count: 1,
+            command_buffers: command_buffers.as_ptr(),
+            signal_semaphore_count: 0,
+            signal_semaphores: std::ptr::null(),
+        };
+        // SAFETY: queue and command buffer belong to this device.
+        let result =
+            unsafe { (self.queue_submit_fn)(raw_queue, 1, &submit_info, std::ptr::null_mut()) };
+        if result != VK_SUCCESS {
+            destroy_pool(pool);
+            return Err(RhiError::BackendInitFailed(format!(
+                "vkQueueSubmit failed during defragmentation with VkResult {result}"
+            )));
+        }
+        // SAFETY: device is valid; waiting idle completes the copy submission.
+        let wait_result = unsafe { (self.device_wait_idle_fn)(self.raw_device) };
+        destroy_pool(pool);
+        if wait_result != VK_SUCCESS {
+            return Err(RhiError::BackendInitFailed(format!(
+                "vkDeviceWaitIdle failed after defragmentation copy with VkResult {wait_result}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn create_defrag_replacement_buffer(
+        &self,
+        allocator: &VmaAllocator,
+        buffer: &DefragBufferSnapshot,
+        dst_vma: u64,
+    ) -> Result<VkBuffer, RhiError> {
+        let create_info = VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            size: buffer.size,
+            usage: buffer.usage_flags,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            p_queue_family_indices: std::ptr::null(),
+        };
+        let mut raw_buffer: VkBuffer = Default::default();
+        // SAFETY: device is valid and create info points to a live local.
+        let result = unsafe {
+            (self.create_buffer)(
+                self.raw_device,
+                &create_info,
+                std::ptr::null(),
+                &mut raw_buffer,
+            )
+        };
+        if result != VK_SUCCESS {
+            return Err(RhiError::BackendInitFailed(format!(
+                "vkCreateBuffer failed during defragmentation with VkResult {result}"
+            )));
+        }
+        let mut requirements = VkMemoryRequirements::default();
+        // SAFETY: buffer was just created on this device.
+        unsafe {
+            (self.get_buffer_memory_requirements)(self.raw_device, raw_buffer, &mut requirements);
+        }
+        let dst_allocation = match allocator.allocation_details(dst_vma) {
+            Ok(allocation) => allocation,
+            Err(error) => {
+                // SAFETY: clean up the buffer created above.
+                unsafe { (self.destroy_buffer_fn)(self.raw_device, raw_buffer, std::ptr::null()) };
+                return Err(RhiError::BackendInitFailed(format!(
+                    "VMA defragmentation destination lookup failed: {error}"
+                )));
+            }
+        };
+        if let Err(error) =
+            validate_explicit_allocation_binding(allocator, &dst_allocation, &requirements)
+        {
+            // SAFETY: clean up the buffer created above.
+            unsafe { (self.destroy_buffer_fn)(self.raw_device, raw_buffer, std::ptr::null()) };
+            return Err(error);
+        }
+        if let Err(error) =
+            allocator.bind_buffer(dst_vma, handle_to_ptr(raw_buffer) as usize as u64)
+        {
+            // SAFETY: clean up the buffer created above.
+            unsafe { (self.destroy_buffer_fn)(self.raw_device, raw_buffer, std::ptr::null()) };
+            return Err(RhiError::BackendInitFailed(format!(
+                "VMA bind buffer to defragmentation destination failed: {error}"
+            )));
+        }
+        Ok(raw_buffer)
+    }
+
+    fn apply_defrag_resource_updates(
+        &self,
+        allocator: &VmaAllocator,
+        pending_buffers: &[DefragPendingBuffer],
+        moved_allocations: &[(AllocationHandle, u64)],
+    ) -> Result<(), RhiError> {
+        let mut first_error: Option<RhiError> = None;
+        {
+            let mut buffers = self.buffers.lock();
+            for pending in pending_buffers {
+                let details = match allocator.allocation_details(pending.src_vma) {
+                    Ok(details) => details,
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(RhiError::BackendInitFailed(format!(
+                                "VMA defragmentation allocation lookup failed: {error}"
+                            )));
+                        }
+                        continue;
+                    }
+                };
+                if let Some(buffer) = buffers.get_mut(&pending.handle)
+                    && buffer.allocation.handle == pending.src_vma
+                {
+                    buffer.raw = pending.new_raw;
+                    buffer.allocation = details;
+                }
+            }
+        }
+        {
+            let mut allocations = self.allocations.lock();
+            for &(handle, vma_handle) in moved_allocations {
+                let details = match allocator.allocation_details(vma_handle) {
+                    Ok(details) => details,
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(RhiError::BackendInitFailed(format!(
+                                "VMA defragmentation explicit allocation lookup failed: {error}"
+                            )));
+                        }
+                        continue;
+                    }
+                };
+                if let Some(native) = allocations.get_mut(&handle)
+                    && native.allocation.handle == vma_handle
+                {
+                    native.allocation = details;
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn run_defrag_pass(
+        &self,
+        allocator: &VmaAllocator,
+        mut pass: resonate_vma_sys::DefragmentationPass,
+    ) -> Result<(bool, u32), RhiError> {
+        let moves = pass.moves();
+        let buffer_snapshots: FastHashMap<u64, DefragBufferSnapshot> = self
+            .buffers
+            .lock()
+            .iter()
+            .map(|(&handle, buffer)| {
+                (
+                    buffer.allocation.handle,
+                    DefragBufferSnapshot {
+                        handle,
+                        raw: buffer.raw,
+                        size: buffer.size,
+                        usage_flags: buffer.usage_flags,
+                        mapped: buffer.mapped,
+                    },
+                )
+            })
+            .collect();
+        let allocation_snapshots: FastHashMap<u64, DefragAllocationSnapshot> = self
+            .allocations
+            .lock()
+            .iter()
+            .map(|(&handle, native)| {
+                (
+                    native.allocation.handle,
+                    DefragAllocationSnapshot {
+                        handle,
+                        size: native.allocation.size,
+                        mapped: native.mapped,
+                        host_visible: native.host_visible,
+                        bound_buffer: native.bound_buffer,
+                        bound_texture: native.bound_texture,
+                    },
+                )
+            })
+            .collect();
+        let referenced_by_command_lists: Vec<BufferHandle> = self
+            .command_lists
+            .lock()
+            .values()
+            .flat_map(|list| list.referenced_buffers.iter().copied())
+            .collect();
+
+        let mut pending_buffers: Vec<DefragPendingBuffer> = Vec::new();
+        let mut gpu_copies: Vec<DefragGpuCopy> = Vec::new();
+        let mut moved_allocations: Vec<(AllocationHandle, u64)> = Vec::new();
+        let mut ignored = 0u32;
+        let mut failure: Option<RhiError> = None;
+
+        for (index, mv) in moves.iter().copied().enumerate() {
+            let mut accepted = false;
+            if mv.src_allocation != 0 && mv.dst_allocation != 0 {
+                if let Some(buffer) = buffer_snapshots.get(&mv.src_allocation) {
+                    let explicit = allocation_snapshots.get(&mv.src_allocation);
+                    let locked = buffer.mapped
+                        || explicit.is_some_and(|allocation| allocation.mapped)
+                        || referenced_by_command_lists.contains(&buffer.handle);
+                    let transfer_capable = buffer.usage_flags
+                        & (VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+                        == (VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+                    if !locked && buffer.size > 0 && transfer_capable {
+                        match self.create_defrag_replacement_buffer(
+                            allocator,
+                            buffer,
+                            mv.dst_allocation,
+                        ) {
+                            Ok(new_raw) => {
+                                gpu_copies.push(DefragGpuCopy {
+                                    src: buffer.raw,
+                                    dst: new_raw,
+                                    size: buffer.size,
+                                });
+                                pending_buffers.push(DefragPendingBuffer {
+                                    handle: buffer.handle,
+                                    old_raw: buffer.raw,
+                                    new_raw,
+                                    src_vma: mv.src_allocation,
+                                });
+                                if let Some(explicit) = explicit {
+                                    moved_allocations.push((explicit.handle, mv.src_allocation));
+                                }
+                                accepted = true;
+                            }
+                            Err(error) => {
+                                failure = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                } else if let Some(allocation) = allocation_snapshots.get(&mv.src_allocation)
+                    && !allocation.mapped
+                    && allocation.bound_buffer.is_none()
+                    && allocation.bound_texture.is_none()
+                {
+                    if allocation.host_visible {
+                        if copy_defrag_allocation_contents(
+                            allocator,
+                            mv.src_allocation,
+                            mv.dst_allocation,
+                            allocation.size,
+                        ) {
+                            moved_allocations.push((allocation.handle, mv.src_allocation));
+                            accepted = true;
+                        }
+                    } else {
+                        moved_allocations.push((allocation.handle, mv.src_allocation));
+                        accepted = true;
+                    }
+                }
+            }
+            if accepted {
+                pass.set_operation(index as u32, DefragmentationMoveOperation::Copy);
+            } else {
+                pass.set_operation(index as u32, DefragmentationMoveOperation::Ignore);
+                ignored = ignored.saturating_add(1);
+            }
+        }
+
+        if let Some(error) = failure {
+            for pending in &pending_buffers {
+                // SAFETY: new buffer was created by this device and not published.
+                unsafe {
+                    (self.destroy_buffer_fn)(self.raw_device, pending.new_raw, std::ptr::null());
+                }
+            }
+            drop(pass);
+            return Err(error);
+        }
+        if let Err(error) = self.submit_defrag_buffer_copies(&gpu_copies) {
+            for pending in &pending_buffers {
+                // SAFETY: new buffer was created by this device and not published.
+                unsafe {
+                    (self.destroy_buffer_fn)(self.raw_device, pending.new_raw, std::ptr::null());
+                }
+            }
+            drop(pass);
+            return Err(error);
+        }
+        for pending in &pending_buffers {
+            // SAFETY: the GPU copy finished and no live command list references
+            // this buffer; old storage can be released before VMA commits.
+            unsafe {
+                (self.destroy_buffer_fn)(self.raw_device, pending.old_raw, std::ptr::null());
+            }
+        }
+        let end_result = pass.end();
+        let update_result =
+            self.apply_defrag_resource_updates(allocator, &pending_buffers, &moved_allocations);
+        let more = match end_result {
+            Ok(more) => more,
+            Err(error) => {
+                let _ = update_result;
+                return Err(RhiError::BackendInitFailed(format!(
+                    "VMA defragmentation pass failed: {error}"
+                )));
+            }
+        };
+        update_result?;
+        let moved_buffer_handles: Vec<BufferHandle> = pending_buffers
+            .iter()
+            .map(|pending| pending.handle)
+            .collect();
+        self.refresh_binding_sets_for_moved_buffers(&moved_buffer_handles)?;
+        Ok((more, ignored))
+    }
+
+    fn note_command_buffer_buffer(&self, list: CommandListHandle, buffer: BufferHandle) {
+        if let Some(command_list) = self.command_lists.lock().get_mut(&list)
+            && !command_list.referenced_buffers.contains(&buffer)
+        {
+            command_list.referenced_buffers.push(buffer);
+        }
+    }
+
+    fn write_binding_set_descriptors(
+        &self,
+        sets: &[VkDescriptorSet; 4],
+        layout: BindingLayoutHandle,
+        writes: &[BindingSetWrite],
+    ) -> Result<(), RhiError> {
+        let bindings = self
+            .binding_layouts
+            .lock()
+            .get(&layout)
+            .map(|layout| layout.bindings.clone())
+            .ok_or(RhiError::InvalidHandle("binding layout"))?;
+        let mut payloads: Vec<DescriptorPayload> = Vec::with_capacity(writes.len());
+        let mut resolved_types: Vec<i32> = Vec::with_capacity(writes.len());
+        for write in writes {
+            let binding = bindings
+                .iter()
+                .find(|binding| binding.group == write.group && binding.binding == write.binding)
+                .copied()
+                .ok_or_else(|| {
+                    RhiError::InvalidArgument(format!(
+                        "binding ({}, {}) is not declared in the binding layout",
+                        write.group, write.binding
+                    ))
+                })?;
+            let descriptor_type = vk_descriptor_type(binding.kind, binding.dynamic_offset);
+            let payload = match (binding.kind, write.resource) {
+                (
+                    BindingType::UniformBuffer | BindingType::StorageBuffer,
+                    BindingResource::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                    },
+                ) => {
+                    let raw = self
+                        .buffers
+                        .lock()
+                        .get(&buffer)
+                        .map(|buffer| buffer.raw)
+                        .ok_or(RhiError::InvalidHandle("buffer"))?;
+                    DescriptorPayload::Buffer(VkDescriptorBufferInfo {
+                        buffer: raw,
+                        offset,
+                        range: size,
+                    })
+                }
+                (
+                    BindingType::SampledTexture
+                    | BindingType::InputAttachment
+                    | BindingType::StorageTexture,
+                    BindingResource::TextureView(view),
+                ) => {
+                    let raw = self
+                        .image_views
+                        .lock()
+                        .get(&view)
+                        .map(|view| view.raw)
+                        .ok_or(RhiError::InvalidHandle("texture view"))?;
+                    let image_layout = if binding.kind == BindingType::StorageTexture {
+                        VK_IMAGE_LAYOUT_GENERAL
+                    } else {
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                    };
+                    DescriptorPayload::Image(VkDescriptorImageInfo {
+                        sampler: Default::default(),
+                        image_view: raw,
+                        image_layout,
+                    })
+                }
+                (BindingType::Sampler, BindingResource::Sampler(sampler)) => {
+                    let raw = self
+                        .samplers
+                        .lock()
+                        .get(&sampler)
+                        .map(|sampler| sampler.raw)
+                        .ok_or(RhiError::InvalidHandle("sampler"))?;
+                    DescriptorPayload::Image(VkDescriptorImageInfo {
+                        sampler: raw,
+                        image_view: Default::default(),
+                        image_layout: 0,
+                    })
+                }
+                (
+                    BindingType::CombinedImageSampler,
+                    BindingResource::CombinedImageSampler { view, sampler },
+                ) => {
+                    let raw_view = self
+                        .image_views
+                        .lock()
+                        .get(&view)
+                        .map(|view| view.raw)
+                        .ok_or(RhiError::InvalidHandle("texture view"))?;
+                    let raw_sampler = self
+                        .samplers
+                        .lock()
+                        .get(&sampler)
+                        .map(|sampler| sampler.raw)
+                        .ok_or(RhiError::InvalidHandle("sampler"))?;
+                    DescriptorPayload::Image(VkDescriptorImageInfo {
+                        sampler: raw_sampler,
+                        image_view: raw_view,
+                        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    })
+                }
+                _ => {
+                    return Err(RhiError::InvalidArgument(format!(
+                        "binding resource does not match binding ({}, {}) type {:?}",
+                        write.group, write.binding, binding.kind
+                    )));
+                }
+            };
+            payloads.push(payload);
+            resolved_types.push(descriptor_type);
+        }
+        let mut descriptor_writes: Vec<VkWriteDescriptorSet> = Vec::with_capacity(writes.len());
+        for (index, write) in writes.iter().enumerate() {
+            if write.group >= 4 {
+                return Err(RhiError::InvalidArgument(format!(
+                    "binding group {} exceeds four physical binding groups",
+                    write.group
+                )));
+            }
+            let (p_image_info, p_buffer_info) = match &payloads[index] {
+                DescriptorPayload::Image(image) => {
+                    (image as *const VkDescriptorImageInfo, std::ptr::null())
+                }
+                DescriptorPayload::Buffer(buffer) => {
+                    (std::ptr::null(), buffer as *const VkDescriptorBufferInfo)
+                }
+            };
+            descriptor_writes.push(VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: std::ptr::null(),
+                dst_set: sets[write.group as usize],
+                dst_binding: write.binding,
+                dst_array_element: write.array_index,
+                descriptor_count: 1,
+                descriptor_type: resolved_types[index],
+                p_image_info,
+                p_buffer_info,
+                p_texel_buffer_view: std::ptr::null(),
+            });
+        }
+        // SAFETY: descriptor sets belong to this device, and all payload
+        // pointers reference the live `payloads` vector.
+        unsafe {
+            (self.update_descriptor_sets_fn)(
+                self.raw_device,
+                descriptor_writes.len() as u32,
+                descriptor_writes.as_ptr(),
+                0,
+                std::ptr::null(),
+            );
+        }
+        Ok(())
+    }
+
+    fn refresh_binding_sets_for_moved_buffers(
+        &self,
+        moved_buffers: &[BufferHandle],
+    ) -> Result<(), RhiError> {
+        if moved_buffers.is_empty() {
+            return Ok(());
+        }
+        let candidates: Vec<(
+            [VkDescriptorSet; 4],
+            BindingLayoutHandle,
+            Vec<BindingSetWrite>,
+        )> = {
+            let binding_sets = self.binding_sets.lock();
+            binding_sets
+                .values()
+                .filter_map(|set| {
+                    let references_moved = set.writes.iter().any(|write| {
+                        matches!(
+                            write.resource,
+                            BindingResource::Buffer { buffer, .. }
+                                if moved_buffers.contains(&buffer)
+                        )
+                    });
+                    references_moved.then(|| (set.sets, set.layout, set.writes.clone()))
+                })
+                .collect()
+        };
+        for (sets, layout, writes) in candidates {
+            self.write_binding_set_descriptors(&sets, layout, &writes)?;
         }
         Ok(())
     }
@@ -2150,6 +2973,14 @@ impl BackendDevice for VulkanDevice {
 
     fn backend_kind(&self) -> BackendKind {
         BackendKind::Vulkan
+    }
+
+    fn drain_diagnostics(&self) -> Vec<resonate_rhi::RhiDiagnostic> {
+        self.inner
+            .validation_report
+            .as_ref()
+            .map(|report| report.drain_messages())
+            .unwrap_or_default()
     }
 
     fn memory_info(&self) -> Result<Option<MemoryInfo>, RhiError> {
@@ -2220,6 +3051,242 @@ impl BackendDevice for VulkanDevice {
         }))
     }
 
+    fn memory_statistics(&self) -> Result<Option<resonate_rhi::MemoryStatistics>, RhiError> {
+        let Some(allocator) = self.vma_allocator.as_ref() else {
+            return Ok(None);
+        };
+        let statistics = allocator.statistics();
+        Ok(Some(resonate_rhi::MemoryStatistics {
+            block_count: statistics.block_count,
+            allocation_count: statistics.allocation_count,
+            block_bytes: statistics.block_bytes,
+            allocation_bytes: statistics.allocation_bytes,
+            unused_range_count: statistics.unused_range_count,
+        }))
+    }
+
+    fn memory_heap_budgets(&self) -> Result<Option<Vec<resonate_rhi::MemoryHeapBudget>>, RhiError> {
+        let Some(allocator) = self.vma_allocator.as_ref() else {
+            return Ok(None);
+        };
+        let heap_count = self
+            .inner
+            .memory_properties
+            .get(self.adapter_index)
+            .map(|properties| properties.memory_heap_count)
+            .unwrap_or(0);
+        let budgets = (0..heap_count)
+            .map(|heap_index| {
+                let budget = allocator.heap_budget(heap_count, heap_index);
+                resonate_rhi::MemoryHeapBudget {
+                    heap_index,
+                    block_count: budget.block_count,
+                    allocation_count: budget.allocation_count,
+                    block_bytes: budget.block_bytes,
+                    allocation_bytes: budget.allocation_bytes,
+                    usage_bytes: budget.usage_bytes,
+                    budget_bytes: budget.budget_bytes,
+                }
+            })
+            .collect();
+        Ok(Some(budgets))
+    }
+
+    fn defragment_memory(
+        &self,
+        options: &DefragmentationOptions,
+    ) -> Result<Option<DefragmentationStats>, RhiError> {
+        let allocator = self.vma_allocator()?;
+        // Defragmentation operates at a safe point with no GPU work in flight.
+        let result = unsafe { (self.device_wait_idle_fn)(self.raw_device) };
+        if result != VK_SUCCESS {
+            return Err(RhiError::BackendInitFailed(format!(
+                "vkDeviceWaitIdle failed before defragmentation with VkResult {result}"
+            )));
+        }
+        let algorithm = match options.strategy {
+            DefragmentationStrategy::Fast => DefragmentationAlgorithm::Fast,
+            DefragmentationStrategy::Balanced => DefragmentationAlgorithm::Balanced,
+            DefragmentationStrategy::Full => DefragmentationAlgorithm::Full,
+            DefragmentationStrategy::Extensive => DefragmentationAlgorithm::Extensive,
+        };
+        let session = allocator
+            .begin_defragmentation(
+                algorithm,
+                options.max_bytes_per_pass,
+                options.max_allocations_per_pass,
+            )
+            .map_err(|error| {
+                RhiError::BackendInitFailed(format!("VMA begin defragmentation failed: {error}"))
+            })?;
+        let mut allocations_ignored = 0u32;
+        for _ in 0..options.max_passes {
+            let pass = session.begin_pass().map_err(|error| {
+                RhiError::BackendInitFailed(format!(
+                    "VMA begin defragmentation pass failed: {error}"
+                ))
+            })?;
+            let Some(pass) = pass else {
+                break;
+            };
+            let (more, pass_ignored) = self.run_defrag_pass(allocator, pass)?;
+            allocations_ignored = allocations_ignored.saturating_add(pass_ignored);
+            if !more {
+                break;
+            }
+        }
+        let stats = session.finish();
+        Ok(Some(DefragmentationStats {
+            allocations_moved: stats.allocations_moved,
+            bytes_moved: stats.bytes_moved,
+            device_memory_blocks_freed: stats.device_memory_blocks_freed,
+            bytes_freed: stats.bytes_freed,
+            allocations_ignored,
+        }))
+    }
+
+    fn create_allocation(
+        &self,
+        handle: AllocationHandle,
+        desc: &AllocationDesc,
+    ) -> Result<(), RhiError> {
+        let allocator = self.vma_allocator()?;
+        let allocation = allocator
+            .allocate_memory(
+                desc.size,
+                desc.alignment,
+                u32::MAX,
+                vma_memory_class(desc.memory),
+                desc.dedicated,
+            )
+            .map_err(|error| {
+                RhiError::BackendInitFailed(format!("VMA explicit allocation failed: {error}"))
+            })?;
+        self.allocations.lock().insert(
+            handle,
+            NativeAllocation {
+                allocation,
+                mapped: false,
+                host_visible: matches!(desc.memory, MemoryKind::Upload | MemoryKind::Readback),
+                bound_buffer: None,
+                bound_texture: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn destroy_allocation(&self, handle: AllocationHandle) -> Result<(), RhiError> {
+        let native = self
+            .allocations
+            .lock()
+            .remove(&handle)
+            .ok_or(RhiError::InvalidHandle("allocation"))?;
+        if let Some(allocator) = self.vma_allocator.as_ref() {
+            if native.mapped {
+                allocator.unmap(native.allocation.handle);
+            }
+            allocator.free_allocation(native.allocation.handle);
+        }
+        Ok(())
+    }
+
+    fn map_allocation(
+        &self,
+        handle: AllocationHandle,
+        offset: u64,
+        size: u64,
+    ) -> Result<*mut u8, RhiError> {
+        let mut allocations = self.allocations.lock();
+        let native = allocations
+            .get_mut(&handle)
+            .ok_or(RhiError::InvalidHandle("allocation"))?;
+        if native.mapped {
+            return Err(RhiError::ResourceInUse("allocation is already mapped"));
+        }
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| RhiError::InvalidArgument("mapped range overflows".to_string()))?;
+        if size == 0 || end > native.allocation.size {
+            return Err(RhiError::InvalidArgument(format!(
+                "mapped allocation range [{offset}, {end}) exceeds allocation size {}",
+                native.allocation.size
+            )));
+        }
+        let offset_usize = usize::try_from(offset).map_err(|_| {
+            RhiError::InvalidArgument(
+                "mapped allocation offset exceeds host address space".to_string(),
+            )
+        })?;
+        let allocator = self.vma_allocator()?;
+        let ptr = allocator.map(native.allocation.handle).map_err(|error| {
+            RhiError::BackendInitFailed(format!("VMA map allocation failed: {error}"))
+        })?;
+        if ptr.is_null() {
+            allocator.unmap(native.allocation.handle);
+            return Err(RhiError::BackendInitFailed(
+                "VMA map allocation returned a null pointer".to_string(),
+            ));
+        }
+        native.mapped = true;
+        // SAFETY: the mapping covers the full allocation and the requested
+        // range was validated against its size.
+        Ok(unsafe { ptr.add(offset_usize) })
+    }
+
+    fn unmap_allocation(&self, handle: AllocationHandle) -> Result<(), RhiError> {
+        let mut allocations = self.allocations.lock();
+        let native = allocations
+            .get_mut(&handle)
+            .ok_or(RhiError::InvalidHandle("allocation"))?;
+        if !native.mapped {
+            return Err(RhiError::InvalidArgument(
+                "allocation is not mapped".to_string(),
+            ));
+        }
+        let allocator = self.vma_allocator()?;
+        allocator.unmap(native.allocation.handle);
+        native.mapped = false;
+        Ok(())
+    }
+
+    fn flush_allocation_range(
+        &self,
+        handle: AllocationHandle,
+        offset: u64,
+        size: u64,
+    ) -> Result<(), RhiError> {
+        let allocation = self
+            .allocations
+            .lock()
+            .get(&handle)
+            .map(|native| native.allocation.handle)
+            .ok_or(RhiError::InvalidHandle("allocation"))?;
+        let allocator = self.vma_allocator()?;
+        allocator.flush(allocation, offset, size).map_err(|error| {
+            RhiError::BackendInitFailed(format!("VMA flush allocation failed: {error}"))
+        })
+    }
+
+    fn invalidate_allocation_range(
+        &self,
+        handle: AllocationHandle,
+        offset: u64,
+        size: u64,
+    ) -> Result<(), RhiError> {
+        let allocation = self
+            .allocations
+            .lock()
+            .get(&handle)
+            .map(|native| native.allocation.handle)
+            .ok_or(RhiError::InvalidHandle("allocation"))?;
+        let allocator = self.vma_allocator()?;
+        allocator
+            .invalidate(allocation, offset, size)
+            .map_err(|error| {
+                RhiError::BackendInitFailed(format!("VMA invalidate allocation failed: {error}"))
+            })
+    }
+
     fn create_queue(&self, handle: QueueHandle, kind: QueueKind) -> Result<(), RhiError> {
         if !queue_kind_supported(self.queue_family_flags, kind) {
             return Err(RhiError::UnsupportedQueue(kind));
@@ -2251,6 +3318,94 @@ impl BackendDevice for VulkanDevice {
             .remove(&handle)
             .map(|_| ())
             .ok_or(RhiError::InvalidHandle("queue"))
+    }
+
+    fn create_buffer_with_allocation(
+        &self,
+        handle: BufferHandle,
+        desc: &BufferDesc,
+        allocation_handle: AllocationHandle,
+    ) -> Result<(), RhiError> {
+        let allocation = self
+            .allocations
+            .lock()
+            .get(&allocation_handle)
+            .map(|native| native.allocation)
+            .ok_or(RhiError::InvalidHandle("allocation"))?;
+        let usage = buffer_usage_flags(desc.usage);
+        let create_info = VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            size: desc.size,
+            usage,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            p_queue_family_indices: std::ptr::null(),
+        };
+        let mut raw_buffer: VkBuffer = Default::default();
+        // SAFETY: device is valid, create info points to a live local, and
+        // the output handle pointer is valid.
+        let result = unsafe {
+            (self.create_buffer)(
+                self.raw_device,
+                &create_info,
+                std::ptr::null(),
+                &mut raw_buffer,
+            )
+        };
+        if result != VK_SUCCESS {
+            return Err(RhiError::BackendInitFailed(format!(
+                "vkCreateBuffer failed with VkResult {result}"
+            )));
+        }
+        let mut requirements = VkMemoryRequirements::default();
+        // SAFETY: buffer was just created on this device.
+        unsafe {
+            (self.get_buffer_memory_requirements)(self.raw_device, raw_buffer, &mut requirements);
+        }
+        let allocator = match self.vma_allocator() {
+            Ok(allocator) => allocator,
+            Err(error) => {
+                // SAFETY: clean up the buffer created above.
+                unsafe { (self.destroy_buffer_fn)(self.raw_device, raw_buffer, std::ptr::null()) };
+                return Err(error);
+            }
+        };
+        if let Err(error) =
+            validate_explicit_allocation_binding(allocator, &allocation, &requirements)
+        {
+            // SAFETY: clean up the buffer created above.
+            unsafe { (self.destroy_buffer_fn)(self.raw_device, raw_buffer, std::ptr::null()) };
+            return Err(error);
+        }
+        if let Err(error) =
+            allocator.bind_buffer(allocation.handle, handle_to_ptr(raw_buffer) as usize as u64)
+        {
+            // SAFETY: clean up the buffer created above.
+            unsafe { (self.destroy_buffer_fn)(self.raw_device, raw_buffer, std::ptr::null()) };
+            return Err(RhiError::BackendInitFailed(format!(
+                "VMA bind buffer to explicit allocation failed: {error}"
+            )));
+        }
+        self.buffers.lock().insert(
+            handle,
+            NativeBuffer {
+                raw: raw_buffer,
+                allocation,
+                allocation_size: requirements.size,
+                memory_type_index: allocation.memory_type_index,
+                size: desc.size,
+                usage_flags: usage,
+                mapped: false,
+                owns_allocation: false,
+                explicit_allocation: Some(allocation_handle),
+            },
+        );
+        if let Some(native) = self.allocations.lock().get_mut(&allocation_handle) {
+            native.bound_buffer = Some(handle);
+        }
+        Ok(())
     }
 
     fn create_buffer(&self, handle: BufferHandle, desc: &BufferDesc) -> Result<(), RhiError> {
@@ -2286,69 +3441,42 @@ impl BackendDevice for VulkanDevice {
         unsafe {
             (self.get_buffer_memory_requirements)(self.raw_device, raw_buffer, &mut requirements);
         }
-        let Some(memory_properties) = self.inner.memory_properties.get(self.adapter_index) else {
-            // SAFETY: clean up the buffer created above.
-            unsafe { (self.destroy_buffer_fn)(self.raw_device, raw_buffer, std::ptr::null()) };
-            return Err(RhiError::BackendInitFailed(
-                "missing Vulkan memory properties for adapter".to_string(),
-            ));
-        };
-        let Some(memory_type_index) = select_memory_type(
-            memory_properties,
-            requirements.memory_type_bits,
-            desc.memory,
-        ) else {
-            // SAFETY: clean up the buffer created above.
-            unsafe { (self.destroy_buffer_fn)(self.raw_device, raw_buffer, std::ptr::null()) };
-            return Err(RhiError::BackendInitFailed(format!(
-                "no Vulkan memory type satisfies {:?} requirements (memory type bits {:#x})",
-                desc.memory, requirements.memory_type_bits
-            )));
-        };
-        let allocate_info = VkMemoryAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            p_next: std::ptr::null(),
-            allocation_size: requirements.size,
-            memory_type_index,
-        };
-        let mut memory: VkDeviceMemory = Default::default();
-        // SAFETY: allocate info references a live local and output is valid.
-        let result = unsafe {
-            (self.allocate_memory)(
-                self.raw_device,
-                &allocate_info,
-                std::ptr::null(),
-                &mut memory,
-            )
-        };
-        if result != VK_SUCCESS {
-            // SAFETY: clean up the buffer created above.
-            unsafe { (self.destroy_buffer_fn)(self.raw_device, raw_buffer, std::ptr::null()) };
-            return Err(RhiError::BackendInitFailed(format!(
-                "vkAllocateMemory failed with VkResult {result}"
-            )));
-        }
-        // SAFETY: buffer and memory belong to this device and are unbound.
-        let result = unsafe { (self.bind_buffer_memory)(self.raw_device, raw_buffer, memory, 0) };
-        if result != VK_SUCCESS {
-            // SAFETY: release both freshly created objects.
-            unsafe {
-                (self.free_memory)(self.raw_device, memory, std::ptr::null());
-                (self.destroy_buffer_fn)(self.raw_device, raw_buffer, std::ptr::null());
+        let allocation = match self.vma_allocator() {
+            Ok(allocator) => allocator.allocate_buffer(
+                handle_to_ptr(raw_buffer) as usize as u64,
+                vma_memory_class(desc.memory),
+                false,
+            ),
+            Err(error) => {
+                // SAFETY: clean up the buffer created above.
+                unsafe { (self.destroy_buffer_fn)(self.raw_device, raw_buffer, std::ptr::null()) };
+                return Err(error);
             }
-            return Err(RhiError::BackendInitFailed(format!(
-                "vkBindBufferMemory failed with VkResult {result}"
-            )));
-        }
+        };
+        let allocation = match allocation {
+            Ok(allocation) => allocation,
+            Err(error) => {
+                // SAFETY: clean up the buffer created above.
+                unsafe { (self.destroy_buffer_fn)(self.raw_device, raw_buffer, std::ptr::null()) };
+                return Err(RhiError::BackendInitFailed(format!(
+                    "VMA buffer allocation failed: {error}"
+                )));
+            }
+        };
+        let memory_type_index = allocation.memory_type_index;
         let mut buffers = self.buffers.lock();
         buffers.insert(
             handle,
             NativeBuffer {
                 raw: raw_buffer,
-                memory,
+                allocation,
                 allocation_size: requirements.size,
                 memory_type_index,
+                size: desc.size,
+                usage_flags: usage,
                 mapped: false,
+                owns_allocation: true,
+                explicit_allocation: None,
             },
         );
         Ok(())
@@ -2360,6 +3488,12 @@ impl BackendDevice for VulkanDevice {
             .remove(&handle)
             .ok_or(RhiError::InvalidHandle("buffer"))?;
         drop(buffers);
+        if let Some(allocation_handle) = buffer.explicit_allocation
+            && let Some(native) = self.allocations.lock().get_mut(&allocation_handle)
+            && native.allocation.handle == buffer.allocation.handle
+        {
+            native.bound_buffer = None;
+        }
         self.destroy_native_buffer(&buffer);
         Ok(())
     }
@@ -2389,36 +3523,21 @@ impl BackendDevice for VulkanDevice {
         let offset_usize = usize::try_from(offset).map_err(|_| {
             RhiError::InvalidArgument("mapped buffer offset exceeds host address space".to_string())
         })?;
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        // SAFETY: memory is allocated by this device, currently unmapped, and
-        // mapping the whole allocation guarantees later flush/invalidate
-        // ranges are contained in a valid mapping.
-        let result = unsafe {
-            (self.map_memory_fn)(
-                self.raw_device,
-                buffer.memory,
-                0,
-                VK_WHOLE_SIZE,
-                0,
-                &mut ptr,
-            )
-        };
-        if result != VK_SUCCESS {
-            return Err(RhiError::BackendInitFailed(format!(
-                "vkMapMemory failed with VkResult {result}"
-            )));
-        }
+        let allocator = self.vma_allocator()?;
+        let allocation = buffer.allocation.handle;
+        let ptr = allocator.map(allocation).map_err(|error| {
+            RhiError::BackendInitFailed(format!("VMA map allocation failed: {error}"))
+        })?;
         if ptr.is_null() {
-            // SAFETY: mapping succeeded but returned a null pointer.
-            unsafe { (self.unmap_memory_fn)(self.raw_device, buffer.memory) };
+            allocator.unmap(allocation);
             return Err(RhiError::BackendInitFailed(
-                "vkMapMemory returned a null pointer".to_string(),
+                "VMA map allocation returned a null pointer".to_string(),
             ));
         }
         buffer.mapped = true;
         // SAFETY: the mapping covers at least `offset + size` bytes, checked
         // against `allocation_size` above.
-        Ok(unsafe { ptr.cast::<u8>().add(offset_usize) })
+        Ok(unsafe { ptr.add(offset_usize) })
     }
 
     fn unmap_buffer(&self, handle: BufferHandle) -> Result<(), RhiError> {
@@ -2431,8 +3550,8 @@ impl BackendDevice for VulkanDevice {
                 "buffer is not mapped".to_string(),
             ));
         }
-        // SAFETY: buffer memory is currently mapped by this device.
-        unsafe { (self.unmap_memory_fn)(self.raw_device, buffer.memory) };
+        let allocator = self.vma_allocator()?;
+        allocator.unmap(buffer.allocation.handle);
         buffer.mapped = false;
         Ok(())
     }
@@ -2455,7 +3574,18 @@ impl BackendDevice for VulkanDevice {
         self.flush_or_invalidate_buffer_range(handle, offset, size, false)
     }
 
-    fn create_texture(&self, handle: TextureHandle, desc: &TextureDesc) -> Result<(), RhiError> {
+    fn create_texture_with_allocation(
+        &self,
+        handle: TextureHandle,
+        desc: &TextureDesc,
+        allocation_handle: AllocationHandle,
+    ) -> Result<(), RhiError> {
+        let allocation = self
+            .allocations
+            .lock()
+            .get(&allocation_handle)
+            .map(|native| native.allocation)
+            .ok_or(RhiError::InvalidHandle("allocation"))?;
         let format = vk_format(desc.format)?;
         let image_type = vk_image_type(desc.dimension)?;
         let samples = vk_sample_count(desc.sample_count)?;
@@ -2469,14 +3599,17 @@ impl BackendDevice for VulkanDevice {
         let cube_compatible =
             desc.dimension == TextureDimension::D2 && array_layers >= 6 && array_layers % 6 == 0;
         let usage = vk_image_usage(desc.usage);
+        let mut image_flags = 0u32;
+        if cube_compatible {
+            image_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        }
+        if !desc.format.is_depth_stencil() {
+            image_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        }
         let create_info = VkImageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             p_next: std::ptr::null(),
-            flags: if cube_compatible {
-                VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT
-            } else {
-                0
-            },
+            flags: image_flags,
             image_type,
             format,
             extent,
@@ -2511,66 +3644,142 @@ impl BackendDevice for VulkanDevice {
         unsafe {
             (self.get_image_memory_requirements)(self.raw_device, raw_image, &mut requirements);
         }
-        let Some(memory_properties) = self.inner.memory_properties.get(self.adapter_index) else {
+        let allocator = match self.vma_allocator() {
+            Ok(allocator) => allocator,
+            Err(error) => {
+                // SAFETY: clean up the image created above.
+                unsafe { (self.destroy_image_fn)(self.raw_device, raw_image, std::ptr::null()) };
+                return Err(error);
+            }
+        };
+        if let Err(error) =
+            validate_explicit_allocation_binding(allocator, &allocation, &requirements)
+        {
             // SAFETY: clean up the image created above.
             unsafe { (self.destroy_image_fn)(self.raw_device, raw_image, std::ptr::null()) };
-            return Err(RhiError::BackendInitFailed(
-                "missing Vulkan memory properties for adapter".to_string(),
-            ));
-        };
-        let Some(memory_type_index) = select_memory_type(
-            memory_properties,
-            requirements.memory_type_bits,
-            desc.memory,
-        ) else {
+            return Err(error);
+        }
+        if let Err(error) =
+            allocator.bind_image(allocation.handle, handle_to_ptr(raw_image) as usize as u64)
+        {
             // SAFETY: clean up the image created above.
             unsafe { (self.destroy_image_fn)(self.raw_device, raw_image, std::ptr::null()) };
             return Err(RhiError::BackendInitFailed(format!(
-                "no Vulkan memory type satisfies {:?} requirements (memory type bits {:#x})",
-                desc.memory, requirements.memory_type_bits
+                "VMA bind image to explicit allocation failed: {error}"
             )));
+        }
+        self.images.lock().insert(
+            handle,
+            NativeImage {
+                raw: raw_image,
+                allocation: Some(allocation),
+                allocation_size: requirements.size,
+                memory_type_index: allocation.memory_type_index,
+                format: desc.format,
+                dimension: desc.dimension,
+                width: desc.width,
+                height: desc.height,
+                depth_or_layers: desc.depth_or_layers,
+                owned: true,
+                owns_allocation: false,
+                explicit_allocation: Some(allocation_handle),
+                needs_initial_transition: false,
+            },
+        );
+        if let Some(native) = self.allocations.lock().get_mut(&allocation_handle) {
+            native.bound_texture = Some(handle);
+        }
+        Ok(())
+    }
+
+    fn create_texture(&self, handle: TextureHandle, desc: &TextureDesc) -> Result<(), RhiError> {
+        let format = vk_format(desc.format)?;
+        let image_type = vk_image_type(desc.dimension)?;
+        let samples = vk_sample_count(desc.sample_count)?;
+        let is_3d = desc.dimension == TextureDimension::D3;
+        let extent = VkExtent3D {
+            width: desc.width,
+            height: desc.height,
+            depth: if is_3d { desc.depth_or_layers } else { 1 },
         };
-        let allocate_info = VkMemoryAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        let array_layers = if is_3d { 1 } else { desc.depth_or_layers };
+        let cube_compatible =
+            desc.dimension == TextureDimension::D2 && array_layers >= 6 && array_layers % 6 == 0;
+        let usage = vk_image_usage(desc.usage);
+        let mut image_flags = 0u32;
+        if cube_compatible {
+            image_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        }
+        if !desc.format.is_depth_stencil() {
+            image_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        }
+        let create_info = VkImageCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             p_next: std::ptr::null(),
-            allocation_size: requirements.size,
-            memory_type_index,
+            flags: image_flags,
+            image_type,
+            format,
+            extent,
+            mip_levels: desc.mip_levels,
+            array_layers,
+            samples,
+            tiling: VK_IMAGE_TILING_OPTIMAL,
+            usage,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            p_queue_family_indices: std::ptr::null(),
+            initial_layout: vk_image_layout(desc.initial_state.layout),
         };
-        let mut memory: VkDeviceMemory = Default::default();
-        // SAFETY: allocate info references a live local and output is valid.
+        let mut raw_image: VkImage = Default::default();
+        // SAFETY: device is valid, create info points to a live local, and
+        // the output handle pointer is valid.
         let result = unsafe {
-            (self.allocate_memory)(
+            (self.create_image)(
                 self.raw_device,
-                &allocate_info,
+                &create_info,
                 std::ptr::null(),
-                &mut memory,
+                &mut raw_image,
             )
         };
         if result != VK_SUCCESS {
-            // SAFETY: clean up the image created above.
-            unsafe { (self.destroy_image_fn)(self.raw_device, raw_image, std::ptr::null()) };
             return Err(RhiError::BackendInitFailed(format!(
-                "vkAllocateMemory failed with VkResult {result}"
+                "vkCreateImage failed with VkResult {result}"
             )));
         }
-        // SAFETY: image and memory belong to this device and are unbound.
-        let result = unsafe { (self.bind_image_memory)(self.raw_device, raw_image, memory, 0) };
-        if result != VK_SUCCESS {
-            // SAFETY: release both freshly created objects.
-            unsafe {
-                (self.free_memory)(self.raw_device, memory, std::ptr::null());
-                (self.destroy_image_fn)(self.raw_device, raw_image, std::ptr::null());
+        let mut requirements = VkMemoryRequirements::default();
+        // SAFETY: image was just created on this device.
+        unsafe {
+            (self.get_image_memory_requirements)(self.raw_device, raw_image, &mut requirements);
+        }
+        let allocation = match self.vma_allocator() {
+            Ok(allocator) => allocator.allocate_image(
+                handle_to_ptr(raw_image) as usize as u64,
+                vma_memory_class(desc.memory),
+                false,
+            ),
+            Err(error) => {
+                // SAFETY: clean up the image created above.
+                unsafe { (self.destroy_image_fn)(self.raw_device, raw_image, std::ptr::null()) };
+                return Err(error);
             }
-            return Err(RhiError::BackendInitFailed(format!(
-                "vkBindImageMemory failed with VkResult {result}"
-            )));
-        }
+        };
+        let allocation = match allocation {
+            Ok(allocation) => allocation,
+            Err(error) => {
+                // SAFETY: clean up the image created above.
+                unsafe { (self.destroy_image_fn)(self.raw_device, raw_image, std::ptr::null()) };
+                return Err(RhiError::BackendInitFailed(format!(
+                    "VMA image allocation failed: {error}"
+                )));
+            }
+        };
+        let memory_type_index = allocation.memory_type_index;
         let mut images = self.images.lock();
         images.insert(
             handle,
             NativeImage {
                 raw: raw_image,
-                memory,
+                allocation: Some(allocation),
                 allocation_size: requirements.size,
                 memory_type_index,
                 format: desc.format,
@@ -2579,6 +3788,8 @@ impl BackendDevice for VulkanDevice {
                 height: desc.height,
                 depth_or_layers: desc.depth_or_layers,
                 owned: true,
+                owns_allocation: true,
+                explicit_allocation: None,
                 needs_initial_transition: false,
             },
         );
@@ -2591,6 +3802,14 @@ impl BackendDevice for VulkanDevice {
             .remove(&handle)
             .ok_or(RhiError::InvalidHandle("texture"))?;
         drop(images);
+        if let Some(allocation_handle) = image.explicit_allocation
+            && let Some(native) = self.allocations.lock().get_mut(&allocation_handle)
+            && image
+                .allocation
+                .is_some_and(|allocation| native.allocation.handle == allocation.handle)
+        {
+            native.bound_texture = None;
+        }
         self.destroy_native_image(&image);
         Ok(())
     }
@@ -2799,6 +4018,7 @@ impl BackendDevice for VulkanDevice {
         for list in lists.values_mut() {
             if list.pool_handle == handle {
                 list.recording = false;
+                list.referenced_buffers.clear();
             }
         }
         Ok(())
@@ -2841,6 +4061,7 @@ impl BackendDevice for VulkanDevice {
                 pool: raw_pool,
                 pool_handle: pool,
                 recording: false,
+                referenced_buffers: Vec::new(),
             },
         );
         Ok(())
@@ -2883,6 +4104,7 @@ impl BackendDevice for VulkanDevice {
             )));
         }
         list.recording = true;
+        list.referenced_buffers.clear();
         Ok(())
     }
 
@@ -3334,8 +4556,40 @@ impl BackendDevice for VulkanDevice {
         }
         let color_count = desc.color_attachments.len();
         let depth_count = usize::from(desc.depth_stencil.is_some());
+        let bindings = (0..desc.subpass_count)
+            .map(|subpass| {
+                desc.effective_subpass_bindings(subpass).ok_or_else(|| {
+                    RhiError::InvalidArgument(format!(
+                        "render pass subpass {subpass} has no attachment bindings"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let depth_resolve_spec = desc.depth_stencil.and_then(|depth| {
+            depth.resolve_format.map(|format| {
+                (
+                    format,
+                    depth.depth_resolve_mode,
+                    depth.stencil_resolve_mode,
+                    depth.format.has_stencil(),
+                )
+            })
+        });
         let mut attachments: Vec<VkAttachmentDescription> = Vec::new();
-        for color in &desc.color_attachments {
+        for (index, color) in desc.color_attachments.iter().enumerate() {
+            let mut first_layout = None;
+            let mut final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            for binding in &bindings {
+                let is_color = binding.color_attachments.contains(&(index as u32));
+                let is_input = binding.input_attachments.contains(&(index as u32));
+                if is_color {
+                    first_layout.get_or_insert(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                    final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                } else if is_input {
+                    first_layout.get_or_insert(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    final_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                }
+            }
             attachments.push(VkAttachmentDescription {
                 flags: 0,
                 format: vk_format(color.format)?,
@@ -3344,8 +4598,8 @@ impl BackendDevice for VulkanDevice {
                 store_op: vk_store_op(color.store_op),
                 stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                 stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
-                initial_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                final_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                initial_layout: first_layout.unwrap_or(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+                final_layout,
             });
         }
         if let Some(depth) = &desc.depth_stencil {
@@ -3366,6 +4620,11 @@ impl BackendDevice for VulkanDevice {
             });
         }
         for input in &desc.input_attachments {
+            let input_layout = if input.format.is_depth_stencil() {
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+            } else {
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            };
             attachments.push(VkAttachmentDescription {
                 flags: 0,
                 format: vk_format(input.format)?,
@@ -3374,49 +4633,143 @@ impl BackendDevice for VulkanDevice {
                 store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
                 stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                 stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
-                initial_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                final_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                initial_layout: input_layout,
+                final_layout: input_layout,
             });
         }
-        let color_refs: Vec<VkAttachmentReference> = (0..color_count)
-            .map(|index| VkAttachmentReference {
-                attachment: index as u32,
-                layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            })
+        let resolve_base = attachments.len();
+        let mut resolve_attachment_for_color = vec![None; color_count];
+        let resolve_color_indices: Vec<u32> = desc
+            .resolve_attachments
+            .iter()
+            .map(|resolve| resolve.color_attachment)
             .collect();
-        let input_refs: Vec<VkAttachmentReference> = (0..desc.input_attachments.len())
-            .map(|index| VkAttachmentReference {
-                attachment: (color_count + depth_count + index) as u32,
-                layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            })
-            .collect();
-        let depth_ref = desc.depth_stencil.as_ref().map(|_| VkAttachmentReference {
-            attachment: color_count as u32,
-            layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        });
-        let subpasses: Vec<VkSubpassDescription> = (0..desc.subpass_count)
-            .map(|_| VkSubpassDescription {
+        for (offset, resolve) in desc.resolve_attachments.iter().enumerate() {
+            let color_index = resolve.color_attachment as usize;
+            desc.color_attachments.get(color_index).ok_or_else(|| {
+                RhiError::InvalidArgument(format!(
+                    "resolve attachment targets color attachment {color_index}, but render pass declares {} color attachments",
+                    desc.color_attachments.len()
+                ))
+            })?;
+            resolve_attachment_for_color[color_index] = Some((resolve_base + offset) as u32);
+            attachments.push(VkAttachmentDescription {
                 flags: 0,
-                pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
-                input_attachment_count: input_refs.len() as u32,
-                p_input_attachments: if input_refs.is_empty() {
-                    std::ptr::null()
+                format: vk_format(resolve.format)?,
+                samples: vk_sample_count(1)?,
+                load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                store_op: VK_ATTACHMENT_STORE_OP_STORE,
+                stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                initial_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                final_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            });
+        }
+        let depth_resolve_attachment = if let Some((format, _, _, _)) = depth_resolve_spec {
+            let index = attachments.len() as u32;
+            attachments.push(VkAttachmentDescription {
+                flags: 0,
+                format: vk_format(format)?,
+                samples: vk_sample_count(1)?,
+                load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                store_op: VK_ATTACHMENT_STORE_OP_STORE,
+                stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                initial_layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                final_layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            });
+            Some(index)
+        } else {
+            None
+        };
+        struct SubpassRefs {
+            color_refs: Vec<VkAttachmentReference>,
+            resolve_refs: Vec<VkAttachmentReference>,
+            input_refs: Vec<VkAttachmentReference>,
+            depth_ref: Option<VkAttachmentReference>,
+            preserve_refs: Vec<u32>,
+            depth_resolve_active: bool,
+        }
+        let subpass_refs: Vec<SubpassRefs> = bindings
+            .iter()
+            .map(|binding| {
+                let color_refs = binding
+                    .color_attachments
+                    .iter()
+                    .map(|&color| VkAttachmentReference {
+                        attachment: color,
+                        layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    })
+                    .collect::<Vec<_>>();
+                let resolve_refs = if binding.resolve_attachments {
+                    let refs = binding
+                        .color_attachments
+                        .iter()
+                        .map(|&color| {
+                            match resolve_attachment_for_color
+                                .get(color as usize)
+                                .copied()
+                                .flatten()
+                            {
+                                Some(attachment) => VkAttachmentReference {
+                                    attachment,
+                                    layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                },
+                                None => VkAttachmentReference {
+                                    attachment: VK_ATTACHMENT_UNUSED,
+                                    layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                                },
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    if refs
+                        .iter()
+                        .any(|reference| reference.attachment != VK_ATTACHMENT_UNUSED)
+                    {
+                        refs
+                    } else {
+                        Vec::new()
+                    }
                 } else {
-                    input_refs.as_ptr()
-                },
-                color_attachment_count: color_refs.len() as u32,
-                p_color_attachments: if color_refs.is_empty() {
-                    std::ptr::null()
-                } else {
-                    color_refs.as_ptr()
-                },
-                p_resolve_attachments: std::ptr::null(),
-                p_depth_stencil_attachment: match &depth_ref {
-                    Some(reference) => reference as *const VkAttachmentReference,
-                    None => std::ptr::null(),
-                },
-                preserve_attachment_count: 0,
-                p_preserve_attachments: std::ptr::null(),
+                    Vec::new()
+                };
+                let input_refs = binding
+                    .input_attachments
+                    .iter()
+                    .map(|&input| {
+                        let input_index = input as usize;
+                        let is_depth_input = (depth_count != 0 && input_index == color_count)
+                            || (input_index >= color_count + depth_count
+                                && desc
+                                    .input_attachments
+                                    .get(input_index - color_count - depth_count)
+                                    .is_some_and(|attachment| {
+                                        attachment.format.is_depth_stencil()
+                                    }));
+                        VkAttachmentReference {
+                            attachment: input,
+                            layout: if is_depth_input {
+                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                            } else {
+                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                            },
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let depth_ref = binding.depth_stencil.then_some(VkAttachmentReference {
+                    attachment: color_count as u32,
+                    layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                });
+                SubpassRefs {
+                    color_refs,
+                    resolve_refs,
+                    input_refs,
+                    depth_ref,
+                    preserve_refs: binding.preserve_attachments.clone(),
+                    depth_resolve_active: depth_resolve_attachment.is_some()
+                        && binding.depth_stencil
+                        && binding.resolve_attachments,
+                }
             })
             .collect();
         let dependencies: Vec<VkSubpassDependency> = desc
@@ -3442,30 +4795,242 @@ impl BackendDevice for VulkanDevice {
                 },
             })
             .collect();
-        let create_info = VkRenderPassCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-            p_next: std::ptr::null(),
-            flags: 0,
-            attachment_count: attachments.len() as u32,
-            attachments: attachments.as_ptr(),
-            subpass_count: subpasses.len() as u32,
-            subpasses: subpasses.as_ptr(),
-            dependency_count: dependencies.len() as u32,
-            dependencies: if dependencies.is_empty() {
-                std::ptr::null()
-            } else {
-                dependencies.as_ptr()
-            },
-        };
         let mut raw_pass: VkRenderPass = Default::default();
-        // SAFETY: device is valid and the descriptor references live locals.
-        let result = unsafe {
-            (self.create_render_pass_fn)(
-                self.raw_device,
-                &create_info,
-                std::ptr::null(),
-                &mut raw_pass,
-            )
+        let result = if let Some((_, depth_mode, stencil_mode, has_stencil)) = depth_resolve_spec {
+            let Some(create_render_pass2) = self.create_render_pass2_fn else {
+                return Err(RhiError::UnsupportedFeature {
+                    feature: "Vulkan depth/stencil resolve render passes",
+                });
+            };
+            let Some(depth_attachment) = depth_resolve_attachment else {
+                return Err(RhiError::InvalidArgument(
+                    "depth resolve attachment index is missing".to_string(),
+                ));
+            };
+            let attachments2: Vec<VkAttachmentDescription2> = attachments
+                .iter()
+                .map(|attachment| VkAttachmentDescription2 {
+                    s_type: VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+                    p_next: std::ptr::null(),
+                    flags: attachment.flags,
+                    format: attachment.format,
+                    samples: attachment.samples,
+                    load_op: attachment.load_op,
+                    store_op: attachment.store_op,
+                    stencil_load_op: attachment.stencil_load_op,
+                    stencil_store_op: attachment.stencil_store_op,
+                    initial_layout: attachment.initial_layout,
+                    final_layout: attachment.final_layout,
+                })
+                .collect();
+            struct SubpassV2Refs {
+                color_refs: Vec<VkAttachmentReference2>,
+                resolve_refs: Vec<VkAttachmentReference2>,
+                input_refs: Vec<VkAttachmentReference2>,
+                depth_ref: Option<VkAttachmentReference2>,
+                preserve_refs: Vec<u32>,
+            }
+            fn map_ref(reference: &VkAttachmentReference) -> VkAttachmentReference2 {
+                VkAttachmentReference2 {
+                    s_type: VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+                    p_next: std::ptr::null(),
+                    attachment: reference.attachment,
+                    layout: reference.layout,
+                    aspect_mask: 0,
+                }
+            }
+            let subpass_v2: Vec<SubpassV2Refs> = subpass_refs
+                .iter()
+                .map(|refs| SubpassV2Refs {
+                    color_refs: refs.color_refs.iter().map(map_ref).collect(),
+                    resolve_refs: refs.resolve_refs.iter().map(map_ref).collect(),
+                    input_refs: refs.input_refs.iter().map(map_ref).collect(),
+                    depth_ref: refs.depth_ref.as_ref().map(map_ref),
+                    preserve_refs: refs.preserve_refs.clone(),
+                })
+                .collect();
+            let depth_resolve_ref = VkAttachmentReference2 {
+                s_type: VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+                p_next: std::ptr::null(),
+                attachment: depth_attachment,
+                layout: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                aspect_mask: if has_stencil {
+                    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
+                } else {
+                    VK_IMAGE_ASPECT_DEPTH_BIT
+                },
+            };
+            let mut resolve_infos: Vec<VkSubpassDescriptionDepthStencilResolve> = subpass_refs
+                .iter()
+                .map(|refs| VkSubpassDescriptionDepthStencilResolve {
+                    s_type: VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE,
+                    p_next: std::ptr::null(),
+                    depth_resolve_mode: if refs.depth_resolve_active {
+                        resolve_mode_to_vk(depth_mode)
+                    } else {
+                        VK_RESOLVE_MODE_NONE
+                    },
+                    stencil_resolve_mode: if refs.depth_resolve_active && has_stencil {
+                        resolve_mode_to_vk(stencil_mode)
+                    } else {
+                        VK_RESOLVE_MODE_NONE
+                    },
+                    p_depth_stencil_resolve_attachment: if refs.depth_resolve_active {
+                        &depth_resolve_ref
+                    } else {
+                        std::ptr::null()
+                    },
+                })
+                .collect();
+            for (index, refs) in subpass_refs.iter().enumerate() {
+                if refs.depth_resolve_active {
+                    resolve_infos[index].p_depth_stencil_resolve_attachment = &depth_resolve_ref;
+                }
+            }
+            let subpasses2: Vec<VkSubpassDescription2> = subpass_refs
+                .iter()
+                .zip(subpass_v2.iter())
+                .enumerate()
+                .map(|(index, (refs, refs2))| VkSubpassDescription2 {
+                    s_type: VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,
+                    p_next: if refs.depth_resolve_active {
+                        (&resolve_infos[index] as *const VkSubpassDescriptionDepthStencilResolve)
+                            .cast()
+                    } else {
+                        std::ptr::null()
+                    },
+                    flags: 0,
+                    pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    view_mask: 0,
+                    input_attachment_count: refs2.input_refs.len() as u32,
+                    p_input_attachments: if refs2.input_refs.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        refs2.input_refs.as_ptr()
+                    },
+                    color_attachment_count: refs2.color_refs.len() as u32,
+                    p_color_attachments: if refs2.color_refs.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        refs2.color_refs.as_ptr()
+                    },
+                    p_resolve_attachments: if refs2.resolve_refs.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        refs2.resolve_refs.as_ptr()
+                    },
+                    p_depth_stencil_attachment: match &refs2.depth_ref {
+                        Some(reference) => reference as *const VkAttachmentReference2,
+                        None => std::ptr::null(),
+                    },
+                    preserve_attachment_count: refs2.preserve_refs.len() as u32,
+                    p_preserve_attachments: if refs2.preserve_refs.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        refs2.preserve_refs.as_ptr()
+                    },
+                })
+                .collect();
+            let dependencies2: Vec<VkSubpassDependency2> = dependencies
+                .iter()
+                .map(|dependency| VkSubpassDependency2 {
+                    s_type: VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
+                    p_next: std::ptr::null(),
+                    src_subpass: dependency.src_subpass,
+                    dst_subpass: dependency.dst_subpass,
+                    src_stage_mask: dependency.src_stage_mask,
+                    dst_stage_mask: dependency.dst_stage_mask,
+                    src_access_mask: dependency.src_access_mask,
+                    dst_access_mask: dependency.dst_access_mask,
+                    dependency_flags: dependency.dependency_flags,
+                    view_offset: 0,
+                })
+                .collect();
+            let create_info = VkRenderPassCreateInfo2 {
+                s_type: VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+                p_next: std::ptr::null(),
+                flags: 0,
+                attachment_count: attachments2.len() as u32,
+                attachments: attachments2.as_ptr(),
+                subpass_count: subpasses2.len() as u32,
+                subpasses: subpasses2.as_ptr(),
+                dependency_count: dependencies2.len() as u32,
+                dependencies: if dependencies2.is_empty() {
+                    std::ptr::null()
+                } else {
+                    dependencies2.as_ptr()
+                },
+                correlated_view_mask_count: 0,
+                correlated_view_masks: std::ptr::null(),
+            };
+            // SAFETY: device is valid and the descriptor references live locals.
+            unsafe {
+                create_render_pass2(
+                    self.raw_device,
+                    &create_info,
+                    std::ptr::null(),
+                    &mut raw_pass,
+                )
+            }
+        } else {
+            let subpasses: Vec<VkSubpassDescription> = subpass_refs
+                .iter()
+                .map(|refs| VkSubpassDescription {
+                    flags: 0,
+                    pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    input_attachment_count: refs.input_refs.len() as u32,
+                    p_input_attachments: if refs.input_refs.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        refs.input_refs.as_ptr()
+                    },
+                    color_attachment_count: refs.color_refs.len() as u32,
+                    p_color_attachments: if refs.color_refs.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        refs.color_refs.as_ptr()
+                    },
+                    p_resolve_attachments: if refs.resolve_refs.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        refs.resolve_refs.as_ptr()
+                    },
+                    p_depth_stencil_attachment: match &refs.depth_ref {
+                        Some(reference) => reference as *const VkAttachmentReference,
+                        None => std::ptr::null(),
+                    },
+                    preserve_attachment_count: refs.preserve_refs.len() as u32,
+                    p_preserve_attachments: if refs.preserve_refs.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        refs.preserve_refs.as_ptr()
+                    },
+                })
+                .collect();
+            let create_info = VkRenderPassCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+                attachment_count: attachments.len() as u32,
+                attachments: attachments.as_ptr(),
+                subpass_count: subpasses.len() as u32,
+                subpasses: subpasses.as_ptr(),
+                dependency_count: dependencies.len() as u32,
+                dependencies: if dependencies.is_empty() {
+                    std::ptr::null()
+                } else {
+                    dependencies.as_ptr()
+                },
+            };
+            // SAFETY: device is valid and the descriptor references live locals.
+            unsafe {
+                (self.create_render_pass_fn)(
+                    self.raw_device,
+                    &create_info,
+                    std::ptr::null(),
+                    &mut raw_pass,
+                )
+            }
         };
         if result != VK_SUCCESS {
             return Err(RhiError::BackendInitFailed(format!(
@@ -3479,6 +5044,8 @@ impl BackendDevice for VulkanDevice {
                 raw: raw_pass,
                 color_count,
                 has_depth: depth_count != 0,
+                has_depth_resolve: depth_resolve_attachment.is_some(),
+                resolve_color_indices,
             },
         );
         Ok(())
@@ -3503,27 +5070,35 @@ impl BackendDevice for VulkanDevice {
         desc: &FramebufferDesc,
     ) -> Result<(), RhiError> {
         if desc
-            .color_attachments
+            .input_attachments
             .iter()
             .any(|attachment| attachment.resolve_view.is_some())
-            || desc
-                .depth_stencil
-                .is_some_and(|attachment| attachment.resolve_view.is_some())
-            || desc
-                .input_attachments
-                .iter()
-                .any(|attachment| attachment.resolve_view.is_some())
         {
             return Err(RhiError::UnsupportedFeature {
-                feature: "Vulkan render pass resolve attachments",
+                feature: "Vulkan input render pass resolve attachments",
             });
         }
-        let raw_pass = self
+        let (raw_pass, resolve_color_indices, has_depth_resolve) = self
             .render_passes
             .lock()
             .get(&desc.render_pass)
-            .map(|pass| pass.raw)
+            .map(|pass| {
+                (
+                    pass.raw,
+                    pass.resolve_color_indices.clone(),
+                    pass.has_depth_resolve,
+                )
+            })
             .ok_or(RhiError::InvalidHandle("render pass"))?;
+        if desc
+            .depth_stencil
+            .is_some_and(|attachment| attachment.resolve_view.is_some())
+            != has_depth_resolve
+        {
+            return Err(RhiError::InvalidArgument(
+                "framebuffer depth resolve view presence does not match render pass".to_string(),
+            ));
+        }
         let mut views: Vec<VkImageView> = Vec::new();
         {
             let all_views = self.image_views.lock();
@@ -3543,6 +5118,36 @@ impl BackendDevice for VulkanDevice {
             }
             for attachment in &desc.input_attachments {
                 push_view(attachment.view)?;
+            }
+            for color_index in &resolve_color_indices {
+                let color = desc
+                    .color_attachments
+                    .get(*color_index as usize)
+                    .ok_or_else(|| {
+                        RhiError::InvalidArgument(format!(
+                            "render pass resolve attachment references missing color attachment {color_index}"
+                        ))
+                    })?;
+                let resolve = color.resolve_view.ok_or_else(|| {
+                    RhiError::InvalidArgument(format!(
+                        "framebuffer is missing resolve view for color attachment {color_index}"
+                    ))
+                })?;
+                push_view(resolve)?;
+            }
+            if has_depth_resolve {
+                let depth = desc.depth_stencil.ok_or_else(|| {
+                    RhiError::InvalidArgument(
+                        "render pass declares a depth resolve attachment but framebuffer has no depth/stencil attachment"
+                            .to_string(),
+                    )
+                })?;
+                let resolve = depth.resolve_view.ok_or_else(|| {
+                    RhiError::InvalidArgument(
+                        "framebuffer is missing depth/stencil resolve view".to_string(),
+                    )
+                })?;
+                push_view(resolve)?;
             }
         }
         let create_info = VkFramebufferCreateInfo {
@@ -3700,6 +5305,8 @@ impl BackendDevice for VulkanDevice {
         let raw_cmd = self.command_buffer_for(list)?;
         let src_buffer = self.raw_buffer_handle(src)?;
         let dst_buffer = self.raw_buffer_handle(dst)?;
+        self.note_command_buffer_buffer(list, src);
+        self.note_command_buffer_buffer(list, dst);
         let region = VkBufferCopy {
             src_offset: offset,
             dst_offset: offset,
@@ -3722,6 +5329,7 @@ impl BackendDevice for VulkanDevice {
     ) -> Result<(), RhiError> {
         let raw_cmd = self.command_buffer_for(list)?;
         let dst_buffer = self.raw_buffer_handle(dst)?;
+        self.note_command_buffer_buffer(list, dst);
         // SAFETY: command buffer is recording and buffer is live.
         unsafe {
             (self.cmd_fill_buffer_fn)(raw_cmd, dst_buffer, offset, size, data);
@@ -3737,6 +5345,7 @@ impl BackendDevice for VulkanDevice {
     ) -> Result<(), RhiError> {
         let raw_cmd = self.command_buffer_for(list)?;
         let raw_buffer = self.raw_buffer_handle(copy.buffer)?;
+        self.note_command_buffer_buffer(list, copy.buffer);
         let (raw_image, format) = self.raw_image_handle(copy.texture.texture)?;
         let bytes_per_pixel = format.bytes_per_pixel().max(1);
         if !copy.bytes_per_row.is_multiple_of(bytes_per_pixel) {
@@ -4008,6 +5617,7 @@ impl BackendDevice for VulkanDevice {
                     src_stage_mask |= vk_pipeline_stage(buffer.sync_before);
                     dst_stage_mask |= vk_pipeline_stage(buffer.sync_after);
                     let raw_buffer = self.raw_buffer_handle(buffer.buffer)?;
+                    self.note_command_buffer_buffer(list, buffer.buffer);
                     buffer_barriers.push(VkBufferMemoryBarrier {
                         s_type: VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
                         p_next: std::ptr::null(),
@@ -4257,12 +5867,22 @@ impl BackendDevice for VulkanDevice {
         let supports_hdr = formats.contains(&TextureFormat::Rgba16Float)
             && color_spaces.iter().any(|space| space.is_hdr());
         let supports_tearing = present_modes.contains(&PresentMode::Immediate);
+        let alpha_modes = supported_alpha_modes(raw_caps.supported_composite_alpha);
+        if alpha_modes.is_empty() {
+            return Err(RhiError::BackendInitFailed(
+                "Vulkan surface reports no supported composite alpha modes".to_string(),
+            ));
+        }
+        let supported_usage =
+            texture_usage_from_vk(raw_caps.supported_usage_flags) | TextureUsage::PRESENT;
         Ok(Some(SurfaceCaps {
             width,
             height,
             formats,
             color_spaces,
             present_modes,
+            alpha_modes,
+            supported_usage,
             min_image_count,
             max_image_count,
             supports_hdr,
@@ -4286,8 +5906,9 @@ impl BackendDevice for VulkanDevice {
         self.ensure_surface_presentable(raw_surface)?;
         let raw_caps = self.query_surface_capabilities(raw_surface)?;
         self.validate_surface_format_pair(raw_surface, info.format, info.color_space)?;
+        validate_swapchain_usage(&raw_caps, info.usage)?;
         let composite_alpha =
-            choose_composite_alpha(desc.alpha_mode, raw_caps.supported_composite_alpha);
+            choose_composite_alpha(info.alpha_mode, raw_caps.supported_composite_alpha);
         let (raw_swapchain, render_finished_semaphores) =
             self.create_swapchain_objects(info, images, raw_surface, composite_alpha, None)?;
         let native = new_native_swapchain(
@@ -4338,8 +5959,9 @@ impl BackendDevice for VulkanDevice {
         self.ensure_surface_presentable(raw_surface)?;
         let raw_caps = self.query_surface_capabilities(raw_surface)?;
         self.validate_surface_format_pair(raw_surface, info.format, info.color_space)?;
+        validate_swapchain_usage(&raw_caps, info.usage)?;
         let composite_alpha =
-            choose_composite_alpha(desc.alpha_mode, raw_caps.supported_composite_alpha);
+            choose_composite_alpha(info.alpha_mode, raw_caps.supported_composite_alpha);
         self.wait_device_idle()?;
         let mut old = old;
         let (raw_swapchain, render_finished_semaphores) = self.create_swapchain_objects(
@@ -4500,6 +6122,39 @@ impl BackendDevice for VulkanDevice {
         swapchain: SwapchainHandle,
         image_index: u32,
     ) -> Result<Option<PresentResult>, RhiError> {
+        self.present_with_info(queue, swapchain, image_index, None, None)
+    }
+
+    fn present_with_info(
+        &self,
+        queue: QueueHandle,
+        swapchain: SwapchainHandle,
+        image_index: u32,
+        present_id: Option<u64>,
+        fence: Option<FenceHandle>,
+    ) -> Result<Option<PresentResult>, RhiError> {
+        if present_id.is_some() && !self.present_id_enabled {
+            return Err(RhiError::UnsupportedFeature {
+                feature: "Vulkan swapchain present id",
+            });
+        }
+        if fence.is_some() && !self.swapchain_maintenance_enabled {
+            return Err(RhiError::UnsupportedFeature {
+                feature: "Vulkan swapchain present fence",
+            });
+        }
+        let raw_present_fence = if let Some(fence_handle) = fence {
+            match self.fence_native(fence_handle)? {
+                NativeFence::Binary(raw) => Some(raw),
+                NativeFence::Timeline(_) => {
+                    return Err(RhiError::InvalidArgument(
+                        "Vulkan present fence must be a binary fence".to_string(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let raw_queue = self
             .queues
             .lock()
@@ -4556,9 +6211,33 @@ impl BackendDevice for VulkanDevice {
         let swapchains = [raw_swapchain];
         let image_indices = [image_index];
         let wait_semaphores = wait_semaphore.map(|semaphore| [semaphore]);
+        let present_id_value = present_id.unwrap_or(0);
+        let present_ids = [present_id_value];
+        let fence_values = [raw_present_fence.unwrap_or_default()];
+        let mut present_id_info = VkPresentIdKHR {
+            s_type: VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
+            p_next: std::ptr::null(),
+            swapchain_count: 1,
+            p_present_ids: present_ids.as_ptr(),
+        };
+        let mut present_fence_info = VkSwapchainPresentFenceInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR,
+            p_next: std::ptr::null(),
+            swapchain_count: 1,
+            p_fences: fence_values.as_ptr(),
+        };
+        let mut present_p_next: *const c_void = std::ptr::null();
+        if raw_present_fence.is_some() {
+            present_fence_info.p_next = present_p_next;
+            present_p_next = (&present_fence_info as *const VkSwapchainPresentFenceInfoKHR).cast();
+        }
+        if present_id.is_some() {
+            present_id_info.p_next = present_p_next;
+            present_p_next = (&present_id_info as *const VkPresentIdKHR).cast();
+        }
         let present_info = VkPresentInfoKHR {
             s_type: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-            p_next: std::ptr::null(),
+            p_next: present_p_next,
             wait_semaphore_count: wait_semaphores.as_ref().map_or(0, |_| 1),
             p_wait_semaphores: wait_semaphores
                 .as_ref()
@@ -4568,8 +6247,8 @@ impl BackendDevice for VulkanDevice {
             p_image_indices: image_indices.as_ptr(),
             p_results: std::ptr::null_mut(),
         };
-        // SAFETY: queue, swapchain, image index, and wait semaphore are valid
-        // and live.
+        // SAFETY: queue, swapchain, image index, chain structures, and wait
+        // semaphore are valid and live for the duration of the call.
         let result = unsafe { queue_present(raw_queue, &present_info) };
         match result {
             VK_SUCCESS | VK_SUBOPTIMAL_KHR | VK_ERROR_OUT_OF_DATE_KHR => {
@@ -4601,6 +6280,41 @@ impl BackendDevice for VulkanDevice {
                     "vkQueuePresentKHR failed with VkResult {other}"
                 )))
             }
+        }
+    }
+
+    fn wait_for_present(
+        &self,
+        swapchain: SwapchainHandle,
+        present_id: u64,
+        timeout_ns: u64,
+    ) -> Result<Option<PresentWaitResult>, RhiError> {
+        let wait_for_present = self
+            .wait_for_present_fn
+            .ok_or(RhiError::UnsupportedFeature {
+                feature: "Vulkan present wait",
+            })?;
+        if !self.present_wait_enabled {
+            return Err(RhiError::UnsupportedFeature {
+                feature: "Vulkan present wait",
+            });
+        }
+        let raw_swapchain = self
+            .swapchains
+            .lock()
+            .get(&swapchain)
+            .map(|swapchain| swapchain.raw)
+            .ok_or(RhiError::InvalidHandle("swapchain"))?;
+        // SAFETY: device and swapchain are live and present_id was submitted
+        // through this device's present path.
+        let result =
+            unsafe { wait_for_present(self.raw_device, raw_swapchain, present_id, timeout_ns) };
+        match result {
+            VK_SUCCESS => Ok(Some(PresentWaitResult::Signaled)),
+            VK_TIMEOUT => Ok(Some(PresentWaitResult::Timeout)),
+            other => Err(RhiError::BackendInitFailed(format!(
+                "vkWaitForPresentKHR failed with VkResult {other}"
+            ))),
         }
     }
 
@@ -4684,12 +6398,20 @@ impl BackendDevice for VulkanDevice {
         handle: BindingLayoutHandle,
         desc: &BindingLayoutDesc,
     ) -> Result<(), RhiError> {
+        if desc.bindings.iter().any(|binding| binding.partially_bound) && !self.bindless_enabled {
+            return Err(RhiError::UnsupportedFeature {
+                feature: "partially bound descriptor arrays",
+            });
+        }
         let mut set_layouts = [VkDescriptorSetLayout::default(); 4];
         for group in 0..4usize {
-            let bindings: Vec<VkDescriptorSetLayoutBinding> = desc
+            let group_bindings: Vec<&BindingDesc> = desc
                 .bindings
                 .iter()
                 .filter(|binding| binding.group as usize == group)
+                .collect();
+            let bindings: Vec<VkDescriptorSetLayoutBinding> = group_bindings
+                .iter()
                 .map(|binding| VkDescriptorSetLayoutBinding {
                     binding: binding.binding,
                     descriptor_type: vk_descriptor_type(binding.kind, binding.dynamic_offset),
@@ -4698,9 +6420,35 @@ impl BackendDevice for VulkanDevice {
                     p_immutable_samplers: std::ptr::null(),
                 })
                 .collect();
+            let binding_flags: Vec<u32> = group_bindings
+                .iter()
+                .map(|binding| {
+                    if binding.partially_bound {
+                        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let has_binding_flags = binding_flags.iter().any(|&flags| flags != 0);
+            let binding_flags_info = VkDescriptorSetLayoutBindingFlagsCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+                p_next: std::ptr::null(),
+                binding_count: binding_flags.len() as u32,
+                p_binding_flags: if has_binding_flags {
+                    binding_flags.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+            };
             let create_info = VkDescriptorSetLayoutCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                p_next: std::ptr::null(),
+                p_next: if has_binding_flags {
+                    (&binding_flags_info as *const VkDescriptorSetLayoutBindingFlagsCreateInfo)
+                        .cast()
+                } else {
+                    std::ptr::null()
+                },
                 flags: 0,
                 binding_count: bindings.len() as u32,
                 p_bindings: if bindings.is_empty() {
@@ -4918,6 +6666,7 @@ impl BackendDevice for VulkanDevice {
                 pool: raw_pool,
                 sets,
                 layout,
+                writes: Vec::new(),
             },
         );
         Ok(())
@@ -4945,163 +6694,28 @@ impl BackendDevice for VulkanDevice {
         if writes.is_empty() {
             return Ok(());
         }
-        let (sets, bindings) = {
+        let (sets, layout) = {
             let binding_set = self
                 .binding_sets
                 .lock()
                 .get(&handle)
                 .cloned()
                 .ok_or(RhiError::InvalidHandle("binding set"))?;
-            let bindings = self
-                .binding_layouts
-                .lock()
-                .get(&binding_set.layout)
-                .map(|layout| layout.bindings.clone())
-                .ok_or(RhiError::InvalidHandle("binding layout"))?;
-            (binding_set.sets, bindings)
+            (binding_set.sets, binding_set.layout)
         };
-        let mut payloads: Vec<DescriptorPayload> = Vec::with_capacity(writes.len());
-        let mut resolved_types: Vec<i32> = Vec::with_capacity(writes.len());
-        for write in writes {
-            let binding = bindings
-                .iter()
-                .find(|binding| binding.group == write.group && binding.binding == write.binding)
-                .copied()
-                .ok_or_else(|| {
-                    RhiError::InvalidArgument(format!(
-                        "binding ({}, {}) is not declared in the binding layout",
-                        write.group, write.binding
-                    ))
-                })?;
-            let descriptor_type = vk_descriptor_type(binding.kind, binding.dynamic_offset);
-            let payload = match (binding.kind, write.resource) {
-                (
-                    BindingType::UniformBuffer | BindingType::StorageBuffer,
-                    BindingResource::Buffer {
-                        buffer,
-                        offset,
-                        size,
-                    },
-                ) => {
-                    let raw = self
-                        .buffers
-                        .lock()
-                        .get(&buffer)
-                        .map(|buffer| buffer.raw)
-                        .ok_or(RhiError::InvalidHandle("buffer"))?;
-                    DescriptorPayload::Buffer(VkDescriptorBufferInfo {
-                        buffer: raw,
-                        offset,
-                        range: size,
-                    })
+        self.write_binding_set_descriptors(&sets, layout, writes)?;
+        if let Some(binding_set) = self.binding_sets.lock().get_mut(&handle) {
+            for write in writes {
+                if let Some(existing) = binding_set.writes.iter_mut().find(|existing| {
+                    existing.group == write.group
+                        && existing.binding == write.binding
+                        && existing.array_index == write.array_index
+                }) {
+                    *existing = *write;
+                } else {
+                    binding_set.writes.push(*write);
                 }
-                (
-                    BindingType::SampledTexture
-                    | BindingType::InputAttachment
-                    | BindingType::StorageTexture,
-                    BindingResource::TextureView(view),
-                ) => {
-                    let raw = self
-                        .image_views
-                        .lock()
-                        .get(&view)
-                        .map(|view| view.raw)
-                        .ok_or(RhiError::InvalidHandle("texture view"))?;
-                    let image_layout = if binding.kind == BindingType::StorageTexture {
-                        VK_IMAGE_LAYOUT_GENERAL
-                    } else {
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                    };
-                    DescriptorPayload::Image(VkDescriptorImageInfo {
-                        sampler: Default::default(),
-                        image_view: raw,
-                        image_layout,
-                    })
-                }
-                (BindingType::Sampler, BindingResource::Sampler(sampler)) => {
-                    let raw = self
-                        .samplers
-                        .lock()
-                        .get(&sampler)
-                        .map(|sampler| sampler.raw)
-                        .ok_or(RhiError::InvalidHandle("sampler"))?;
-                    DescriptorPayload::Image(VkDescriptorImageInfo {
-                        sampler: raw,
-                        image_view: Default::default(),
-                        image_layout: 0,
-                    })
-                }
-                (
-                    BindingType::CombinedImageSampler,
-                    BindingResource::CombinedImageSampler { view, sampler },
-                ) => {
-                    let raw_view = self
-                        .image_views
-                        .lock()
-                        .get(&view)
-                        .map(|view| view.raw)
-                        .ok_or(RhiError::InvalidHandle("texture view"))?;
-                    let raw_sampler = self
-                        .samplers
-                        .lock()
-                        .get(&sampler)
-                        .map(|sampler| sampler.raw)
-                        .ok_or(RhiError::InvalidHandle("sampler"))?;
-                    DescriptorPayload::Image(VkDescriptorImageInfo {
-                        sampler: raw_sampler,
-                        image_view: raw_view,
-                        image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    })
-                }
-                _ => {
-                    return Err(RhiError::InvalidArgument(format!(
-                        "binding resource does not match binding ({}, {}) type {:?}",
-                        write.group, write.binding, binding.kind
-                    )));
-                }
-            };
-            payloads.push(payload);
-            resolved_types.push(descriptor_type);
-        }
-        let mut descriptor_writes: Vec<VkWriteDescriptorSet> = Vec::with_capacity(writes.len());
-        for (index, write) in writes.iter().enumerate() {
-            if write.group >= 4 {
-                return Err(RhiError::InvalidArgument(format!(
-                    "binding group {} exceeds four physical binding groups",
-                    write.group
-                )));
             }
-            let (p_image_info, p_buffer_info) = match &payloads[index] {
-                DescriptorPayload::Image(image) => {
-                    (image as *const VkDescriptorImageInfo, std::ptr::null())
-                }
-                DescriptorPayload::Buffer(buffer) => {
-                    (std::ptr::null(), buffer as *const VkDescriptorBufferInfo)
-                }
-            };
-            descriptor_writes.push(VkWriteDescriptorSet {
-                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                p_next: std::ptr::null(),
-                dst_set: sets[write.group as usize],
-                dst_binding: write.binding,
-                dst_array_element: write.array_index,
-                descriptor_count: 1,
-                descriptor_type: resolved_types[index],
-                p_image_info,
-                p_buffer_info,
-                p_texel_buffer_view: std::ptr::null(),
-            });
-        }
-        // SAFETY: descriptor sets belong to this device, and all payload
-        // pointers reference the live `payloads` vector.
-        unsafe {
-            (self.update_descriptor_sets_fn)(
-                self.raw_device,
-                descriptor_writes.len() as u32,
-                descriptor_writes.as_ptr(),
-                0,
-                std::ptr::null(),
-            );
         }
         Ok(())
     }
@@ -5155,6 +6769,48 @@ impl BackendDevice for VulkanDevice {
         // references it.
         unsafe {
             (self.destroy_pipeline_cache_fn)(self.raw_device, cache.raw, std::ptr::null());
+        }
+        Ok(())
+    }
+
+    fn merge_pipeline_caches(
+        &self,
+        target: PipelineCacheHandle,
+        sources: &[PipelineCacheHandle],
+    ) -> Result<(), RhiError> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let raw_target = self.pipeline_cache_raw(target)?;
+        let raw_sources = {
+            let caches = self.pipeline_caches.lock();
+            sources
+                .iter()
+                .map(|handle| {
+                    caches
+                        .get(handle)
+                        .map(|cache| cache.raw)
+                        .ok_or(RhiError::InvalidHandle("pipeline cache"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let count = u32::try_from(raw_sources.len()).map_err(|_| {
+            RhiError::InvalidArgument("too many source pipeline caches to merge".to_string())
+        })?;
+        // SAFETY: target and source caches belong to this device and remain
+        // alive under the core validation lock until this call returns.
+        let result = unsafe {
+            (self.merge_pipeline_caches_fn)(
+                self.raw_device,
+                raw_target,
+                count,
+                raw_sources.as_ptr(),
+            )
+        };
+        if result != VK_SUCCESS {
+            return Err(RhiError::BackendInitFailed(format!(
+                "vkMergePipelineCaches failed with VkResult {result}"
+            )));
         }
         Ok(())
     }
@@ -5718,6 +7374,7 @@ impl BackendDevice for VulkanDevice {
     ) -> Result<(), RhiError> {
         let raw_cmd = self.command_buffer_for(list)?;
         let raw_buffer = self.raw_buffer_handle(buffer)?;
+        self.note_command_buffer_buffer(list, buffer);
         let offsets = [offset];
         // SAFETY: command buffer is recording and buffer is live.
         unsafe {
@@ -5735,6 +7392,7 @@ impl BackendDevice for VulkanDevice {
     ) -> Result<(), RhiError> {
         let raw_cmd = self.command_buffer_for(list)?;
         let raw_buffer = self.raw_buffer_handle(buffer)?;
+        self.note_command_buffer_buffer(list, buffer);
         // SAFETY: command buffer is recording and buffer is live.
         unsafe {
             (self.cmd_bind_index_buffer_fn)(raw_cmd, raw_buffer, offset, vk_index_type(format));
@@ -5841,6 +7499,7 @@ impl BackendDevice for VulkanDevice {
     ) -> Result<(), RhiError> {
         let raw_cmd = self.command_buffer_for(list)?;
         let raw_buffer = self.raw_buffer_handle(buffer)?;
+        self.note_command_buffer_buffer(list, buffer);
         let stride = if indexed { 20 } else { 16 };
         // SAFETY: command buffer is recording and argument buffer is live.
         unsafe {
@@ -5876,6 +7535,7 @@ impl BackendDevice for VulkanDevice {
     ) -> Result<(), RhiError> {
         let raw_cmd = self.command_buffer_for(list)?;
         let raw_buffer = self.raw_buffer_handle(buffer)?;
+        self.note_command_buffer_buffer(list, buffer);
         // SAFETY: command buffer is recording and argument buffer is live.
         unsafe {
             (self.cmd_dispatch_indirect_fn)(raw_cmd, raw_buffer, offset);
@@ -5892,10 +7552,18 @@ impl BackendDevice for VulkanDevice {
             QueryType::Timestamp => VK_QUERY_TYPE_TIMESTAMP,
             QueryType::Occlusion => VK_QUERY_TYPE_OCCLUSION,
             QueryType::PipelineStatistics => {
-                return Err(RhiError::UnsupportedFeature {
-                    feature: "Vulkan pipeline statistics queries",
-                });
+                if !self.has_core_feature(CORE_FEATURE_PIPELINE_STATISTICS_QUERY) {
+                    return Err(RhiError::UnsupportedFeature {
+                        feature: "Vulkan pipeline statistics queries",
+                    });
+                }
+                VK_QUERY_TYPE_PIPELINE_STATISTICS
             }
+        };
+        let pipeline_statistics = if desc.query_type == QueryType::PipelineStatistics {
+            desc.pipeline_statistics.bits()
+        } else {
+            0
         };
         let create_info = VkQueryPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -5903,7 +7571,7 @@ impl BackendDevice for VulkanDevice {
             flags: 0,
             query_type,
             query_count: desc.count,
-            pipeline_statistics: 0,
+            pipeline_statistics,
         };
         let mut raw: VkQueryPool = Default::default();
         // SAFETY: device is valid, create info is live, and output is valid.
@@ -5915,9 +7583,13 @@ impl BackendDevice for VulkanDevice {
                 "vkCreateQueryPool failed with VkResult {result}"
             )));
         }
-        self.query_pools
-            .lock()
-            .insert(handle, NativeQueryPool { raw });
+        self.query_pools.lock().insert(
+            handle,
+            NativeQueryPool {
+                raw,
+                statistic_count: desc.pipeline_statistics.count() as usize,
+            },
+        );
         Ok(())
     }
 
@@ -5992,6 +7664,67 @@ impl BackendDevice for VulkanDevice {
         for index in 0..count_usize {
             let available = data[index * 2 + 1] != 0;
             results.push(available.then_some(data[index * 2]));
+        }
+        Ok(Some(results))
+    }
+
+    fn query_pool_statistics_results(
+        &self,
+        handle: QueryPoolHandle,
+        first_query: u32,
+        count: u32,
+    ) -> Result<Option<Vec<Option<Vec<u64>>>>, RhiError> {
+        let (raw, statistic_count) = self
+            .query_pools
+            .lock()
+            .get(&handle)
+            .map(|pool| (pool.raw, pool.statistic_count))
+            .ok_or(RhiError::InvalidHandle("query pool"))?;
+        if statistic_count == 0 {
+            return Err(RhiError::InvalidArgument(
+                "query pool is not a pipeline statistics pool".to_string(),
+            ));
+        }
+        let count_usize = count as usize;
+        let values_per_query = statistic_count + 1;
+        let mut data = vec![0u32; count_usize.saturating_mul(values_per_query)];
+        let byte_len = data.len() * size_of::<u32>();
+        let stride = (values_per_query * size_of::<u32>()) as u64;
+        // SAFETY: query pool belongs to this device, output buffer is large
+        // enough for count entries (statistics values + availability each),
+        // and pipeline statistics results are 32-bit counters.
+        let result = unsafe {
+            (self.get_query_pool_results_fn)(
+                self.raw_device,
+                raw,
+                first_query,
+                count,
+                byte_len,
+                data.as_mut_ptr().cast(),
+                stride,
+                VK_QUERY_RESULT_WITH_AVAILABILITY_BIT,
+            )
+        };
+        if result != VK_SUCCESS && result != VK_NOT_READY {
+            return Err(RhiError::BackendInitFailed(format!(
+                "vkGetQueryPoolResults failed with VkResult {result}"
+            )));
+        }
+        let mut results = Vec::with_capacity(count_usize);
+        for index in 0..count_usize {
+            let base = index * values_per_query;
+            let available = data[base + statistic_count] != 0;
+            let values = if available {
+                Some(
+                    data[base..base + statistic_count]
+                        .iter()
+                        .map(|&value| u64::from(value))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            results.push(values);
         }
         Ok(Some(results))
     }
@@ -6594,7 +8327,7 @@ impl VulkanDevice {
                     handle,
                     NativeImage {
                         raw: raw_image,
-                        memory: Default::default(),
+                        allocation: None,
                         allocation_size: 0,
                         memory_type_index: u32::MAX,
                         format: info.format,
@@ -6603,6 +8336,8 @@ impl VulkanDevice {
                         height: info.height,
                         depth_or_layers: 1,
                         owned: false,
+                        owns_allocation: false,
+                        explicit_allocation: None,
                         needs_initial_transition: true,
                     },
                 );

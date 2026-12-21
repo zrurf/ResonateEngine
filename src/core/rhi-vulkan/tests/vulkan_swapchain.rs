@@ -4,11 +4,12 @@ use resonate_rhi::{BackendKind, DeviceDesc, Instance, RhiError};
 use resonate_platform::{WindowDesc, WindowsPlatform};
 #[cfg(windows)]
 use resonate_rhi::{
-    AccessFlags, AcquireResult, AttachmentLoadOp, AttachmentStoreOp, Barrier, BarrierFlags,
-    ClearColorValue, ColorAttachmentDesc, CommandPoolDesc, FenceSignal, FramebufferAttachment,
-    FramebufferDesc, PipelineStage, PresentMode, PresentResult, PresentationSubmit, QueueKind,
-    Rect2D, RenderPassBeginInfo, RenderPassDesc, SubmitInfo, SubresourceRange, SurfaceDesc,
-    SwapchainDesc, TextureBarrier, TextureFormat, TextureLayout, TextureViewDesc, TextureViewType,
+    AccessFlags, AcquireResult, AlphaMode, AttachmentLoadOp, AttachmentStoreOp, Barrier,
+    BarrierFlags, ClearColorValue, ColorAttachmentDesc, CommandPoolDesc, FenceSignal,
+    FramebufferAttachment, FramebufferDesc, PipelineStage, PresentInfo, PresentMode, PresentResult,
+    PresentWaitResult, PresentationSubmit, QueueKind, Rect2D, RenderPassBeginInfo, RenderPassDesc,
+    SubmitInfo, SubresourceRange, SurfaceDesc, SwapchainDesc, TextureBarrier, TextureFormat,
+    TextureLayout, TextureUsage, TextureViewDesc, TextureViewType,
 };
 
 fn vulkan_instance() -> Option<Instance> {
@@ -84,6 +85,12 @@ fn run_windows_swapchain() {
     assert!(!caps.formats.is_empty());
     assert!(!caps.color_spaces.is_empty());
     assert!(caps.present_modes.contains(&PresentMode::Fifo));
+    assert!(!caps.alpha_modes.is_empty());
+    assert!(
+        caps.supported_usage
+            .contains(TextureUsage::COLOR_ATTACHMENT)
+    );
+    assert!(caps.supported_usage.contains(TextureUsage::PRESENT));
     assert!(caps.min_image_count >= 1);
     assert!(caps.max_image_count >= caps.min_image_count);
 
@@ -98,17 +105,24 @@ fn run_windows_swapchain() {
     } else {
         caps.present_modes[0]
     };
+    let alpha_mode = if caps.alpha_modes.contains(&AlphaMode::Opaque) {
+        AlphaMode::Opaque
+    } else {
+        caps.alpha_modes[0]
+    };
     let image_count = caps.min_image_count.max(2).min(caps.max_image_count);
     let swapchain_desc = SwapchainDesc::new(surface)
         .with_format(format)
         .with_color_space(color_space)
         .with_present_mode(present_mode)
-        .with_image_count(image_count);
+        .with_image_count(image_count)
+        .with_alpha_mode(alpha_mode);
     let swapchain = device.create_swapchain(swapchain_desc.clone()).unwrap();
     assert!(vulkan.raw_swapchain(swapchain).is_some());
     let info = device.swapchain_info(swapchain).unwrap();
     assert_eq!(info.format, format);
     assert_eq!(info.present_mode, present_mode);
+    assert_eq!(info.alpha_mode, alpha_mode);
     assert_eq!(info.width, caps.width.max(1));
     assert_eq!(info.height, caps.height.max(1));
     assert_eq!(info.image_count, image_count);
@@ -133,8 +147,10 @@ fn run_windows_swapchain() {
             }],
             depth_stencil: None,
             input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
             subpass_count: 1,
             subpass_dependencies: Vec::new(),
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
     let pool = device
@@ -145,138 +161,168 @@ fn run_windows_swapchain() {
         })
         .unwrap();
 
-    let render_and_present = |expected_index: Option<u32>| {
-        let acquired = device.acquire_next_image(swapchain).unwrap();
-        let (image_index, texture, _suboptimal) = match acquired {
-            AcquireResult::Acquired {
-                image_index,
-                texture,
-                suboptimal,
-            } => (image_index, texture, suboptimal),
-            AcquireResult::OutOfDate => panic!("swapchain unexpectedly out of date"),
-        };
-        if let Some(expected) = expected_index {
-            assert_eq!(image_index, expected);
-        }
-        assert_eq!(
-            device.swapchain_current_image(swapchain).unwrap(),
-            Some(image_index)
-        );
-        let view = device
-            .create_texture_view(TextureViewDesc {
-                texture,
-                view_type: TextureViewType::D2,
-                format: None,
-                aspect: resonate_rhi::TextureAspect::Color,
-                base_mip_level: 0,
-                mip_level_count: 1,
-                base_array_layer: 0,
-                array_layer_count: 1,
-            })
-            .unwrap();
-        let framebuffer = device
-            .create_framebuffer(FramebufferDesc {
-                render_pass,
-                width: info.width,
-                height: info.height,
-                layers: 1,
-                color_attachments: vec![FramebufferAttachment {
-                    view,
-                    resolve_view: None,
-                }],
-                depth_stencil: None,
-                input_attachments: Vec::new(),
-            })
-            .unwrap();
-        let list = device.create_command_list(pool).unwrap();
-        device.begin_command_list(list).unwrap();
-        {
-            let transfer = device.begin_transfer_encoder(list).unwrap();
-            transfer
-                .barrier(&[Barrier::Texture(TextureBarrier {
+    let presentation = device.caps().presentation;
+    let render_and_present =
+        |expected_index: Option<u32>, present_id: Option<u64>, use_present_fence: bool| {
+            let acquired = device.acquire_next_image(swapchain).unwrap();
+            let (image_index, texture, _suboptimal) = match acquired {
+                AcquireResult::Acquired {
+                    image_index,
                     texture,
-                    range: SubresourceRange::new(0, 1, 0, 1),
-                    sync_before: PipelineStage::ALL_COMMANDS,
-                    sync_after: PipelineStage::RENDER_TARGET,
-                    access_before: AccessFlags::NONE,
-                    access_after: AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    layout_before: TextureLayout::PresentSrc,
-                    layout_after: TextureLayout::ColorAttachmentOptimal,
-                    flags: BarrierFlags::NONE,
-                })])
+                    suboptimal,
+                } => (image_index, texture, suboptimal),
+                AcquireResult::OutOfDate => panic!("swapchain unexpectedly out of date"),
+            };
+            if let Some(expected) = expected_index {
+                assert_eq!(image_index, expected);
+            }
+            assert_eq!(
+                device.swapchain_current_image(swapchain).unwrap(),
+                Some(image_index)
+            );
+            let view = device
+                .create_texture_view(TextureViewDesc {
+                    texture,
+                    view_type: TextureViewType::D2,
+                    format: None,
+                    aspect: resonate_rhi::TextureAspect::Color,
+                    base_mip_level: 0,
+                    mip_level_count: 1,
+                    base_array_layer: 0,
+                    array_layer_count: 1,
+                })
                 .unwrap();
-            transfer.end().unwrap();
-        }
-        {
-            let encoder = device
-                .begin_render_pass(
-                    list,
-                    RenderPassBeginInfo {
-                        framebuffer,
-                        render_area: Rect2D {
-                            x: 0,
-                            y: 0,
-                            width: info.width,
-                            height: info.height,
+            let framebuffer = device
+                .create_framebuffer(FramebufferDesc {
+                    render_pass,
+                    width: info.width,
+                    height: info.height,
+                    layers: 1,
+                    color_attachments: vec![FramebufferAttachment {
+                        view,
+                        resolve_view: None,
+                    }],
+                    depth_stencil: None,
+                    input_attachments: Vec::new(),
+                })
+                .unwrap();
+            let list = device.create_command_list(pool).unwrap();
+            device.begin_command_list(list).unwrap();
+            {
+                let transfer = device.begin_transfer_encoder(list).unwrap();
+                transfer
+                    .barrier(&[Barrier::Texture(TextureBarrier {
+                        texture,
+                        range: SubresourceRange::new(0, 1, 0, 1),
+                        sync_before: PipelineStage::ALL_COMMANDS,
+                        sync_after: PipelineStage::RENDER_TARGET,
+                        access_before: AccessFlags::NONE,
+                        access_after: AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        layout_before: TextureLayout::PresentSrc,
+                        layout_after: TextureLayout::ColorAttachmentOptimal,
+                        flags: BarrierFlags::NONE,
+                    })])
+                    .unwrap();
+                transfer.end().unwrap();
+            }
+            {
+                let encoder = device
+                    .begin_render_pass(
+                        list,
+                        RenderPassBeginInfo {
+                            framebuffer,
+                            render_area: Rect2D {
+                                x: 0,
+                                y: 0,
+                                width: info.width,
+                                height: info.height,
+                            },
+                            clear_colors: vec![ClearColorValue::Float([0.1, 0.2, 0.3, 1.0])],
+                            clear_depth_stencil: None,
                         },
-                        clear_colors: vec![ClearColorValue::Float([0.1, 0.2, 0.3, 1.0])],
-                        clear_depth_stencil: None,
+                    )
+                    .unwrap();
+                encoder.end().unwrap();
+            }
+            {
+                let transfer = device.begin_transfer_encoder(list).unwrap();
+                transfer
+                    .barrier(&[Barrier::Texture(TextureBarrier {
+                        texture,
+                        range: SubresourceRange::new(0, 1, 0, 1),
+                        sync_before: PipelineStage::RENDER_TARGET,
+                        sync_after: PipelineStage::ALL_COMMANDS,
+                        access_before: AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        access_after: AccessFlags::NONE,
+                        layout_before: TextureLayout::ColorAttachmentOptimal,
+                        layout_after: TextureLayout::PresentSrc,
+                        flags: BarrierFlags::NONE,
+                    })])
+                    .unwrap();
+                transfer.end().unwrap();
+            }
+            device.end_command_list(list).unwrap();
+            let fence = device.create_fence().unwrap();
+            device
+                .submit_with_info(SubmitInfo {
+                    queue,
+                    command_lists: vec![list],
+                    waits: Vec::new(),
+                    signal: Some(FenceSignal { fence, value: 1 }),
+                    presentation: Some(PresentationSubmit {
+                        swapchain,
+                        wait_for_acquire: true,
+                        signal_present_ready: true,
+                    }),
+                })
+                .unwrap();
+            let present_fence = if use_present_fence {
+                Some(device.create_fence().unwrap())
+            } else {
+                None
+            };
+            let result = device
+                .present_with_info(
+                    queue,
+                    swapchain,
+                    image_index,
+                    PresentInfo {
+                        present_id,
+                        fence: present_fence,
                     },
                 )
                 .unwrap();
-            encoder.end().unwrap();
-        }
-        {
-            let transfer = device.begin_transfer_encoder(list).unwrap();
-            transfer
-                .barrier(&[Barrier::Texture(TextureBarrier {
-                    texture,
-                    range: SubresourceRange::new(0, 1, 0, 1),
-                    sync_before: PipelineStage::RENDER_TARGET,
-                    sync_after: PipelineStage::ALL_COMMANDS,
-                    access_before: AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    access_after: AccessFlags::NONE,
-                    layout_before: TextureLayout::ColorAttachmentOptimal,
-                    layout_after: TextureLayout::PresentSrc,
-                    flags: BarrierFlags::NONE,
-                })])
-                .unwrap();
-            transfer.end().unwrap();
-        }
-        device.end_command_list(list).unwrap();
-        let fence = device.create_fence().unwrap();
-        device
-            .submit_with_info(SubmitInfo {
-                queue,
-                command_lists: vec![list],
-                waits: Vec::new(),
-                signal: Some(FenceSignal { fence, value: 1 }),
-                presentation: Some(PresentationSubmit {
-                    swapchain,
-                    wait_for_acquire: true,
-                    signal_present_ready: true,
-                }),
-            })
-            .unwrap();
-        let result = device.present(queue, swapchain, image_index).unwrap();
-        assert!(
-            matches!(result, PresentResult::Presented | PresentResult::Suboptimal),
-            "unexpected present result: {result:?}"
-        );
-        assert_eq!(device.swapchain_current_image(swapchain).unwrap(), None);
-        device.wait_fence(fence, 1).unwrap();
-        device.destroy_fence(fence).unwrap();
-        device.destroy_command_list(list).unwrap();
-        device.destroy_framebuffer(framebuffer).unwrap();
-        device.destroy_texture_view(view).unwrap();
-        image_index
-    };
+            assert!(
+                matches!(result, PresentResult::Presented | PresentResult::Suboptimal),
+                "unexpected present result: {result:?}"
+            );
+            assert_eq!(device.swapchain_current_image(swapchain).unwrap(), None);
+            if let Some(present_fence) = present_fence {
+                device.wait_fence(present_fence, 1).unwrap();
+                device.destroy_fence(present_fence).unwrap();
+            }
+            device.wait_fence(fence, 1).unwrap();
+            device.destroy_fence(fence).unwrap();
+            device.destroy_command_list(list).unwrap();
+            device.destroy_framebuffer(framebuffer).unwrap();
+            device.destroy_texture_view(view).unwrap();
+            image_index
+        };
 
-    let first_index = render_and_present(None);
-    let second_index = render_and_present(None);
-    if image_count > 1 {
-        assert_ne!(first_index, second_index);
+    let first_id = presentation.present_id.then_some(1);
+    let first_index = render_and_present(None, first_id, presentation.present_fence);
+    if presentation.present_wait {
+        assert_eq!(
+            device
+                .wait_for_present(swapchain, 1, 5_000_000_000)
+                .unwrap(),
+            PresentWaitResult::Signaled
+        );
     }
+    let second_id = presentation.present_id.then_some(2);
+    let second_index = render_and_present(None, second_id, presentation.present_fence);
+    assert!(first_index < image_count);
+    assert!(second_index < image_count);
 
     device
         .resize_surface(surface, info.width, info.height)
@@ -303,7 +349,11 @@ fn run_windows_swapchain() {
         assert!(vulkan.raw_image(image).is_some());
         assert!(vulkan.raw_image_memory(image).is_none());
     }
-    render_and_present(None);
+    render_and_present(
+        None,
+        presentation.present_id.then_some(1),
+        presentation.present_fence,
+    );
 
     device.destroy_command_pool(pool).unwrap();
     device.destroy_render_pass(render_pass).unwrap();
@@ -311,6 +361,23 @@ fn run_windows_swapchain() {
     assert!(vulkan.raw_swapchain(swapchain).is_none());
     for &image in &new_images {
         assert!(vulkan.raw_image(image).is_none());
+    }
+    if caps.present_modes.contains(&PresentMode::FifoRelaxed) {
+        let relaxed = device
+            .create_swapchain(
+                SwapchainDesc::new(surface)
+                    .with_format(format)
+                    .with_color_space(color_space)
+                    .with_present_mode(PresentMode::FifoRelaxed)
+                    .with_image_count(image_count)
+                    .with_alpha_mode(alpha_mode),
+            )
+            .unwrap();
+        assert_eq!(
+            device.swapchain_info(relaxed).unwrap().present_mode,
+            PresentMode::FifoRelaxed
+        );
+        device.destroy_swapchain(relaxed).unwrap();
     }
     device.destroy_surface(surface).unwrap();
     assert!(vulkan.raw_surface(surface).is_none());

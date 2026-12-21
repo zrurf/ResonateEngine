@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::ops::BitOr;
 
-pub use resonate_rhi::{AttachmentLoadOp, AttachmentStoreOp, QueueKind, TextureFormat};
+pub use resonate_rhi::{
+    AttachmentLoadOp, AttachmentStoreOp, DepthStencilResolveMode, QueueKind, TextureFormat,
+};
 use thiserror::Error;
 
 mod effect;
@@ -261,6 +263,8 @@ pub enum ResourceSize {
 pub struct ResolutionPlan {
     viewport: ViewportExtent,
     resources: Vec<(ResourceId, ResourceSize)>,
+    sample_counts: Vec<(ResourceId, u8)>,
+    formats: Vec<(ResourceId, TextureFormat)>,
 }
 
 impl ResolutionPlan {
@@ -270,6 +274,31 @@ impl ResolutionPlan {
 
     pub fn resources(&self) -> &[(ResourceId, ResourceSize)] {
         &self.resources
+    }
+
+    /// Resolved sample count per resource. Non-texture resources resolve to 1.
+    pub fn sample_counts(&self) -> &[(ResourceId, u8)] {
+        &self.sample_counts
+    }
+
+    pub fn resource_sample_count(&self, resource: ResourceId) -> Option<u8> {
+        self.sample_counts
+            .iter()
+            .find(|(id, _)| *id == resource)
+            .map(|(_, samples)| *samples)
+    }
+
+    /// Selected texture format per texture resource that declares at least one
+    /// candidate format.
+    pub fn formats(&self) -> &[(ResourceId, TextureFormat)] {
+        &self.formats
+    }
+
+    pub fn resource_format(&self, resource: ResourceId) -> Option<TextureFormat> {
+        self.formats
+            .iter()
+            .find(|(id, _)| *id == resource)
+            .map(|(_, format)| *format)
     }
 
     pub fn resource_size(&self, resource: ResourceId) -> Option<ResourceSize> {
@@ -542,6 +571,12 @@ pub struct GraphCompileOptions {
     pub supports_transfer_queue: bool,
     /// Maximum combined color attachment storage bits per pixel in one render pass group.
     pub color_attachment_budget_bits: u32,
+    /// Maximum number of color attachment slots a single render pass group may use.
+    pub max_color_attachments: u32,
+    /// Maximum number of subpasses a single render pass group may contain.
+    /// Backends without multi-subpass render passes use `1` so every pass gets
+    /// its own single-subpass render pass.
+    pub max_subpasses_per_render_pass: u32,
 }
 
 impl Default for GraphCompileOptions {
@@ -551,6 +586,26 @@ impl Default for GraphCompileOptions {
             supports_compute_queue: true,
             supports_transfer_queue: true,
             color_attachment_budget_bits: 128,
+            max_color_attachments: u32::MAX,
+            max_subpasses_per_render_pass: u32::MAX,
+        }
+    }
+}
+
+impl GraphCompileOptions {
+    /// Derive compile options from the frozen device capability snapshot.
+    pub fn from_device_caps(caps: &resonate_rhi::DeviceCaps) -> Self {
+        Self {
+            supports_async_compute: caps.queue_support.async_compute,
+            supports_compute_queue: caps.queue_support.compute,
+            supports_transfer_queue: caps.queue_support.transfer,
+            max_color_attachments: caps.limits.max_color_attachments.max(1),
+            max_subpasses_per_render_pass: if caps.features.render_pass_subpasses {
+                u32::MAX
+            } else {
+                1
+            },
+            ..Self::default()
         }
     }
 }
@@ -570,6 +625,14 @@ pub struct RenderPassGroup {
     pub attachments: Vec<ResourceId>,
 }
 
+#[derive(Default)]
+struct RenderPassGroupBuilder {
+    passes: Vec<PassId>,
+    attachments: BTreeMap<ResourceId, AttachmentRole>,
+    resolve_targets: BTreeSet<ResourceId>,
+    mergeable: bool,
+}
+
 /// Lowered load/store plan for one attachment of a render pass group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderPassAttachmentLowering {
@@ -580,6 +643,11 @@ pub struct RenderPassAttachmentLowering {
     pub first_pass: PassId,
     pub last_pass: PassId,
     pub read_only: bool,
+    /// Resolve target paired with this attachment when the group performs an
+    /// inline resolve.
+    pub resolve_target: Option<ResourceId>,
+    pub depth_resolve_mode: DepthStencilResolveMode,
+    pub stencil_resolve_mode: DepthStencilResolveMode,
     /// True when the transient attachment is produced and consumed only inside
     /// this group and can use memoryless/lazy attachment storage on capable backends.
     pub memoryless_candidate: bool,
@@ -593,6 +661,8 @@ pub struct RenderPassSubpassDependency {
     pub resource: ResourceId,
     pub kind: DependencyReason,
     pub region_scoped: bool,
+    pub src_role: AttachmentRole,
+    pub dst_role: AttachmentRole,
 }
 
 /// One subpass (one pass) inside a lowered render pass group.
@@ -601,6 +671,17 @@ pub struct RenderPassSubpassPlan {
     pub index: u32,
     pub pass: PassId,
     pub dependencies_before: Vec<RenderPassSubpassDependency>,
+    /// Attachments written as color by this subpass, in render pass attachment order.
+    pub color_attachments: Vec<ResourceId>,
+    /// Attachments read as input by this subpass, in render pass attachment order.
+    pub input_attachments: Vec<ResourceId>,
+    /// Depth/stencil attachment used by this subpass.
+    pub depth_stencil: Option<ResourceId>,
+    /// Resolve targets activated in this subpass, in declaration order.
+    pub resolve_attachments: Vec<ResourceId>,
+    /// Attachments used by earlier and later subpasses but not this one,
+    /// preserved across this subpass in render pass attachment order.
+    pub preserve_attachments: Vec<ResourceId>,
 }
 
 /// Backend-agnostic lowering metadata for one render pass group.
@@ -684,6 +765,8 @@ pub struct PassDesc {
     pub produces_frame_data: Vec<FrameDataId>,
     pub consumes_frame_data: Vec<FrameDataId>,
     pub side_effect: bool,
+    pub depth_resolve_mode: DepthStencilResolveMode,
+    pub stencil_resolve_mode: DepthStencilResolveMode,
     read_accesses: Vec<AccessSpec>,
     write_accesses: Vec<AccessSpec>,
 }
@@ -700,9 +783,23 @@ impl PassDesc {
             produces_frame_data: Vec::new(),
             consumes_frame_data: Vec::new(),
             side_effect: false,
+            depth_resolve_mode: DepthStencilResolveMode::SampleZero,
+            stencil_resolve_mode: DepthStencilResolveMode::SampleZero,
             read_accesses: Vec::new(),
             write_accesses: Vec::new(),
         }
+    }
+
+    /// Select the resolve modes used when this pass resolves a depth/stencil
+    /// attachment through a `ResolveSource`/`ResolveTarget` pair.
+    pub fn with_depth_resolve_modes(
+        mut self,
+        depth: DepthStencilResolveMode,
+        stencil: DepthStencilResolveMode,
+    ) -> Self {
+        self.depth_resolve_mode = depth;
+        self.stencil_resolve_mode = stencil;
+        self
     }
 
     pub fn produce_frame_data(mut self, key: impl Into<FrameDataId>) -> Self {
@@ -934,6 +1031,8 @@ pub enum GraphError {
     },
     #[error("invalid pass description: {0}")]
     InvalidPass(String),
+    #[error("invalid resolve on pass {pass:?}: {message}")]
+    InvalidResolve { pass: PassId, message: String },
     #[error("invalid access on pass {pass:?} for resource {resource:?}: {message}")]
     InvalidAccess {
         pass: PassId,
@@ -1369,9 +1468,13 @@ impl RenderGraph {
         for lowering in plan.render_pass_group_lowerings() {
             let _ = writeln!(out, "  group {}:", lowering.group_index);
             for attachment in &lowering.attachments {
+                let resolve = attachment
+                    .resolve_target
+                    .map(|target| format!(" resolve={}", self.resource_label(target)))
+                    .unwrap_or_default();
                 let _ = writeln!(
                     out,
-                    "    {} role={:?} load={:?} store={:?} passes=[{}..{}] read_only={} memoryless={}",
+                    "    {} role={:?} load={:?} store={:?} passes=[{}..{}] read_only={} memoryless={}{}",
                     self.resource_label(attachment.resource),
                     attachment.role,
                     attachment.load_op,
@@ -1379,7 +1482,8 @@ impl RenderGraph {
                     self.pass_label(attachment.first_pass),
                     self.pass_label(attachment.last_pass),
                     attachment.read_only,
-                    attachment.memoryless_candidate
+                    attachment.memoryless_candidate,
+                    resolve
                 );
             }
             for subpass in &lowering.subpasses {
@@ -1388,6 +1492,38 @@ impl RenderGraph {
                     "    subpass {} pass={}",
                     subpass.index,
                     self.pass_label(subpass.pass)
+                );
+                let color_labels: Vec<String> = subpass
+                    .color_attachments
+                    .iter()
+                    .map(|resource| self.resource_label(*resource))
+                    .collect();
+                let input_labels: Vec<String> = subpass
+                    .input_attachments
+                    .iter()
+                    .map(|resource| self.resource_label(*resource))
+                    .collect();
+                let resolve_labels: Vec<String> = subpass
+                    .resolve_attachments
+                    .iter()
+                    .map(|resource| self.resource_label(*resource))
+                    .collect();
+                let preserve_labels: Vec<String> = subpass
+                    .preserve_attachments
+                    .iter()
+                    .map(|resource| self.resource_label(*resource))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "      bindings color=[{}] input=[{}] depth={} resolve=[{}] preserve=[{}]",
+                    color_labels.join(", "),
+                    input_labels.join(", "),
+                    subpass
+                        .depth_stencil
+                        .map(|resource| self.resource_label(resource))
+                        .unwrap_or_else(|| "-".to_string()),
+                    resolve_labels.join(", "),
+                    preserve_labels.join(", ")
                 );
                 for dependency in &subpass.dependencies_before {
                     let _ = writeln!(
@@ -1573,11 +1709,18 @@ impl RenderGraph {
                 viewport.width, viewport.height
             );
             for (resource_id, size) in resolution.resources() {
+                let samples = resolution.resource_sample_count(*resource_id).unwrap_or(1);
+                let format = resolution
+                    .resource_format(*resource_id)
+                    .map(|format| format!("{format:?}"))
+                    .unwrap_or_else(|| "None".to_string());
                 let _ = writeln!(
                     out,
-                    "  {} size={}",
+                    "  {} size={} samples={} format={}",
                     self.resource_label(*resource_id),
-                    format_resource_size(*size)
+                    format_resource_size(*size),
+                    samples,
+                    format
                 );
             }
         }
@@ -1603,12 +1746,40 @@ impl RenderGraph {
     /// Scaling uses ceiling division so target resources are never undersized;
     /// relative extents preserve the base resource depth for volume textures.
     pub fn resolve(&self, viewport: ViewportExtent) -> Result<ResolutionPlan, GraphError> {
+        self.resolve_internal(viewport, None)
+    }
+
+    /// Resolve sizes, selected formats, and sample counts against frozen
+    /// device capabilities. Candidate formats and sample counts are filtered
+    /// by the access requirements of each resource.
+    pub fn resolve_with_caps(
+        &self,
+        viewport: ViewportExtent,
+        caps: &resonate_rhi::DeviceCaps,
+    ) -> Result<ResolutionPlan, GraphError> {
+        self.resolve_internal(viewport, Some(caps))
+    }
+
+    fn resolve_internal(
+        &self,
+        viewport: ViewportExtent,
+        caps: Option<&resonate_rhi::DeviceCaps>,
+    ) -> Result<ResolutionPlan, GraphError> {
         if viewport.width == 0 || viewport.height == 0 {
             return Err(GraphError::InvalidResolution(
                 "viewport width and height must be greater than zero".to_string(),
             ));
         }
+        let requirements: Vec<FormatRequirements> = if caps.is_some() {
+            (0..self.resources.len())
+                .map(|index| self.format_requirements(ResourceId(index as u32)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut sizes = Vec::with_capacity(self.resources.len());
+        let mut sample_counts = Vec::with_capacity(self.resources.len());
+        let mut formats = Vec::with_capacity(self.resources.len());
         for (index, desc) in self.resources.iter().enumerate() {
             let size = if desc.kind.is_texture() {
                 match desc.size {
@@ -1686,6 +1857,18 @@ impl RenderGraph {
                 }
             };
             sizes.push(size);
+            let (selected_format, selected_samples) = if desc.kind.is_texture() {
+                match caps {
+                    Some(caps) => select_format_and_samples(desc, requirements[index], caps)?,
+                    None => (desc.formats.first().copied(), selected_sample_count(desc)),
+                }
+            } else {
+                (None, 1)
+            };
+            sample_counts.push((ResourceId(index as u32), selected_samples));
+            if let Some(format) = selected_format {
+                formats.push((ResourceId(index as u32), format));
+            }
         }
         Ok(ResolutionPlan {
             viewport,
@@ -1694,7 +1877,26 @@ impl RenderGraph {
                 .enumerate()
                 .map(|(index, size)| (ResourceId(index as u32), size))
                 .collect(),
+            sample_counts,
+            formats,
         })
+    }
+
+    fn format_requirements(&self, resource: ResourceId) -> FormatRequirements {
+        let mut requirements = FormatRequirements::default();
+        for pass in &self.passes {
+            for (index, &candidate) in pass.reads.iter().enumerate() {
+                if candidate == resource {
+                    requirements.add_access(resolved_access(&pass.read_accesses[index]));
+                }
+            }
+            for (index, &candidate) in pass.writes.iter().enumerate() {
+                if candidate == resource {
+                    requirements.add_access(resolved_access(&pass.write_accesses[index]));
+                }
+            }
+        }
+        requirements
     }
 
     pub fn add_pass(&mut self, desc: PassDesc) -> Result<PassId, GraphError> {
@@ -1757,6 +1959,31 @@ impl RenderGraph {
             validate_declared_access(id, resolved.kind, resource, resource_desc, access, true)?;
             resolved.write_accesses[index] = AccessSpec::Explicit(access);
         }
+        for index in 0..resolved.reads.len() {
+            let resource = resolved.reads[index];
+            let Some(write_index) = resolved
+                .writes
+                .iter()
+                .position(|candidate| *candidate == resource)
+            else {
+                continue;
+            };
+            let read_role = attachment_role(resolved_access(&resolved.read_accesses[index]));
+            let write_role =
+                attachment_role(resolved_access(&resolved.write_accesses[write_index]));
+            if let (Some(read_role), Some(write_role)) = (read_role, write_role)
+                && read_role != write_role
+            {
+                return Err(GraphError::InvalidAccess {
+                    pass: id,
+                    resource,
+                    message: format!(
+                        "pass '{}' reads and writes the same resource with incompatible attachment roles {:?} and {:?}; same-pass attachment feedback loops are not supported",
+                        resolved.name, read_role, write_role
+                    ),
+                });
+            }
+        }
         let mut produced = BTreeSet::new();
         for &key in &resolved.produces_frame_data {
             if key.0 as usize >= self.frame_data.len() {
@@ -1787,9 +2014,135 @@ impl RenderGraph {
                 )));
             }
         }
+        self.validate_pass_resolve(id, &resolved)?;
         self.pass_by_name.insert(resolved.name.clone(), id);
         self.passes.push(resolved);
         Ok(id)
+    }
+
+    fn validate_pass_resolve(&self, pass_id: PassId, pass: &PassDesc) -> Result<(), GraphError> {
+        if !matches!(pass.kind, PassKind::Graphics | PassKind::Transfer) {
+            return Ok(());
+        }
+        let (sources, targets) = resolve_access_lists(pass);
+        if sources.is_empty() && targets.is_empty() {
+            return Ok(());
+        }
+        if sources.len() != targets.len() {
+            return Err(GraphError::InvalidResolve {
+                pass: pass_id,
+                message: format!(
+                    "pass '{}' declares {} ResolveSource reads and {} ResolveTarget writes; resolve requires one of each",
+                    pass.name,
+                    sources.len(),
+                    targets.len()
+                ),
+            });
+        }
+        for (index, (&source, &target)) in sources.iter().zip(targets.iter()).enumerate() {
+            if source == target {
+                return Err(GraphError::InvalidResolve {
+                    pass: pass_id,
+                    message: format!(
+                        "pass '{}' resolve pair {index} uses the same resource for source and target",
+                        pass.name
+                    ),
+                });
+            }
+            let source_desc = &self.resources[source.0 as usize];
+            let target_desc = &self.resources[target.0 as usize];
+            if !matches!(
+                source_desc.kind,
+                ResourceKind::Texture2D | ResourceKind::Texture2DArray
+            ) || !matches!(
+                target_desc.kind,
+                ResourceKind::Texture2D | ResourceKind::Texture2DArray
+            ) {
+                return Err(GraphError::InvalidResolve {
+                    pass: pass_id,
+                    message: format!(
+                        "pass '{}' resolve pair {index} requires 2D textures, found {:?} -> {:?}",
+                        pass.name, source_desc.kind, target_desc.kind
+                    ),
+                });
+            }
+            if source_desc.kind != target_desc.kind {
+                return Err(GraphError::InvalidResolve {
+                    pass: pass_id,
+                    message: format!(
+                        "pass '{}' resolve pair {index} mixes texture kinds {:?} and {:?}",
+                        pass.name, source_desc.kind, target_desc.kind
+                    ),
+                });
+            }
+            let selected_source_format = source_desc.formats.first().copied();
+            let selected_target_format = target_desc.formats.first().copied();
+            if let (Some(source_format), Some(target_format)) =
+                (selected_source_format, selected_target_format)
+                && source_format != target_format
+            {
+                return Err(GraphError::InvalidResolve {
+                    pass: pass_id,
+                    message: format!(
+                        "pass '{}' resolve pair {index} selects mismatched formats {:?} and {:?}",
+                        pass.name, source_format, target_format
+                    ),
+                });
+            }
+            let is_depth = selected_source_format.is_some_and(TextureFormat::is_depth_stencil)
+                || selected_target_format.is_some_and(TextureFormat::is_depth_stencil);
+            if selected_source_format.is_some_and(TextureFormat::is_depth_stencil)
+                != selected_target_format.is_some_and(TextureFormat::is_depth_stencil)
+            {
+                return Err(GraphError::InvalidResolve {
+                    pass: pass_id,
+                    message: format!(
+                        "pass '{}' resolve pair {index} mixes depth/stencil and color formats",
+                        pass.name
+                    ),
+                });
+            }
+            if is_depth && pass.kind != PassKind::Graphics {
+                return Err(GraphError::InvalidResolve {
+                    pass: pass_id,
+                    message: format!(
+                        "pass '{}' resolve pair {index} can only resolve depth/stencil formats in a graphics pass",
+                        pass.name
+                    ),
+                });
+            }
+            let source_samples = effective_sample_counts(source_desc);
+            let target_samples = effective_sample_counts(target_desc);
+            if source_samples.first().copied().unwrap_or(1) <= 1 {
+                return Err(GraphError::InvalidResolve {
+                    pass: pass_id,
+                    message: format!(
+                        "pass '{}' resolve source must select a multisampled format, found sample counts {:?}",
+                        pass.name, source_samples
+                    ),
+                });
+            }
+            if target_samples.first().copied().unwrap_or(1) != 1 {
+                return Err(GraphError::InvalidResolve {
+                    pass: pass_id,
+                    message: format!(
+                        "pass '{}' resolve target must select a single-sampled format, found sample counts {:?}",
+                        pass.name, target_samples
+                    ),
+                });
+            }
+        }
+        let source_set: BTreeSet<ResourceId> = sources.iter().copied().collect();
+        if targets.iter().any(|target| source_set.contains(target)) {
+            return Err(GraphError::InvalidResolve {
+                pass: pass_id,
+                message: format!(
+                    "pass '{}' uses one resource as both resolve source and target",
+                    pass.name
+                ),
+            });
+        }
+        Ok(())
     }
 
     pub fn pass(&self, id: PassId) -> Option<&PassDesc> {
@@ -2068,7 +2421,9 @@ impl RenderGraph {
                     let deferred = std::mem::take(&mut deferred_readers[slot]);
                     for reader in deferred {
                         if reader == pass_id {
-                            if self.resources[slot].lifetime == ResourceLifetime::Transient {
+                            if self.resources[slot].lifetime == ResourceLifetime::Transient
+                                && !pass.writes.contains(&resource)
+                            {
                                 unresolved_reads.push((reader, resource));
                             }
                             continue;
@@ -2219,7 +2574,23 @@ impl RenderGraph {
         let render_pass_groups =
             self.plan_render_pass_groups(&ordered, &queue_of, &barriers, &dependencies, options);
         let render_pass_group_lowerings =
-            self.lower_render_pass_groups(&ordered, &render_pass_groups, &accesses, &usages);
+            self.lower_render_pass_groups(&ordered, &render_pass_groups, &accesses, &usages)?;
+        for &resource in &resources {
+            if self.resources[resource.0 as usize]
+                .flags
+                .contains(ResourceFlags::MEMORYLESS)
+                && !render_pass_group_lowerings.iter().any(|lowering| {
+                    lowering.attachments.iter().any(|attachment| {
+                        attachment.resource == resource && attachment.memoryless_candidate
+                    })
+                })
+            {
+                return Err(GraphError::InvalidContract {
+                    resource,
+                    message: "MEMORYLESS resource must be produced and consumed inside one render pass group without load/store or external retention".to_string(),
+                });
+            }
+        }
         let queue_submissions =
             self.lower_queue_submissions(&ordered, &render_pass_groups, &queue_of, &queue_syncs);
         let (alias_slots, alias_barriers) = self.plan_aliases(&lifetimes, &accesses, &queue_of);
@@ -2376,50 +2747,78 @@ impl RenderGraph {
         options: GraphCompileOptions,
     ) -> Vec<RenderPassGroup> {
         let mut raw_groups: Vec<(Vec<PassId>, BTreeMap<ResourceId, AttachmentRole>)> = Vec::new();
-        let mut current: Option<(Vec<PassId>, BTreeMap<ResourceId, AttachmentRole>, bool)> = None;
+        let mut current: Option<RenderPassGroupBuilder> = None;
         for &pass_id in ordered {
             let pass = &self.passes[pass_id.0 as usize];
             if pass.kind != PassKind::Graphics
                 || queue_of.get(&pass_id).copied() != Some(QueueKind::Graphics)
             {
-                if let Some((passes, attachments, _)) = current.take() {
-                    raw_groups.push((passes, attachments));
+                if let Some(builder) = current.take() {
+                    raw_groups.push((builder.passes, builder.attachments));
                 }
                 continue;
             }
             let attachments = self.pass_attachment_map(pass);
+            let resolve_targets = self.pass_resolve_targets(pass);
             let mergeable = pass.merge_policy == PassMergePolicy::Allow
                 && attachments.as_ref().is_some_and(|map| {
-                    !map.is_empty() && !pass_blocks_render_pass_merge(pass, map)
+                    !map.is_empty()
+                        && !pass_blocks_render_pass_merge(pass, map)
+                        && map
+                            .keys()
+                            .all(|resource| !resolve_targets.contains(resource))
                 });
-            if let Some((passes, group_attachments, group_mergeable)) = current.take() {
-                if group_mergeable && mergeable {
+            if let Some(builder) = current.take() {
+                if builder.mergeable
+                    && mergeable
+                    && u32::try_from(builder.passes.len())
+                        .is_ok_and(|count| count < options.max_subpasses_per_render_pass)
+                {
                     let candidate = attachments
                         .as_ref()
                         .expect("mergeable pass has an attachment map");
                     if let Some(union) =
-                        self.merge_attachment_maps(&group_attachments, candidate, options)
+                        self.merge_attachment_maps(&builder.attachments, candidate, options)
+                        && builder
+                            .resolve_targets
+                            .iter()
+                            .all(|resource| !union.contains_key(resource))
+                        && resolve_targets
+                            .iter()
+                            .all(|resource| !union.contains_key(resource))
+                        && builder.resolve_targets.is_disjoint(&resolve_targets)
                         && self.can_merge_render_pass(
                             pass_id,
-                            &passes,
+                            &builder.passes,
                             &union,
                             candidate,
                             barriers,
                             dependencies,
                         )
                     {
-                        let mut merged_passes = passes;
-                        merged_passes.push(pass_id);
-                        current = Some((merged_passes, union, true));
+                        let mut merged = RenderPassGroupBuilder {
+                            passes: builder.passes,
+                            attachments: union,
+                            resolve_targets: builder.resolve_targets,
+                            mergeable: true,
+                        };
+                        merged.passes.push(pass_id);
+                        merged.resolve_targets.extend(resolve_targets);
+                        current = Some(merged);
                         continue;
                     }
                 }
-                raw_groups.push((passes, group_attachments));
+                raw_groups.push((builder.passes, builder.attachments));
             }
-            current = Some((vec![pass_id], attachments.unwrap_or_default(), mergeable));
+            current = Some(RenderPassGroupBuilder {
+                passes: vec![pass_id],
+                attachments: attachments.unwrap_or_default(),
+                resolve_targets,
+                mergeable,
+            });
         }
-        if let Some((passes, attachments, _)) = current.take() {
-            raw_groups.push((passes, attachments));
+        if let Some(builder) = current.take() {
+            raw_groups.push((builder.passes, builder.attachments));
         }
         raw_groups
             .into_iter()
@@ -2546,41 +2945,132 @@ impl RenderGraph {
         groups: &[RenderPassGroup],
         accesses: &[PassAccess],
         usages: &[ResourceUsage],
-    ) -> Vec<RenderPassGroupLowering> {
+    ) -> Result<Vec<RenderPassGroupLowering>, GraphError> {
+        #[derive(Clone, Copy)]
+        struct ResolveBinding {
+            target: ResourceId,
+            depth_mode: DepthStencilResolveMode,
+            stencil_mode: DepthStencilResolveMode,
+        }
         let pass_index: BTreeMap<PassId, usize> = ordered
             .iter()
             .enumerate()
             .map(|(index, pass)| (*pass, index))
             .collect();
-        groups
-            .iter()
-            .map(|group| RenderPassGroupLowering {
-                group_index: group.index,
-                attachments: group
-                    .attachments
+        let mut lowerings = Vec::with_capacity(groups.len());
+        for group in groups {
+            let mut resolves: BTreeMap<ResourceId, ResolveBinding> = BTreeMap::new();
+            let mut resolve_targets: BTreeSet<ResourceId> = BTreeSet::new();
+            for &pass_id in &group.passes {
+                let pass = &self.passes[pass_id.0 as usize];
+                let (sources, targets) = resolve_access_lists(pass);
+                for (&source, &target) in sources.iter().zip(targets.iter()) {
+                    let binding = ResolveBinding {
+                        target,
+                        depth_mode: pass.depth_resolve_mode,
+                        stencil_mode: pass.stencil_resolve_mode,
+                    };
+                    if let Some(existing) = resolves.insert(source, binding) {
+                        if existing.target != target {
+                            return Err(GraphError::InvalidResolve {
+                                pass: pass_id,
+                                message: format!(
+                                    "resource {source:?} resolves to both {:?} and {target:?} in one render pass group",
+                                    existing.target
+                                ),
+                            });
+                        }
+                        if existing.depth_mode != binding.depth_mode
+                            || existing.stencil_mode != binding.stencil_mode
+                        {
+                            return Err(GraphError::InvalidResolve {
+                                pass: pass_id,
+                                message: format!(
+                                    "resource {source:?} resolves to {target:?} with conflicting depth resolve modes in one render pass group"
+                                ),
+                            });
+                        }
+                    }
+                    if !resolve_targets.insert(target) {
+                        return Err(GraphError::InvalidResolve {
+                            pass: pass_id,
+                            message: format!(
+                                "resolve target {target:?} is written by more than one resolve in one render pass group"
+                            ),
+                        });
+                    }
+                }
+            }
+            let mut attachments = Vec::with_capacity(group.attachments.len());
+            for &resource in &group.attachments {
+                if resolve_targets.contains(&resource) {
+                    return Err(GraphError::InvalidResolve {
+                        pass: group.passes[0],
+                        message: format!(
+                            "resource {resource:?} is both a resolve target and a standalone attachment in one render pass group"
+                        ),
+                    });
+                }
+                if let Some(lowering) = self.lower_render_pass_attachment(
+                    resource,
+                    group,
+                    &pass_index,
+                    accesses,
+                    usages,
+                    resolves
+                        .get(&resource)
+                        .map(|binding| (binding.target, binding.depth_mode, binding.stencil_mode)),
+                ) {
+                    attachments.push(lowering);
+                }
+            }
+            if let Some(source) = resolves.keys().find(|source| {
+                !attachments
                     .iter()
-                    .filter_map(|&resource| {
-                        self.lower_render_pass_attachment(
-                            resource,
-                            group,
-                            &pass_index,
-                            accesses,
-                            usages,
-                        )
-                    })
-                    .collect(),
-                subpasses: self.lower_render_pass_subpasses(group, accesses),
-            })
-            .collect()
+                    .any(|lowering| lowering.resource == **source)
+            }) {
+                return Err(GraphError::InvalidResolve {
+                    pass: group.passes[0],
+                    message: format!(
+                        "resolve source {source:?} is not an attachment of its render pass group"
+                    ),
+                });
+            }
+            let depth_count = attachments
+                .iter()
+                .filter(|attachment| attachment.role == AttachmentRole::DepthStencil)
+                .count();
+            if depth_count > 1 {
+                return Err(GraphError::InvalidPass(format!(
+                    "render pass group {} declares {depth_count} depth/stencil attachments; at most one is supported",
+                    group.index
+                )));
+            }
+            lowerings.push(RenderPassGroupLowering {
+                group_index: group.index,
+                subpasses: self.lower_render_pass_subpasses(group, accesses, &attachments),
+                attachments,
+            });
+        }
+        Ok(lowerings)
     }
 
     fn lower_render_pass_subpasses(
         &self,
         group: &RenderPassGroup,
         accesses: &[PassAccess],
+        attachments: &[RenderPassAttachmentLowering],
     ) -> Vec<RenderPassSubpassPlan> {
+        let pass_positions: BTreeMap<PassId, usize> = group
+            .passes
+            .iter()
+            .enumerate()
+            .map(|(position, pass)| (*pass, position))
+            .collect();
         let mut last_writer: BTreeMap<ResourceId, u32> = BTreeMap::new();
         let mut last_readers: BTreeMap<ResourceId, Vec<u32>> = BTreeMap::new();
+        let mut subpass_roles: Vec<BTreeMap<ResourceId, AttachmentRole>> =
+            Vec::with_capacity(group.passes.len());
         let mut plans = Vec::with_capacity(group.passes.len());
         for (index, &pass_id) in group.passes.iter().enumerate() {
             let subpass = index as u32;
@@ -2588,9 +3078,20 @@ impl RenderGraph {
                 .iter()
                 .filter(|access| access.pass == pass_id)
                 .collect();
+            let mut roles: BTreeMap<ResourceId, AttachmentRole> = BTreeMap::new();
+            for access in &pass_accesses {
+                if matches!(access.access, ResourceAccess::ResolveTarget) {
+                    continue;
+                }
+                if let Some(role) = attachment_role(access.access) {
+                    roles.entry(access.resource).or_insert(role);
+                }
+            }
             let write_resources: BTreeSet<ResourceId> = pass_accesses
                 .iter()
-                .filter(|access| access.is_write)
+                .filter(|access| {
+                    access.is_write && !matches!(access.access, ResourceAccess::ResolveTarget)
+                })
                 .map(|access| access.resource)
                 .collect();
             let mut dependencies: BTreeSet<(u32, ResourceId, DependencyReason)> = BTreeSet::new();
@@ -2627,6 +3128,16 @@ impl RenderGraph {
                     }
                 }
             }
+            let role_at = |from: u32, resource: ResourceId| -> AttachmentRole {
+                if from == subpass {
+                    roles.get(&resource).copied()
+                } else {
+                    subpass_roles
+                        .get(from as usize)
+                        .and_then(|map| map.get(&resource).copied())
+                }
+                .unwrap_or(AttachmentRole::Color)
+            };
             let dependencies_before = dependencies
                 .into_iter()
                 .map(
@@ -2636,6 +3147,8 @@ impl RenderGraph {
                         resource,
                         kind,
                         region_scoped: true,
+                        src_role: role_at(from_subpass, resource),
+                        dst_role: role_at(subpass, resource),
                     },
                 )
                 .collect();
@@ -2651,10 +3164,55 @@ impl RenderGraph {
                     }
                 }
             }
+            let color_attachments = attachments
+                .iter()
+                .filter(|attachment| {
+                    roles.get(&attachment.resource) == Some(&AttachmentRole::Color)
+                })
+                .map(|attachment| attachment.resource)
+                .collect();
+            let input_attachments = attachments
+                .iter()
+                .filter(|attachment| {
+                    roles.get(&attachment.resource) == Some(&AttachmentRole::Input)
+                })
+                .map(|attachment| attachment.resource)
+                .collect();
+            let depth_stencil = attachments
+                .iter()
+                .find(|attachment| {
+                    roles.get(&attachment.resource) == Some(&AttachmentRole::DepthStencil)
+                })
+                .map(|attachment| attachment.resource);
+            let resolve_attachments = resolve_access_lists(&self.passes[pass_id.0 as usize]).1;
+            let preserve_attachments = attachments
+                .iter()
+                .filter(|attachment| {
+                    if roles.contains_key(&attachment.resource) {
+                        return false;
+                    }
+                    let first = pass_positions
+                        .get(&attachment.first_pass)
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    let last = pass_positions
+                        .get(&attachment.last_pass)
+                        .copied()
+                        .unwrap_or(0);
+                    first < index && index < last
+                })
+                .map(|attachment| attachment.resource)
+                .collect();
+            subpass_roles.push(roles);
             plans.push(RenderPassSubpassPlan {
                 index: subpass,
                 pass: pass_id,
                 dependencies_before,
+                color_attachments,
+                input_attachments,
+                depth_stencil,
+                resolve_attachments,
+                preserve_attachments,
             });
         }
         plans
@@ -2667,8 +3225,11 @@ impl RenderGraph {
         pass_index: &BTreeMap<PassId, usize>,
         accesses: &[PassAccess],
         usages: &[ResourceUsage],
+        resolve: Option<(ResourceId, DepthStencilResolveMode, DepthStencilResolveMode)>,
     ) -> Option<RenderPassAttachmentLowering> {
-        let mut role = None;
+        let mut has_color = false;
+        let mut has_depth = false;
+        let mut has_input = false;
         let mut first_pass = None;
         let mut last_pass = None;
         let mut first_access = None;
@@ -2690,8 +3251,10 @@ impl RenderGraph {
                 let Some(access_role) = attachment_role(access) else {
                     continue;
                 };
-                if role.is_none() {
-                    role = Some(access_role);
+                match access_role {
+                    AttachmentRole::Color => has_color = true,
+                    AttachmentRole::DepthStencil => has_depth = true,
+                    AttachmentRole::Input => has_input = true,
                 }
                 first_pass.get_or_insert(pass_id);
                 last_pass = Some(pass_id);
@@ -2703,7 +3266,15 @@ impl RenderGraph {
                 }
             }
         }
-        let role = role?;
+        let role = if has_color {
+            AttachmentRole::Color
+        } else if has_depth {
+            AttachmentRole::DepthStencil
+        } else if has_input {
+            AttachmentRole::Input
+        } else {
+            return None;
+        };
         let first_pass = first_pass?;
         let last_pass = last_pass?;
         let usage = usages.iter().find(|usage| usage.resource == resource);
@@ -2739,13 +3310,21 @@ impl RenderGraph {
         let all_attachment_accesses = accesses
             .iter()
             .filter(|access| access.resource == resource)
-            .all(|access| attachment_role(access.access).is_some());
+            .all(|access| is_attachment_or_resolve_access(access.access));
         let memoryless_candidate = lifetime == ResourceLifetime::Transient
             && !is_output
             && load_op != AttachmentLoadOp::Load
             && store_op == AttachmentStoreOp::DontCare
             && all_accesses_within_group
             && all_attachment_accesses;
+        let (resolve_target, depth_resolve_mode, stencil_resolve_mode) = match resolve {
+            Some((target, depth_mode, stencil_mode)) => (Some(target), depth_mode, stencil_mode),
+            None => (
+                None,
+                DepthStencilResolveMode::SampleZero,
+                DepthStencilResolveMode::SampleZero,
+            ),
+        };
         Some(RenderPassAttachmentLowering {
             resource,
             role,
@@ -2754,8 +3333,15 @@ impl RenderGraph {
             first_pass,
             last_pass,
             read_only: !any_write,
+            resolve_target,
+            depth_resolve_mode,
+            stencil_resolve_mode,
             memoryless_candidate,
         })
+    }
+
+    fn pass_resolve_targets(&self, pass: &PassDesc) -> BTreeSet<ResourceId> {
+        resolve_access_lists(pass).1.into_iter().collect()
     }
 
     fn pass_attachment_map(&self, pass: &PassDesc) -> Option<BTreeMap<ResourceId, AttachmentRole>> {
@@ -2769,6 +3355,9 @@ impl RenderGraph {
                 (*resource, resolved_access(&pass.write_accesses[index]))
             }));
         for (resource, access) in entries {
+            if matches!(access, ResourceAccess::ResolveTarget) {
+                continue;
+            }
             let Some(role) = attachment_role(access) else {
                 continue;
             };
@@ -2791,29 +3380,44 @@ impl RenderGraph {
     ) -> Option<BTreeMap<ResourceId, AttachmentRole>> {
         let mut union = group.clone();
         for (&resource, &role) in candidate {
-            if let Some(&existing) = union.get(&resource)
-                && existing != role
-            {
-                return None;
+            if let Some(&existing) = union.get(&resource) {
+                match (existing, role) {
+                    (AttachmentRole::Color, AttachmentRole::Input)
+                    | (AttachmentRole::DepthStencil, AttachmentRole::Input) => {
+                        // A color or depth/stencil attachment may be read as an
+                        // input attachment in a later subpass while keeping its
+                        // physical attachment slot.
+                        continue;
+                    }
+                    _ if existing == role => {}
+                    _ => return None,
+                }
             }
             union.insert(resource, role);
         }
-        let mut common_samples: Option<Vec<u8>> = None;
+        let mut selected_samples: Option<u8> = None;
         let mut color_budget = 0u32;
+        let mut color_attachments = 0u32;
+        let mut depth_attachments = 0u32;
         for (&resource, &role) in &union {
             let desc = &self.resources[resource.0 as usize];
-            let samples = effective_sample_counts(desc);
-            common_samples = Some(match common_samples {
-                None => samples,
-                Some(current) => current
-                    .into_iter()
-                    .filter(|sample| samples.contains(sample))
-                    .collect(),
-            });
-            if common_samples.as_ref().is_some_and(Vec::is_empty) {
-                return None;
+            let samples = selected_sample_count(desc);
+            match selected_samples {
+                None => selected_samples = Some(samples),
+                Some(existing) if existing != samples => return None,
+                Some(_) => {}
+            }
+            if role == AttachmentRole::DepthStencil {
+                depth_attachments = depth_attachments.saturating_add(1);
+                if depth_attachments > 1 {
+                    return None;
+                }
             }
             if role == AttachmentRole::Color {
+                color_attachments = color_attachments.saturating_add(1);
+                if color_attachments > options.max_color_attachments {
+                    return None;
+                }
                 let bits = desc
                     .formats
                     .iter()
@@ -2841,17 +3445,29 @@ impl RenderGraph {
         let pass = &self.passes[pass_id.0 as usize];
         for (index, resource) in pass.reads.iter().enumerate() {
             if attachments.contains_key(resource)
-                && attachment_role(resolved_access(&pass.read_accesses[index])).is_none()
+                && !is_attachment_or_resolve_access(resolved_access(&pass.read_accesses[index]))
             {
                 return false;
             }
         }
         for (index, resource) in pass.writes.iter().enumerate() {
             if attachments.contains_key(resource)
-                && attachment_role(resolved_access(&pass.write_accesses[index])).is_none()
+                && !is_attachment_or_resolve_access(resolved_access(&pass.write_accesses[index]))
             {
                 return false;
             }
+        }
+        // A resource that becomes an attachment in the merged group must keep
+        // the same attachment role in every subpass. Reject groups where an
+        // earlier subpass accesses a newly added attachment through a
+        // non-attachment path (for example sampling it).
+        for &group_pass in group_passes {
+            if !self.pass_accesses_match_attachment_roles(group_pass, attachments) {
+                return false;
+            }
+        }
+        if !self.pass_accesses_match_attachment_roles(pass_id, attachments) {
+            return false;
         }
         for barrier in barriers
             .iter()
@@ -2873,6 +3489,50 @@ impl RenderGraph {
             };
             if !attachments.contains_key(&resource) || !candidate.contains_key(&resource) {
                 return false;
+            }
+        }
+        true
+    }
+
+    fn pass_accesses_match_attachment_roles(
+        &self,
+        pass_id: PassId,
+        attachments: &BTreeMap<ResourceId, AttachmentRole>,
+    ) -> bool {
+        let pass = &self.passes[pass_id.0 as usize];
+        let entries = pass
+            .reads
+            .iter()
+            .enumerate()
+            .map(|(index, resource)| (*resource, resolved_access(&pass.read_accesses[index])))
+            .chain(pass.writes.iter().enumerate().map(|(index, resource)| {
+                (*resource, resolved_access(&pass.write_accesses[index]))
+            }));
+        for (resource, access) in entries {
+            if let Some(&role) = attachments.get(&resource) {
+                if matches!(
+                    access,
+                    ResourceAccess::ResolveSource | ResourceAccess::ResolveTarget
+                ) {
+                    if matches!(role, AttachmentRole::Input) {
+                        return false;
+                    }
+                    continue;
+                }
+                let Some(actual) = attachment_role(access) else {
+                    return false;
+                };
+                let compatible = matches!(
+                    (role, actual),
+                    (AttachmentRole::Color, AttachmentRole::Color)
+                        | (AttachmentRole::Color, AttachmentRole::Input)
+                        | (AttachmentRole::Input, AttachmentRole::Input)
+                        | (AttachmentRole::DepthStencil, AttachmentRole::DepthStencil)
+                        | (AttachmentRole::DepthStencil, AttachmentRole::Input)
+                );
+                if !compatible {
+                    return false;
+                }
             }
         }
         true
@@ -3106,7 +3766,7 @@ impl RenderGraph {
                     ),
                 };
                 let is_write = is_write || access.writes();
-                let target_state = access.state();
+                let target_state = state_for_pass_access(pass.kind, access);
                 let track = &mut tracks[resource.0 as usize];
                 let needs_barrier = if track.has_previous {
                     target_state != track.state || is_write || track.was_write
@@ -3259,15 +3919,49 @@ pub enum AttachmentRole {
 
 fn attachment_role(access: ResourceAccess) -> Option<AttachmentRole> {
     match access {
-        ResourceAccess::ColorAttachmentWrite { .. }
-        | ResourceAccess::ResolveSource
-        | ResourceAccess::ResolveTarget => Some(AttachmentRole::Color),
+        ResourceAccess::ColorAttachmentWrite { .. } => Some(AttachmentRole::Color),
         ResourceAccess::DepthStencilAttachmentWrite { .. } | ResourceAccess::DepthStencilRead => {
             Some(AttachmentRole::DepthStencil)
         }
         ResourceAccess::InputAttachmentRead => Some(AttachmentRole::Input),
         _ => None,
     }
+}
+
+fn is_attachment_or_resolve_access(access: ResourceAccess) -> bool {
+    attachment_role(access).is_some()
+        || matches!(
+            access,
+            ResourceAccess::ResolveSource | ResourceAccess::ResolveTarget
+        )
+}
+
+fn resolve_access_lists(pass: &PassDesc) -> (Vec<ResourceId>, Vec<ResourceId>) {
+    let sources = pass
+        .reads
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            matches!(
+                resolved_access(&pass.read_accesses[*index]),
+                ResourceAccess::ResolveSource
+            )
+        })
+        .map(|(_, &resource)| resource)
+        .collect();
+    let targets = pass
+        .writes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            matches!(
+                resolved_access(&pass.write_accesses[*index]),
+                ResourceAccess::ResolveTarget
+            )
+        })
+        .map(|(_, &resource)| resource)
+        .collect();
+    (sources, targets)
 }
 
 fn pass_blocks_render_pass_merge(
@@ -3294,7 +3988,7 @@ fn pass_blocks_render_pass_merge(
         {
             return true;
         }
-        if attachments.contains_key(&resource) && attachment_role(access).is_none() {
+        if attachments.contains_key(&resource) && !is_attachment_or_resolve_access(access) {
             return true;
         }
     }
@@ -3334,6 +4028,10 @@ fn effective_sample_counts(desc: &ResourceDesc) -> Vec<u8> {
     } else {
         desc.sample_counts.clone()
     }
+}
+
+fn selected_sample_count(desc: &ResourceDesc) -> u8 {
+    desc.sample_counts.first().copied().unwrap_or(1)
 }
 
 fn compatible_slot_contract(
@@ -3399,6 +4097,17 @@ fn resolved_access(spec: &AccessSpec) -> ResourceAccess {
         AccessSpec::Default => {
             unreachable!("pass access defaults are resolved when the pass is added")
         }
+    }
+}
+
+fn state_for_pass_access(pass_kind: PassKind, access: ResourceAccess) -> ResourceState {
+    match (pass_kind, access) {
+        // A transfer-pass resolve consumes/produces the same layouts as
+        // `vkCmdResolveImage` / transfer copies; graphics resolve is an inline
+        // attachment operation and keeps color-attachment layouts.
+        (PassKind::Transfer, ResourceAccess::ResolveSource) => ResourceState::CopySource,
+        (PassKind::Transfer, ResourceAccess::ResolveTarget) => ResourceState::CopyTarget,
+        _ => access.state(),
     }
 }
 
@@ -3530,22 +4239,22 @@ fn validate_declared_access(
                 "texture resource cannot use buffer access {access:?}"
             )));
         }
+        let selected_format = desc.formats.first().copied();
         if matches!(access, ResourceAccess::ColorAttachmentWrite { .. })
-            && !desc.formats.is_empty()
-            && desc.formats.iter().all(|format| format.is_depth_stencil())
+            && selected_format.is_some_and(TextureFormat::is_depth_stencil)
         {
-            return Err(invalid(
-                "color attachment access requires a color format in the format list".to_string(),
-            ));
+            return Err(invalid(format!(
+                "access {access:?} requires the selected texture format to be a color format"
+            )));
         }
-        if matches!(access, ResourceAccess::DepthStencilAttachmentWrite { .. })
-            && !desc.formats.is_empty()
-            && desc.formats.iter().all(|format| !format.is_depth_stencil())
+        if matches!(
+            access,
+            ResourceAccess::DepthStencilAttachmentWrite { .. } | ResourceAccess::DepthStencilRead
+        ) && selected_format.is_some_and(|format| !format.is_depth_stencil())
         {
-            return Err(invalid(
-                "depth/stencil attachment access requires a depth format in the format list"
-                    .to_string(),
-            ));
+            return Err(invalid(format!(
+                "access {access:?} requires the selected texture format to be a depth/stencil format"
+            )));
         }
     } else if desc.kind.is_buffer() {
         if matches!(
@@ -3629,4 +4338,105 @@ fn topological_order(
         return Err(GraphError::DependencyCycle(remaining));
     }
     Ok(order)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FormatRequirements {
+    sampled: bool,
+    storage: bool,
+    color: bool,
+    depth: bool,
+    input: bool,
+    resolve_source: bool,
+    resolve_target: bool,
+    transfer_src: bool,
+    transfer_dst: bool,
+}
+
+impl FormatRequirements {
+    fn add_access(&mut self, access: ResourceAccess) {
+        match access {
+            ResourceAccess::SampledRead => self.sampled = true,
+            ResourceAccess::DepthStencilRead => {
+                self.sampled = true;
+                self.depth = true;
+            }
+            ResourceAccess::InputAttachmentRead => {
+                self.input = true;
+            }
+            ResourceAccess::StorageRead
+            | ResourceAccess::StorageWrite
+            | ResourceAccess::StorageReadWrite => self.storage = true,
+            ResourceAccess::ColorAttachmentWrite { .. } => self.color = true,
+            ResourceAccess::DepthStencilAttachmentWrite { .. } => self.depth = true,
+            ResourceAccess::ResolveSource => {
+                self.resolve_source = true;
+            }
+            ResourceAccess::ResolveTarget => {
+                self.resolve_target = true;
+            }
+            ResourceAccess::CopySource | ResourceAccess::HostReadback => self.transfer_src = true,
+            ResourceAccess::CopyTarget | ResourceAccess::Clear => self.transfer_dst = true,
+            _ => {}
+        }
+    }
+
+    fn supported_by(self, format: TextureFormat, features: resonate_rhi::FormatFeatures) -> bool {
+        if self.depth && !format.is_depth_stencil() {
+            return false;
+        }
+        if self.color && format.is_depth_stencil() {
+            return false;
+        }
+        let resolve_attachment = if self.resolve_source || self.resolve_target {
+            if format.is_depth_stencil() {
+                features.depth_stencil_attachment
+            } else {
+                features.color_attachment
+            }
+        } else {
+            true
+        };
+        resolve_attachment
+            && (!self.sampled || features.sampled)
+            && (!self.storage || features.storage)
+            && (!self.color || features.color_attachment)
+            && (!self.depth || features.depth_stencil_attachment)
+            && (!self.input || features.input_attachment)
+            && (!self.transfer_src || features.transfer_src)
+            && (!self.transfer_dst || features.transfer_dst)
+    }
+}
+
+fn select_format_and_samples(
+    desc: &ResourceDesc,
+    requirements: FormatRequirements,
+    caps: &resonate_rhi::DeviceCaps,
+) -> Result<(Option<TextureFormat>, u8), GraphError> {
+    let sample_candidates: Vec<u8> = if desc.sample_counts.is_empty() {
+        vec![1]
+    } else {
+        desc.sample_counts.clone()
+    };
+    if desc.formats.is_empty() {
+        return Ok((None, sample_candidates.first().copied().unwrap_or(1)));
+    }
+    for &format in &desc.formats {
+        let features = caps.format_features.get(format);
+        if !requirements.supported_by(format, features) {
+            continue;
+        }
+        for &sample_count in &sample_candidates {
+            let sample_supported = sample_count == 1
+                || resonate_rhi::SampleCounts::from_sample_count(sample_count)
+                    .is_some_and(|flag| features.sample_counts.contains(flag));
+            if sample_supported {
+                return Ok((Some(format), sample_count));
+            }
+        }
+    }
+    Err(GraphError::InvalidResolution(format!(
+        "texture resource '{}' has no candidate format and sample count supported by device capabilities",
+        desc.name
+    )))
 }

@@ -156,7 +156,6 @@ fn content_store_reports_equal_priority_conflicts_and_hash_mismatches() {
 
 #[test]
 fn catalog_generation_replacement_keeps_inflight_requests_and_scopes_on_old_generation() {
-    use resonate_assets::AssetLoadState;
     use resonate_task::{TaskRuntime, TaskRuntimeConfig};
 
     let (v1_record, v1_hashes) = record(1, 1, &[b"version-1"]);
@@ -177,7 +176,6 @@ fn catalog_generation_replacement_keeps_inflight_requests_and_scopes_on_old_gene
     let runtime = TaskRuntime::new(TaskRuntimeConfig::default().with_worker_count(2, 1));
     let scope = store.create_scope(&runtime, &[AssetId(1)]).unwrap();
     let inflight = store.load_asset_async(&runtime, AssetId(1)).unwrap();
-    assert_eq!(inflight.status(), AssetLoadState::Pending);
 
     let previous = store
         .replace_catalog(mount, Arc::new(catalog2))

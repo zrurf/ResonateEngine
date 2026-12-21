@@ -5,12 +5,12 @@ use resonate_rhi::{
     ClearColorValue, ColorAttachmentDesc, ColorTargetState, CommandPoolDesc, ComputePipelineDesc,
     CullMode, DeviceDesc, DynamicState, FramebufferAttachment, FramebufferDesc,
     GraphicsPipelineDesc, IndexFormat, Instance, MemoryKind, PipelineCacheDesc, PipelineLayoutDesc,
-    PipelineStage, PrimitiveState, PushConstantRange, QueueKind, Rect2D, RenderPassBeginInfo,
-    RenderPassDesc, RhiError, SamplerDesc, ShaderModuleDesc, ShaderStage, ShaderStageFlags,
-    SubresourceRange, TextureAspect, TextureBarrier, TextureDesc, TextureDimension, TextureExtent,
-    TextureFormat, TextureLayout, TextureOrigin, TextureState, TextureSubresourceRegion,
-    TextureUsage, TextureViewDesc, TextureViewType, VertexAttribute, VertexBufferLayout,
-    VertexFormat, VertexStepMode, Viewport,
+    PipelineStage, PipelineStatisticFlags, PrimitiveState, PushConstantRange, QueryPoolDesc,
+    QueryType, QueueKind, Rect2D, RenderPassBeginInfo, RenderPassDesc, RhiError, SamplerDesc,
+    ShaderModuleDesc, ShaderStage, ShaderStageFlags, SubresourceRange, TextureAspect,
+    TextureBarrier, TextureDesc, TextureDimension, TextureExtent, TextureFormat, TextureLayout,
+    TextureOrigin, TextureState, TextureSubresourceRegion, TextureUsage, TextureViewDesc,
+    TextureViewType, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode, Viewport,
 };
 
 fn vulkan_instance() -> Option<Instance> {
@@ -285,8 +285,10 @@ fn vulkan_pipeline_descriptors_and_draw_dispatch_recording() {
             }],
             depth_stencil: None,
             input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
             subpass_count: 1,
             subpass_dependencies: Vec::new(),
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
     let framebuffer = device
@@ -361,6 +363,15 @@ fn vulkan_pipeline_descriptors_and_draw_dispatch_recording() {
             frame_slot: 0,
         })
         .unwrap();
+    let statistics_pool = device
+        .create_query_pool(
+            QueryPoolDesc::new(QueryType::PipelineStatistics, 1).with_pipeline_statistics(
+                PipelineStatisticFlags::INPUT_ASSEMBLY_VERTICES
+                    | PipelineStatisticFlags::VERTEX_SHADER_INVOCATIONS
+                    | PipelineStatisticFlags::FRAGMENT_SHADER_INVOCATIONS,
+            ),
+        )
+        .unwrap();
 
     let graphics_list = device.create_command_list(pool).unwrap();
     device.begin_command_list(graphics_list).unwrap();
@@ -428,6 +439,7 @@ fn vulkan_pipeline_descriptors_and_draw_dispatch_recording() {
             })
             .unwrap();
         encoder.set_vertex_buffer(0, vertex_buffer, 0).unwrap();
+        encoder.begin_query(statistics_pool, 0).unwrap();
         encoder.draw(3, 1, 0, 0).unwrap();
         encoder
             .set_index_buffer(index_buffer, 0, IndexFormat::Uint16)
@@ -435,12 +447,28 @@ fn vulkan_pipeline_descriptors_and_draw_dispatch_recording() {
         encoder.draw_indexed(3, 1, 0, 0, 0).unwrap();
         encoder.draw_indirect(indirect_buffer, 0).unwrap();
         encoder.draw_indexed_indirect(indirect_buffer, 0).unwrap();
+        encoder.end_query(statistics_pool, 0).unwrap();
         encoder.end().unwrap();
     }
     device.end_command_list(graphics_list).unwrap();
     let fence = device.create_fence().unwrap();
     device.submit(queue, &[graphics_list], Some(fence)).unwrap();
     device.wait_fence(fence, 1).unwrap();
+    let statistics = device
+        .query_pool_statistics_results(statistics_pool, 0, 1)
+        .unwrap();
+    let values = statistics[0]
+        .as_ref()
+        .expect("pipeline statistics result is available after submission");
+    assert_eq!(values.len(), 3);
+    assert!(
+        values[0] >= 6,
+        "expected at least six input-assembly vertices, got {values:?}"
+    );
+    assert!(
+        values[1] >= 3,
+        "expected at least three vertex shader invocations, got {values:?}"
+    );
     device.reset_fence(fence).unwrap();
     device.destroy_fence(fence).unwrap();
 
@@ -465,6 +493,7 @@ fn vulkan_pipeline_descriptors_and_draw_dispatch_recording() {
 
     device.destroy_command_list(compute_list).unwrap();
     device.destroy_command_list(graphics_list).unwrap();
+    device.destroy_query_pool(statistics_pool).unwrap();
     device.destroy_command_pool(pool).unwrap();
     assert!(matches!(
         device.destroy_pipeline_cache(pipeline_cache),
@@ -571,8 +600,10 @@ fn vulkan_static_viewport_and_scissor_render_to_readback() {
             }],
             depth_stencil: None,
             input_attachments: Vec::new(),
+            resolve_attachments: Vec::new(),
             subpass_count: 1,
             subpass_dependencies: Vec::new(),
+            subpass_attachments: Vec::new(),
         })
         .unwrap();
     let framebuffer = device

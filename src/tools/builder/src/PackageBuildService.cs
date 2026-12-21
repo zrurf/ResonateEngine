@@ -165,6 +165,13 @@ public static class PackageBuildService
         {
             Profile = options.Profile ?? workspace.Project.DefaultProfile ?? "dev",
         };
+        if (workspace.Project.ThirdParty is { Count: > 0 })
+        {
+            await ThirdPartyService.FetchAsync(
+                workspace.Project.RootDirectory,
+                new ThirdPartyFetchOptions(CommandTimeout: options.CommandTimeout),
+                cancellationToken);
+        }
         Dictionary<string, PackageManifest> effective = BuildEffectivePackages(workspace, options);
         List<PackageManifest> activePackages = effective.Values
             .OrderBy(package => package.Name, StringComparer.Ordinal)

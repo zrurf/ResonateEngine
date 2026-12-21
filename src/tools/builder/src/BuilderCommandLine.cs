@@ -34,6 +34,13 @@ internal sealed record BundleCommandLine(
     bool Json,
     bool Events);
 
+internal sealed record DepsCommandLine(
+    string Action,
+    string Project,
+    bool Force,
+    bool Json,
+    bool Events);
+
 /// <summary>
 /// System.CommandLine command tree for the Builder CLI. Help, version,
 /// option aliases, recursive common options, required options, and parse
@@ -53,6 +60,8 @@ internal sealed class BuilderCommandLine
     private readonly Dictionary<string, CacheOptionSet> _cacheOptions = new(StringComparer.Ordinal);
     private readonly BundleVerifyOptionSet _bundleVerifyOptions;
     private readonly BundleStageOptionSet _bundleStageOptions;
+    private readonly Option<string> _depsProject;
+    private readonly Option<bool> _depsForce;
 
     public BuilderCommandLine()
     {
@@ -120,6 +129,18 @@ internal sealed class BuilderCommandLine
         bundle.Subcommands.Add(stage);
         _root.Subcommands.Add(bundle);
 
+        Command deps = new("deps", "Fetch pinned third-party source checkouts");
+        Command fetch = new("fetch", "Fetch pinned third-party sources into .build/third_party");
+        _depsProject = CreateProjectOption();
+        _depsForce = new Option<bool>("--force")
+        {
+            Description = "Re-fetch checkouts even when the cached marker matches",
+        };
+        fetch.Options.Add(_depsProject);
+        fetch.Options.Add(_depsForce);
+        deps.Subcommands.Add(fetch);
+        _root.Subcommands.Add(deps);
+
         Command versionCommand = new("version", "Show Builder version");
         versionCommand.SetAction((Func<ParseResult, int>)(parseResult =>
         {
@@ -160,6 +181,16 @@ internal sealed class BuilderCommandLine
     public CommandLineOptions GetBuildCommand(ParseResult parseResult)
     {
         return GetBuildCommand(parseResult, _buildOptions);
+    }
+
+    public DepsCommandLine GetDepsCommand(ParseResult parseResult, string action)
+    {
+        return new DepsCommandLine(
+            action,
+            parseResult.GetValue(_depsProject) ?? ".",
+            parseResult.GetValue(_depsForce),
+            JsonEnabled(parseResult),
+            EventsEnabled(parseResult));
     }
 
     public CacheCommandLine GetCacheCommand(ParseResult parseResult, string action)

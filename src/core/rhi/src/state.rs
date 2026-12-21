@@ -1,11 +1,12 @@
 //! Internal device state and resource records.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::thread::ThreadId;
 
 use crate::handles::{
-    BindingLayoutHandle, BindingSetHandle, BufferHandle, CommandPoolHandle, ComputePipelineHandle,
-    FramebufferHandle, GraphicsPipelineHandle, HandleTable, QueryPoolHandle, QueueHandle,
-    TextureHandle,
+    AllocationHandle, BindingLayoutHandle, BindingSetHandle, BufferHandle, CommandPoolHandle,
+    ComputePipelineHandle, FramebufferHandle, GraphicsPipelineHandle, HandleTable, QueryPoolHandle,
+    QueueHandle, TextureHandle,
 };
 use crate::pipeline::{
     BindingLayoutDesc, BindingResource, ComputePipelineDesc, GraphicsPipelineDesc,
@@ -22,6 +23,7 @@ use crate::types::{
 pub(crate) struct QueryPoolResource {
     pub(crate) desc: QueryPoolDesc,
     pub(crate) results: Vec<Option<u64>>,
+    pub(crate) statistic_results: Vec<Option<Vec<u64>>>,
     pub(crate) next_timestamp: u64,
 }
 
@@ -62,12 +64,21 @@ pub(crate) struct BufferResource {
     pub(crate) desc: BufferDesc,
     pub(crate) mapped: bool,
     pub(crate) host_data: Option<Vec<u8>>,
+    pub(crate) allocation: Option<AllocationHandle>,
 }
 
 pub(crate) struct TextureResource {
     pub(crate) desc: TextureDesc,
     pub(crate) layouts: Vec<TextureLayout>,
     pub(crate) swapchain_owned: bool,
+    pub(crate) allocation: Option<AllocationHandle>,
+}
+
+pub(crate) struct AllocationResource {
+    pub(crate) desc: crate::memory::AllocationDesc,
+    pub(crate) mapped: bool,
+    pub(crate) bound: bool,
+    pub(crate) host_data: Option<Vec<u8>>,
 }
 
 pub(crate) struct TextureViewResource {
@@ -140,6 +151,10 @@ pub(crate) struct EncoderState {
 pub(crate) struct CommandListResource {
     pub(crate) pool: CommandPoolHandle,
     pub(crate) state: CommandListState,
+    /// True while the backend submission for this list is in flight.
+    pub(crate) submitting: bool,
+    /// Thread that began the current recording session.
+    pub(crate) recording_thread: Option<ThreadId>,
     pub(crate) copies: Vec<BufferCopy>,
     pub(crate) fills: Vec<BufferFill>,
     pub(crate) buffer_to_texture_copies: Vec<BufferTextureCopy>,
@@ -160,6 +175,8 @@ impl CommandListResource {
         Self {
             pool,
             state: CommandListState::Initial,
+            submitting: false,
+            recording_thread: None,
             copies: Vec::new(),
             fills: Vec::new(),
             buffer_to_texture_copies: Vec::new(),
@@ -178,6 +195,8 @@ impl CommandListResource {
 
     pub(crate) fn reset(&mut self) {
         self.state = CommandListState::Initial;
+        self.submitting = false;
+        self.recording_thread = None;
         self.copies.clear();
         self.fills.clear();
         self.buffer_to_texture_copies.clear();
@@ -215,12 +234,17 @@ pub(crate) struct SwapchainResource {
     pub(crate) acquired: Option<u32>,
     pub(crate) next_image: u32,
     pub(crate) out_of_date: bool,
+    /// Last submitted present ID for this swapchain; zero when none.
+    pub(crate) last_present_id: u64,
+    /// True while `acquire_next_image` is waiting in the backend.
+    pub(crate) acquiring: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct DeviceState {
     pub(crate) buffers: HandleTable<BufferResource>,
     pub(crate) textures: HandleTable<TextureResource>,
+    pub(crate) allocations: HandleTable<AllocationResource>,
     pub(crate) texture_views: HandleTable<TextureViewResource>,
     pub(crate) samplers: HandleTable<SamplerResource>,
     pub(crate) shader_modules: HandleTable<ShaderModuleResource>,

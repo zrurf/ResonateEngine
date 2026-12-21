@@ -1,6 +1,6 @@
 //! Query pools, timestamps, occlusion/statistics queries, and debug labels.
 
-use crate::commands::encoder_name;
+use crate::commands::{check_recording_thread, encoder_name};
 use crate::device::Device;
 use crate::error::RhiError;
 use crate::handles::{CommandListHandle, QueryPoolHandle};
@@ -21,47 +21,75 @@ impl Device {
                 desc.count
             )));
         }
-        let mut state = self.lock_state();
-        let handle = state.query_pools.insert(QueryPoolResource {
-            desc,
-            results: vec![None; desc.count as usize],
-            next_timestamp: 1,
-        });
+        match desc.query_type {
+            QueryType::PipelineStatistics if desc.pipeline_statistics.is_empty() => {
+                return Err(RhiError::InvalidArgument(
+                    "pipeline statistics query pool requires at least one statistic flag"
+                        .to_string(),
+                ));
+            }
+            QueryType::PipelineStatistics => {}
+            _ if !desc.pipeline_statistics.is_empty() => {
+                return Err(RhiError::InvalidArgument(
+                    "pipeline statistics flags are only valid for PipelineStatistics query pools"
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+        if desc.query_type == QueryType::PipelineStatistics
+            && !self.caps().features.pipeline_statistics_queries
+        {
+            return Err(RhiError::UnsupportedFeature {
+                feature: "pipeline statistics queries",
+            });
+        }
+        let handle = {
+            let mut state = self.lock_state();
+            state.query_pools.insert(QueryPoolResource {
+                desc,
+                results: vec![None; desc.count as usize],
+                statistic_results: vec![None; desc.count as usize],
+                next_timestamp: 1,
+            })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_query_pool(handle, &desc)
         {
-            state.query_pools.remove(handle);
+            self.lock_state().query_pools.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_query_pool(&self, handle: QueryPoolHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state.command_lists.values().any(|list| {
-            matches!(
-                list.state,
-                CommandListState::Recording | CommandListState::Executable
-            ) && list
-                .commands
-                .iter()
-                .any(|command| command_query_pool(command) == Some(handle))
-        }) {
-            return Err(RhiError::ResourceInUse(
-                "query pool is still referenced by unfinished command lists",
-            ));
+        let resource = {
+            let mut state = self.lock_state();
+            if state.command_lists.values().any(|list| {
+                matches!(
+                    list.state,
+                    CommandListState::Recording | CommandListState::Executable
+                ) && list
+                    .commands
+                    .iter()
+                    .any(|command| command_query_pool(command) == Some(handle))
+            }) {
+                return Err(RhiError::ResourceInUse(
+                    "query pool is still referenced by unfinished command lists",
+                ));
+            }
+            state
+                .query_pools
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("query pool"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_query_pool(handle)
+        {
+            self.lock_state().query_pools.restore(handle, resource);
+            return Err(error);
         }
-        if state.query_pools.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("query pool"));
-        }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_query_pool(handle)?;
-        }
-        state
-            .query_pools
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("query pool"))
+        Ok(())
     }
 
     pub fn query_pool_desc(&self, handle: QueryPoolHandle) -> Result<QueryPoolDesc, RhiError> {
@@ -80,19 +108,63 @@ impl Device {
         first_query: u32,
         count: u32,
     ) -> Result<Vec<Option<u64>>, RhiError> {
-        let state = self.lock_state();
-        let pool = state
-            .query_pools
-            .get(handle)
-            .ok_or(RhiError::InvalidHandle("query pool"))?;
-        validate_query_range(pool, first_query, count)?;
+        let fallback = {
+            let state = self.lock_state();
+            let pool = state
+                .query_pools
+                .get(handle)
+                .ok_or(RhiError::InvalidHandle("query pool"))?;
+            validate_query_range(pool, first_query, count)?;
+            if pool.desc.query_type == QueryType::PipelineStatistics {
+                return Err(RhiError::InvalidArgument(
+                    "pipeline statistics query pools require query_pool_statistics_results"
+                        .to_string(),
+                ));
+            }
+            let start = first_query as usize;
+            pool.results[start..start + count as usize].to_vec()
+        };
         if let Some(backend) = &self.backend_device
             && let Some(results) = backend.query_pool_results(handle, first_query, count)?
         {
             return Ok(results);
         }
-        let start = first_query as usize;
-        Ok(pool.results[start..start + count as usize].to_vec())
+        Ok(fallback)
+    }
+
+    /// Read pipeline statistics multi-counter results; `None` entries are not yet available.
+    ///
+    /// Each returned vector has one entry per flag selected in
+    /// [`crate::PipelineStatisticFlags`], ordered from lowest to highest bit.
+    pub fn query_pool_statistics_results(
+        &self,
+        handle: QueryPoolHandle,
+        first_query: u32,
+        count: u32,
+    ) -> Result<Vec<Option<Vec<u64>>>, RhiError> {
+        let fallback = {
+            let state = self.lock_state();
+            let pool = state
+                .query_pools
+                .get(handle)
+                .ok_or(RhiError::InvalidHandle("query pool"))?;
+            validate_query_range(pool, first_query, count)?;
+            if pool.desc.query_type != QueryType::PipelineStatistics {
+                return Err(RhiError::InvalidArgument(
+                    "query_pool_statistics_results requires a PipelineStatistics query pool"
+                        .to_string(),
+                ));
+            }
+            let start = first_query as usize;
+            pool.statistic_results[start..start + count as usize].to_vec()
+        };
+        if let Some(backend) = &self.backend_device
+            && let Some(results) =
+                backend.query_pool_statistics_results(handle, first_query, count)?
+        {
+            return Ok(results);
+        }
+        Ok(fallback)
     }
 
     /// Reset a query range so its results become unavailable again.
@@ -102,8 +174,8 @@ impl Device {
         first_query: u32,
         count: u32,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
         {
+            let state = self.lock_state();
             let pool = state
                 .query_pools
                 .get(handle)
@@ -113,12 +185,17 @@ impl Device {
         if let Some(backend) = &self.backend_device {
             backend.reset_query_pool(handle, first_query, count)?;
         }
+        let mut state = self.lock_state();
         let pool = state
             .query_pools
             .get_mut(handle)
-            .expect("validated query pool remains present");
+            .ok_or(RhiError::InvalidHandle("query pool"))?;
         let start = first_query as usize;
-        for result in &mut pool.results[start..start + count as usize] {
+        let end = start + count as usize;
+        for result in &mut pool.results[start..end] {
+            *result = None;
+        }
+        for result in &mut pool.statistic_results[start..end] {
             *result = None;
         }
         Ok(())
@@ -131,7 +208,7 @@ impl Device {
         query: u32,
         stage: PipelineStage,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         require_any_encoder(&state, list, "write_timestamp")?;
         validate_query_index(&state, pool, query, QueryKind::Timestamp)?;
         if stage.is_empty() || stage.bits() & !PipelineStage::ALL_COMMANDS.bits() != 0 {
@@ -139,9 +216,11 @@ impl Device {
                 "timestamp pipeline stage must be a non-empty known stage mask".to_string(),
             ));
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_write_timestamp(list, pool, query, stage)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -158,24 +237,27 @@ impl Device {
         pool: QueryPoolHandle,
         query: u32,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        require_render_or_compute_encoder(&state, list, "begin_query")?;
-        validate_query_index(&state, pool, query, QueryKind::NonTimestamp)?;
-        if state
-            .command_lists
-            .get(list)
-            .expect("validated command list remains present")
-            .encoder_state
-            .active_queries
-            .contains(&(pool, query))
         {
-            return Err(RhiError::InvalidArgument(format!(
-                "query {query} in pool is already active"
-            )));
+            let state = self.lock_state();
+            require_render_or_compute_encoder(&state, list, "begin_query")?;
+            validate_query_index(&state, pool, query, QueryKind::NonTimestamp)?;
+            if state
+                .command_lists
+                .get(list)
+                .expect("validated command list remains present")
+                .encoder_state
+                .active_queries
+                .contains(&(pool, query))
+            {
+                return Err(RhiError::InvalidArgument(format!(
+                    "query {query} in pool is already active"
+                )));
+            }
         }
         if let Some(backend) = &self.backend_device {
             backend.command_begin_query(list, pool, query)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -196,21 +278,24 @@ impl Device {
         pool: QueryPoolHandle,
         query: u32,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        let command_list = require_render_or_compute_encoder(&state, list, "end_query")?;
-        validate_query_index(&state, pool, query, QueryKind::NonTimestamp)?;
-        if !command_list
-            .encoder_state
-            .active_queries
-            .contains(&(pool, query))
         {
-            return Err(RhiError::InvalidArgument(format!(
-                "query {query} in pool is not active"
-            )));
+            let state = self.lock_state();
+            let command_list = require_render_or_compute_encoder(&state, list, "end_query")?;
+            validate_query_index(&state, pool, query, QueryKind::NonTimestamp)?;
+            if !command_list
+                .encoder_state
+                .active_queries
+                .contains(&(pool, query))
+            {
+                return Err(RhiError::InvalidArgument(format!(
+                    "query {query} in pool is not active"
+                )));
+            }
         }
         if let Some(backend) = &self.backend_device {
             backend.command_end_query(list, pool, query)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -230,19 +315,22 @@ impl Device {
         list: CommandListHandle,
         label: &str,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        let command_list = require_any_encoder(&state, list, "begin_debug_label")?;
-        validate_debug_label(label)?;
-        let next_depth = command_list
-            .encoder_state
-            .debug_label_depth
-            .checked_add(1)
-            .ok_or_else(|| {
-                RhiError::InvalidArgument("debug label depth overflows u32".to_string())
-            })?;
+        let next_depth = {
+            let state = self.lock_state();
+            let command_list = require_any_encoder(&state, list, "begin_debug_label")?;
+            validate_debug_label(label)?;
+            command_list
+                .encoder_state
+                .debug_label_depth
+                .checked_add(1)
+                .ok_or_else(|| {
+                    RhiError::InvalidArgument("debug label depth overflows u32".to_string())
+                })?
+        };
         if let Some(backend) = &self.backend_device {
             backend.command_begin_debug_label(list, label)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -259,12 +347,15 @@ impl Device {
         list: CommandListHandle,
         label: &str,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        require_any_encoder(&state, list, "insert_debug_label")?;
-        validate_debug_label(label)?;
+        {
+            let state = self.lock_state();
+            require_any_encoder(&state, list, "insert_debug_label")?;
+            validate_debug_label(label)?;
+        }
         if let Some(backend) = &self.backend_device {
             backend.command_insert_debug_label(list, label)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -276,16 +367,19 @@ impl Device {
     }
 
     pub(crate) fn command_end_debug_label(&self, list: CommandListHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        let command_list = require_any_encoder(&state, list, "end_debug_label")?;
-        if command_list.encoder_state.debug_label_depth == 0 {
-            return Err(RhiError::InvalidArgument(
-                "no debug label is open on the command list".to_string(),
-            ));
+        {
+            let state = self.lock_state();
+            let command_list = require_any_encoder(&state, list, "end_debug_label")?;
+            if command_list.encoder_state.debug_label_depth == 0 {
+                return Err(RhiError::InvalidArgument(
+                    "no debug label is open on the command list".to_string(),
+                ));
+            }
         }
         if let Some(backend) = &self.backend_device {
             backend.command_end_debug_label(list)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -387,6 +481,7 @@ fn require_any_encoder<'a>(
     if command_list.state != CommandListState::Recording {
         return Err(RhiError::CommandListNotRecording);
     }
+    check_recording_thread(command_list)?;
     if command_list.encoder.is_none() {
         return Err(RhiError::EncoderNotOpen);
     }

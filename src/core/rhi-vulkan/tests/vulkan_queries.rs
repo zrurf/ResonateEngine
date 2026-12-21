@@ -1,6 +1,7 @@
 use resonate_rhi::{
     AccessFlags, Barrier, BufferBarrier, BufferDesc, BufferState, BufferUsage, CommandPoolDesc,
-    DeviceDesc, Instance, MemoryKind, PipelineStage, QueryPoolDesc, QueryType, QueueKind, RhiError,
+    DeviceDesc, Instance, MemoryKind, PipelineStage, PipelineStatisticFlags, QueryPoolDesc,
+    QueryType, QueueKind, RhiError,
 };
 
 fn vulkan_instance() -> Option<Instance> {
@@ -31,18 +32,27 @@ fn vulkan_timestamp_queries_reset_and_debug_labels() {
         .unwrap();
     let vulkan = resonate_rhi_vulkan::vulkan_device(&device).unwrap();
 
-    assert!(matches!(
-        device.create_query_pool(QueryPoolDesc {
-            query_type: QueryType::PipelineStatistics,
-            count: 1,
-        }),
-        Err(RhiError::UnsupportedFeature { .. })
-    ));
+    let statistics = device
+        .create_query_pool(
+            QueryPoolDesc::new(QueryType::PipelineStatistics, 1).with_pipeline_statistics(
+                PipelineStatisticFlags::VERTEX_SHADER_INVOCATIONS
+                    | PipelineStatisticFlags::FRAGMENT_SHADER_INVOCATIONS,
+            ),
+        )
+        .unwrap();
+    assert!(vulkan.raw_query_pool(statistics).is_some());
+    assert_eq!(
+        device
+            .query_pool_statistics_results(statistics, 0, 1)
+            .unwrap(),
+        vec![None]
+    );
 
     let timestamps = device
         .create_query_pool(QueryPoolDesc {
             query_type: QueryType::Timestamp,
             count: 2,
+            ..Default::default()
         })
         .unwrap();
     assert!(vulkan.raw_query_pool(timestamps).is_some());
@@ -55,6 +65,7 @@ fn vulkan_timestamp_queries_reset_and_debug_labels() {
         .create_query_pool(QueryPoolDesc {
             query_type: QueryType::Occlusion,
             count: 1,
+            ..Default::default()
         })
         .unwrap();
     assert!(vulkan.raw_query_pool(occlusion).is_some());

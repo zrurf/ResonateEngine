@@ -82,7 +82,7 @@ fn storage_resolves_roles_rejects_escapes_and_reports_metadata() {
     assert!(capabilities.atomic_replace);
     assert_eq!(capabilities.replace_open_files, !cfg!(windows));
     assert_eq!(capabilities.directory_fsync, cfg!(unix));
-    assert!(!capabilities.memory_map);
+    assert!(capabilities.memory_map);
     assert!(!capabilities.directory_watch);
     assert!(matches!(
         StorageManager::new("../bad"),
@@ -504,5 +504,84 @@ fn storage_queries_available_space() {
         host.available_space(StorageRole::External),
         Err(PlatformError::StorageRoleUnavailable(StorageRole::External))
     ));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn storage_maps_read_only_files_with_bounds_checked_slices() {
+    let root = temp_root("map");
+    let user_root = root.join("user");
+    let manager = StorageManager::with_roots(
+        "Resonate.Tests",
+        [(StorageRole::UserData, user_root.clone())],
+    )
+    .unwrap();
+    let pattern: Vec<u8> = (0..256u16).map(|value| (value % 251) as u8).collect();
+    manager
+        .atomic_write(StorageRole::UserData, "mapped/data.bin", &pattern)
+        .unwrap();
+    manager
+        .atomic_write(StorageRole::UserData, "mapped/empty.bin", b"")
+        .unwrap();
+
+    let mapped = manager
+        .map_file_read_only(StorageRole::UserData, "mapped/data.bin")
+        .unwrap();
+    assert_eq!(mapped.role(), StorageRole::UserData);
+    assert_eq!(mapped.len(), pattern.len());
+    assert!(!mapped.is_empty());
+    assert_eq!(mapped.bytes(), pattern.as_slice());
+    assert_eq!(mapped.as_ref(), pattern.as_slice());
+    assert_eq!(mapped.slice(16, 32).unwrap(), &pattern[16..48]);
+    assert_eq!(mapped.slice(0, 0).unwrap(), b"");
+    assert!(matches!(
+        mapped.slice(250, 16),
+        Err(PlatformError::StorageIo {
+            operation: "map",
+            kind: StorageIoKind::InvalidInput,
+            ..
+        })
+    ));
+    assert!(matches!(
+        mapped.slice(usize::MAX, 1),
+        Err(PlatformError::StorageIo {
+            operation: "map",
+            kind: StorageIoKind::InvalidInput,
+            ..
+        })
+    ));
+
+    let empty = manager
+        .map_file_read_only(StorageRole::UserData, "mapped/empty.bin")
+        .unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.bytes(), b"");
+    assert_eq!(empty.slice(0, 0).unwrap(), b"");
+    assert!(matches!(
+        empty.slice(0, 1),
+        Err(PlatformError::StorageIo {
+            operation: "map",
+            kind: StorageIoKind::InvalidInput,
+            ..
+        })
+    ));
+    assert!(matches!(
+        manager.map_file_read_only(StorageRole::UserData, "mapped/missing.bin"),
+        Err(PlatformError::StorageIo {
+            operation: "map",
+            kind: StorageIoKind::NotFound,
+            ..
+        })
+    ));
+    assert!(matches!(
+        manager.map_file_read_only(StorageRole::UserData, "mapped"),
+        Err(PlatformError::StorageIo {
+            operation: "map",
+            kind: StorageIoKind::InvalidInput,
+            ..
+        })
+    ));
+
     fs::remove_dir_all(root).unwrap();
 }

@@ -66,6 +66,8 @@ impl AccessFlags {
     pub const DEPTH_STENCIL_WRITE: Self = Self(1 << 10);
     pub const TRANSFER_READ: Self = Self(1 << 11);
     pub const TRANSFER_WRITE: Self = Self(1 << 12);
+    /// Input attachment reads in a render pass subpass.
+    pub const INPUT_ATTACHMENT_READ: Self = Self(1 << 13);
 
     pub const fn bits(self) -> u32 {
         self.0
@@ -99,6 +101,7 @@ pub enum TextureLayout {
     General,
     ColorAttachmentOptimal,
     DepthStencilAttachmentOptimal,
+    DepthStencilReadOnlyOptimal,
     ShaderReadOnlyOptimal,
     TransferSrcOptimal,
     TransferDstOptimal,

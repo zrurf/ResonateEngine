@@ -89,6 +89,11 @@ public static class BuilderCli
                     BundleCommandLine options = commandLine.GetBundleCommand(parseResult, leaf);
                     return await RunBundleAsync(options, stdout, cancellationToken, planId);
                 }
+                case "fetch":
+                {
+                    DepsCommandLine options = commandLine.GetDepsCommand(parseResult, leaf);
+                    return await RunDepsFetchAsync(options, stdout, cancellationToken, planId);
+                }
                 default:
                     throw new CliUsageException($"unknown command '{command}'");
             }
@@ -399,6 +404,90 @@ public static class BuilderCli
             await stdout.WriteLineAsync($"Entry: {staged.EntryAssembly}");
             await stdout.WriteLineAsync($"Files: {fileCount}");
             await stdout.WriteLineAsync($"Bytes: {totalBytes}");
+        }
+        return ExitSuccess;
+    }
+
+    private static async Task<int> RunDepsFetchAsync(
+        DepsCommandLine commandLine,
+        TextWriter stdout,
+        CancellationToken cancellationToken,
+        string planId)
+    {
+        string projectRoot = ResolveProjectRoot(commandLine.Project);
+        string taskId = $"deps.{commandLine.Action}";
+        object eventLock = new();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (commandLine.Events)
+        {
+            WriteProtocolEvent(
+                stdout,
+                eventLock,
+                SubprocessEvent.Started(planId, taskId, $"deps fetch {projectRoot}"));
+        }
+        ThirdPartyFetchReport report = await ThirdPartyService.FetchAsync(
+            projectRoot,
+            new ThirdPartyFetchOptions(commandLine.Force),
+            cancellationToken);
+        if (commandLine.Json)
+        {
+            await stdout.WriteLineAsync(Serialize(new
+            {
+                Command = taskId,
+                Succeeded = true,
+                Root = report.ProjectRoot,
+                Dependencies = report.Dependencies.Select(dependency => new
+                {
+                    dependency.Name,
+                    dependency.Git,
+                    dependency.Tag,
+                    dependency.Commit,
+                    dependency.ResolvedCommit,
+                    dependency.Directory,
+                    dependency.Cached,
+                }),
+            }));
+        }
+        else if (commandLine.Events)
+        {
+            int total = report.Dependencies.Count;
+            for (int index = 0; index < total; index++)
+            {
+                ThirdPartyFetchResult dependency = report.Dependencies[index];
+                WriteProtocolEvent(
+                    stdout,
+                    eventLock,
+                    SubprocessEvent.Progress(
+                        index + 1,
+                        total,
+                        $"{dependency.Name} {(dependency.Cached ? "cached" : "fetched")}",
+                        planId,
+                        taskId));
+            }
+            WriteProtocolEvent(
+                stdout,
+                eventLock,
+                SubprocessEvent.Completed(
+                    true,
+                    ExitSuccess,
+                    planId: planId,
+                    taskId: taskId,
+                    message: $"dependencies={total}"));
+        }
+        else
+        {
+            await stdout.WriteLineAsync($"Third-party sources: {report.ProjectRoot}");
+            foreach (ThirdPartyFetchResult dependency in report.Dependencies)
+            {
+                string selector = dependency.Tag ?? dependency.Commit ?? string.Empty;
+                string state = dependency.Cached ? "cached" : "fetched";
+                await stdout.WriteLineAsync(
+                    $"  [{state}] {dependency.Name} ({selector}) -> {dependency.Directory} @ {dependency.ResolvedCommit}");
+            }
+            if (report.Dependencies.Count == 0)
+            {
+                await stdout.WriteLineAsync("  (none declared)");
+            }
         }
         return ExitSuccess;
     }

@@ -512,6 +512,38 @@ impl SettingsRegistry {
             .collect()
     }
 
+    /// Export one layer as a versioned settings document for persistence.
+    pub fn export_document(&self, version: u32, layer: SettingLayer) -> SettingsDocument {
+        SettingsDocument {
+            version,
+            values: self.export_layer(layer),
+        }
+    }
+
+    /// Export one layer restricted to settings owned by `scope`.
+    pub fn export_document_for_scope(
+        &self,
+        version: u32,
+        layer: SettingLayer,
+        scope: SettingScope,
+    ) -> SettingsDocument {
+        let state = self.state.read();
+        let values = state
+            .entries
+            .iter()
+            .filter_map(|(name, entry)| {
+                if entry.descriptor.scope != scope {
+                    return None;
+                }
+                entry
+                    .layers
+                    .get(&layer)
+                    .map(|value| (name.clone(), value.clone()))
+            })
+            .collect();
+        SettingsDocument { version, values }
+    }
+
     /// Validate and apply all values from a migrated settings document to `layer`.
     pub fn apply_document(
         &self,

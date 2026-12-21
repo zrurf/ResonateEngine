@@ -94,6 +94,8 @@ pub enum RuntimeError {
     #[error(transparent)]
     SettingMigration(#[from] SettingsMigrationError),
     #[error(transparent)]
+    SettingsStore(#[from] SettingsStoreError),
+    #[error(transparent)]
     UriScheme(#[from] UriSchemeError),
     #[error("service '{name}' v{version} is already registered")]
     ServiceAlreadyRegistered { name: String, version: u32 },

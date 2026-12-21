@@ -6,7 +6,7 @@ use crate::handles::{CommandListHandle, FramebufferHandle, RenderPassHandle, Tex
 use crate::state::{DeviceState, FramebufferResource, RenderPassResource, TextureViewResource};
 use crate::sync::{TextureLayout, array_layer_count};
 use crate::types::{
-    AttachmentLoadOp, ClearColorValue, DepthStencilAttachmentDesc, DeviceCaps,
+    AttachmentLoadOp, AttachmentStoreOp, ClearColorValue, DepthStencilAttachmentDesc, DeviceCaps,
     FramebufferAttachment, FramebufferDesc, RenderPassBeginInfo, RenderPassDesc, TextureAspect,
     TextureDesc, TextureDimension, TextureFormat, TextureUsage, TextureViewDesc, TextureViewType,
 };
@@ -16,54 +16,59 @@ impl Device {
         &self,
         desc: TextureViewDesc,
     ) -> Result<TextureViewHandle, RhiError> {
-        let mut state = self.lock_state();
-        let texture = state
-            .textures
-            .get(desc.texture)
-            .ok_or(RhiError::InvalidHandle("texture"))?
-            .desc
-            .clone();
-        let format = validate_texture_view_desc(&desc, &texture)?;
-        let handle = state.texture_views.insert(TextureViewResource {
-            desc: desc.clone(),
-            format,
-        });
+        let (handle, format) = {
+            let mut state = self.lock_state();
+            let texture = state
+                .textures
+                .get(desc.texture)
+                .ok_or(RhiError::InvalidHandle("texture"))?
+                .desc
+                .clone();
+            let format = validate_texture_view_desc(&desc, &texture)?;
+            let handle = state.texture_views.insert(TextureViewResource {
+                desc: desc.clone(),
+                format,
+            });
+            (handle, format)
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_texture_view(handle, &desc, format)
         {
-            state.texture_views.remove(handle);
+            self.lock_state().texture_views.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_texture_view(&self, handle: TextureViewHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state
-            .framebuffers
-            .values()
-            .any(|framebuffer| framebuffer_references_view(&framebuffer.desc, handle))
-            || state.binding_sets.values().any(|set| {
-                set.writes
-                    .values()
-                    .any(|resource| resource.references_view(handle))
-            })
+        let resource = {
+            let mut state = self.lock_state();
+            if state
+                .framebuffers
+                .values()
+                .any(|framebuffer| framebuffer_references_view(&framebuffer.desc, handle))
+                || state.binding_sets.values().any(|set| {
+                    set.writes
+                        .values()
+                        .any(|resource| resource.references_view(handle))
+                })
+            {
+                return Err(RhiError::ResourceInUse(
+                    "texture view is still referenced by a framebuffer or binding set",
+                ));
+            }
+            state
+                .texture_views
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("texture view"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_texture_view(handle)
         {
-            return Err(RhiError::ResourceInUse(
-                "texture view is still referenced by a framebuffer or binding set",
-            ));
+            self.lock_state().texture_views.restore(handle, resource);
+            return Err(error);
         }
-        if state.texture_views.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("texture view"));
-        }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_texture_view(handle)?;
-        }
-        state
-            .texture_views
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("texture view"))
+        Ok(())
     }
 
     pub fn texture_view_desc(
@@ -81,45 +86,49 @@ impl Device {
     pub fn create_render_pass(&self, desc: RenderPassDesc) -> Result<RenderPassHandle, RhiError> {
         let caps = self.caps();
         validate_render_pass_desc(&caps, &desc)?;
-        let mut state = self.lock_state();
-        let handle = state
-            .render_passes
-            .insert(RenderPassResource { desc: desc.clone() });
+        let handle = {
+            let mut state = self.lock_state();
+            state
+                .render_passes
+                .insert(RenderPassResource { desc: desc.clone() })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_render_pass(handle, &desc)
         {
-            state.render_passes.remove(handle);
+            self.lock_state().render_passes.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_render_pass(&self, handle: RenderPassHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state
-            .framebuffers
-            .values()
-            .any(|framebuffer| framebuffer.desc.render_pass == handle)
-            || state
-                .graphics_pipelines
+        let resource = {
+            let mut state = self.lock_state();
+            if state
+                .framebuffers
                 .values()
-                .any(|pipeline| pipeline.desc.render_pass == handle)
+                .any(|framebuffer| framebuffer.desc.render_pass == handle)
+                || state
+                    .graphics_pipelines
+                    .values()
+                    .any(|pipeline| pipeline.desc.render_pass == handle)
+            {
+                return Err(RhiError::ResourceInUse(
+                    "render pass is still referenced by a framebuffer or graphics pipeline",
+                ));
+            }
+            state
+                .render_passes
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("render pass"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_render_pass(handle)
         {
-            return Err(RhiError::ResourceInUse(
-                "render pass is still referenced by a framebuffer or graphics pipeline",
-            ));
+            self.lock_state().render_passes.restore(handle, resource);
+            return Err(error);
         }
-        if state.render_passes.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("render pass"));
-        }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_render_pass(handle)?;
-        }
-        state
-            .render_passes
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("render pass"))
+        Ok(())
     }
 
     pub fn render_pass_desc(&self, handle: RenderPassHandle) -> Result<RenderPassDesc, RhiError> {
@@ -132,34 +141,38 @@ impl Device {
     }
 
     pub fn create_framebuffer(&self, desc: FramebufferDesc) -> Result<FramebufferHandle, RhiError> {
-        let mut state = self.lock_state();
         let caps = self.caps();
-        validate_framebuffer_desc(&caps, &state, &desc)?;
-        let handle = state
-            .framebuffers
-            .insert(FramebufferResource { desc: desc.clone() });
+        let handle = {
+            let mut state = self.lock_state();
+            validate_framebuffer_desc(&caps, &state, &desc)?;
+            state
+                .framebuffers
+                .insert(FramebufferResource { desc: desc.clone() })
+        };
         if let Some(backend) = &self.backend_device
             && let Err(error) = backend.create_framebuffer(handle, &desc)
         {
-            state.framebuffers.remove(handle);
+            self.lock_state().framebuffers.remove(handle);
             return Err(error);
         }
         Ok(handle)
     }
 
     pub fn destroy_framebuffer(&self, handle: FramebufferHandle) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
-        if state.framebuffers.get(handle).is_none() {
-            return Err(RhiError::InvalidHandle("framebuffer"));
+        let resource = {
+            let mut state = self.lock_state();
+            state
+                .framebuffers
+                .remove(handle)
+                .ok_or(RhiError::InvalidHandle("framebuffer"))?
+        };
+        if let Some(backend) = &self.backend_device
+            && let Err(error) = backend.destroy_framebuffer(handle)
+        {
+            self.lock_state().framebuffers.restore(handle, resource);
+            return Err(error);
         }
-        if let Some(backend) = &self.backend_device {
-            backend.destroy_framebuffer(handle)?;
-        }
-        state
-            .framebuffers
-            .remove(handle)
-            .map(|_| ())
-            .ok_or(RhiError::InvalidHandle("framebuffer"))
+        Ok(())
     }
 
     pub fn framebuffer_desc(&self, handle: FramebufferHandle) -> Result<FramebufferDesc, RhiError> {
@@ -356,15 +369,9 @@ fn validate_render_pass_desc(caps: &DeviceCaps, desc: &RenderPassDesc) -> Result
         }
     }
     if let Some(depth) = &desc.depth_stencil {
-        validate_depth_attachment_desc(depth, expected_samples)?;
+        validate_depth_attachment_desc(depth, expected_samples, caps)?;
     }
-    for (index, attachment) in desc.input_attachments.iter().enumerate() {
-        if attachment.format.is_depth_stencil() {
-            return Err(RhiError::InvalidArgument(format!(
-                "input attachment {index} uses depth/stencil format {:?}",
-                attachment.format
-            )));
-        }
+    for attachment in &desc.input_attachments {
         validate_attachment_sample_count(attachment.sample_count, "input attachment")?;
         if let Some(expected) = expected_samples {
             if attachment.sample_count != expected {
@@ -376,7 +383,40 @@ fn validate_render_pass_desc(caps: &DeviceCaps, desc: &RenderPassDesc) -> Result
             expected_samples = Some(attachment.sample_count);
         }
     }
+    validate_resolve_attachments(desc)?;
     validate_subpass_desc(desc)
+}
+
+fn validate_resolve_attachments(desc: &RenderPassDesc) -> Result<(), RhiError> {
+    let mut seen = vec![false; desc.color_attachments.len()];
+    for (index, resolve) in desc.resolve_attachments.iter().enumerate() {
+        let color_index = resolve.color_attachment as usize;
+        let Some(color) = desc.color_attachments.get(color_index) else {
+            return Err(RhiError::InvalidArgument(format!(
+                "resolve attachment {index} targets color attachment {color_index}, but render pass declares {} color attachments",
+                desc.color_attachments.len()
+            )));
+        };
+        if seen[color_index] {
+            return Err(RhiError::InvalidArgument(format!(
+                "color attachment {color_index} declares multiple resolve attachments"
+            )));
+        }
+        if color.sample_count <= 1 {
+            return Err(RhiError::InvalidArgument(format!(
+                "resolve attachment {index} requires multisampled color attachment {color_index}, found sample count {}",
+                color.sample_count
+            )));
+        }
+        if resolve.format != color.format {
+            return Err(RhiError::InvalidArgument(format!(
+                "resolve attachment {index} format {:?} does not match color attachment {color_index} format {:?}",
+                resolve.format, color.format
+            )));
+        }
+        seen[color_index] = true;
+    }
+    Ok(())
 }
 
 fn validate_subpass_desc(desc: &RenderPassDesc) -> Result<(), RhiError> {
@@ -395,7 +435,8 @@ fn validate_subpass_desc(desc: &RenderPassDesc) -> Result<(), RhiError> {
     let depth_index = desc.depth_stencil.is_some().then_some(color_count);
     let input_start = color_count + usize::from(desc.depth_stencil.is_some());
     let attachment_count = input_start + desc.input_attachments.len();
-    const KNOWN_ACCESS_BITS: u32 = (1 << 13) - 1;
+    const KNOWN_ACCESS_BITS: u32 = (1 << 14) - 1;
+    validate_explicit_subpass_attachments(desc, attachment_count, depth_index)?;
     for (index, dependency) in desc.subpass_dependencies.iter().enumerate() {
         for endpoint in [dependency.src_subpass, dependency.dst_subpass] {
             if let crate::types::SubpassDependencyEndpoint::Subpass(subpass) = endpoint
@@ -441,13 +482,22 @@ fn validate_subpass_desc(desc: &RenderPassDesc) -> Result<(), RhiError> {
                     "subpass dependency {index} region attachment {attachment} exceeds attachment count {attachment_count}"
                 )));
             }
-            let expected_aspect_ok = if attachment < color_count || attachment >= input_start {
+            let expected_aspect_ok = if attachment < color_count {
                 region.aspect == TextureAspect::Color
             } else if depth_index == Some(attachment) {
                 matches!(
                     region.aspect,
                     TextureAspect::Depth | TextureAspect::DepthStencil
                 )
+            } else if let Some(input) = desc.input_attachments.get(attachment - input_start) {
+                if input.format.is_depth_stencil() {
+                    matches!(
+                        region.aspect,
+                        TextureAspect::Depth | TextureAspect::DepthStencil
+                    )
+                } else {
+                    region.aspect == TextureAspect::Color
+                }
             } else {
                 false
             };
@@ -462,9 +512,133 @@ fn validate_subpass_desc(desc: &RenderPassDesc) -> Result<(), RhiError> {
     Ok(())
 }
 
+fn validate_explicit_subpass_attachments(
+    desc: &RenderPassDesc,
+    attachment_count: usize,
+    depth_index: Option<usize>,
+) -> Result<(), RhiError> {
+    if desc.subpass_attachments.is_empty() {
+        return Ok(());
+    }
+    if desc.subpass_attachments.len() != desc.subpass_count as usize {
+        return Err(RhiError::InvalidArgument(format!(
+            "render pass declares {} explicit subpass attachment bindings for {} subpasses",
+            desc.subpass_attachments.len(),
+            desc.subpass_count
+        )));
+    }
+    let color_count = desc.color_attachments.len();
+    let mut resolved_color = vec![false; color_count];
+    let mut resolved_depth = false;
+    for (subpass_index, bindings) in desc.subpass_attachments.iter().enumerate() {
+        let mut seen_colors = vec![false; color_count];
+        for &color in &bindings.color_attachments {
+            let color_index = color as usize;
+            if color_index >= color_count {
+                return Err(RhiError::InvalidArgument(format!(
+                    "subpass {subpass_index} references color attachment {color_index}, but render pass declares {color_count} color attachments"
+                )));
+            }
+            if seen_colors[color_index] {
+                return Err(RhiError::InvalidArgument(format!(
+                    "subpass {subpass_index} references color attachment {color_index} more than once"
+                )));
+            }
+            seen_colors[color_index] = true;
+        }
+        let mut seen_inputs = vec![false; attachment_count];
+        for &input in &bindings.input_attachments {
+            let input_index = input as usize;
+            if input_index >= attachment_count {
+                return Err(RhiError::InvalidArgument(format!(
+                    "subpass {subpass_index} references input attachment {input_index}, but only attachments 0..{attachment_count} can be read as input"
+                )));
+            }
+            if depth_index == Some(input_index) && bindings.depth_stencil {
+                return Err(RhiError::InvalidArgument(format!(
+                    "subpass {subpass_index} cannot use depth/stencil attachment {input_index} as both depth/stencil and an input attachment"
+                )));
+            }
+            if seen_inputs[input_index] {
+                return Err(RhiError::InvalidArgument(format!(
+                    "subpass {subpass_index} references input attachment {input_index} more than once"
+                )));
+            }
+            if input_index < color_count && seen_colors[input_index] {
+                return Err(RhiError::InvalidArgument(format!(
+                    "subpass {subpass_index} uses attachment {input_index} as both a color and an input attachment"
+                )));
+            }
+            seen_inputs[input_index] = true;
+        }
+        let mut seen_preserved = vec![false; attachment_count];
+        for &preserved in &bindings.preserve_attachments {
+            let preserved_index = preserved as usize;
+            if preserved_index >= attachment_count {
+                return Err(RhiError::InvalidArgument(format!(
+                    "subpass {subpass_index} preserves attachment {preserved_index}, but only attachments 0..{attachment_count} exist"
+                )));
+            }
+            if seen_preserved[preserved_index] {
+                return Err(RhiError::InvalidArgument(format!(
+                    "subpass {subpass_index} preserves attachment {preserved_index} more than once"
+                )));
+            }
+            let referenced = (preserved_index < color_count && seen_colors[preserved_index])
+                || seen_inputs[preserved_index]
+                || (bindings.depth_stencil && depth_index == Some(preserved_index));
+            if referenced {
+                return Err(RhiError::InvalidArgument(format!(
+                    "subpass {subpass_index} preserves attachment {preserved_index} while also referencing it"
+                )));
+            }
+            seen_preserved[preserved_index] = true;
+        }
+        if bindings.depth_stencil && depth_index.is_none() {
+            return Err(RhiError::InvalidArgument(format!(
+                "subpass {subpass_index} uses a depth/stencil attachment, but the render pass declares none"
+            )));
+        }
+        if bindings.resolve_attachments {
+            for resolve in &desc.resolve_attachments {
+                let color_index = resolve.color_attachment as usize;
+                if seen_colors[color_index] {
+                    resolved_color[color_index] = true;
+                }
+            }
+            if bindings.depth_stencil
+                && desc
+                    .depth_stencil
+                    .is_some_and(|depth| depth.resolve_format.is_some())
+            {
+                resolved_depth = true;
+            }
+        }
+    }
+    for (index, resolve) in desc.resolve_attachments.iter().enumerate() {
+        let color_index = resolve.color_attachment as usize;
+        if !resolved_color[color_index] {
+            return Err(RhiError::InvalidArgument(format!(
+                "resolve attachment {index} for color attachment {color_index} is not active in any subpass"
+            )));
+        }
+    }
+    if desc
+        .depth_stencil
+        .is_some_and(|depth| depth.resolve_format.is_some())
+        && !resolved_depth
+    {
+        return Err(RhiError::InvalidArgument(
+            "depth/stencil resolve attachment is not active in any subpass".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_depth_attachment_desc(
     desc: &DepthStencilAttachmentDesc,
     expected_samples: Option<u8>,
+    caps: &DeviceCaps,
 ) -> Result<(), RhiError> {
     if !desc.format.is_depth_stencil() {
         return Err(RhiError::InvalidArgument(format!(
@@ -486,6 +660,49 @@ fn validate_depth_attachment_desc(
         return Err(RhiError::InvalidArgument(
             "stencil load/store operations require a format with stencil".to_string(),
         ));
+    }
+    if let Some(resolve_format) = desc.resolve_format {
+        if !caps.features.depth_stencil_resolve {
+            return Err(RhiError::UnsupportedFeature {
+                feature: "depth/stencil resolve attachments",
+            });
+        }
+        if desc.sample_count <= 1 {
+            return Err(RhiError::InvalidArgument(format!(
+                "depth/stencil resolve requires a multisampled attachment, found sample count {}",
+                desc.sample_count
+            )));
+        }
+        if resolve_format != desc.format {
+            return Err(RhiError::InvalidArgument(format!(
+                "depth/stencil resolve format {resolve_format:?} does not match attachment format {:?}",
+                desc.format
+            )));
+        }
+        if !caps
+            .depth_stencil_resolve
+            .depth_modes
+            .supports(desc.depth_resolve_mode)
+        {
+            return Err(RhiError::UnsupportedFeature {
+                feature: "requested depth resolve mode",
+            });
+        }
+        if desc.format.has_stencil() {
+            if !caps
+                .depth_stencil_resolve
+                .stencil_modes
+                .supports(desc.stencil_resolve_mode)
+            {
+                return Err(RhiError::UnsupportedFeature {
+                    feature: "requested stencil resolve mode",
+                });
+            }
+        } else if desc.stencil_resolve_mode != crate::types::DepthStencilResolveMode::SampleZero {
+            return Err(RhiError::InvalidArgument(
+                "stencil resolve mode must be SampleZero for a depth-only format".to_string(),
+            ));
+        }
     }
     Ok(())
 }
@@ -541,12 +758,13 @@ pub(crate) fn validate_render_pass_attachment_layouts(
         }
     }
     for attachment in &framebuffer.desc.input_attachments {
-        validate_attachment_view_layout(
-            state,
-            list,
-            attachment.view,
-            TextureLayout::ShaderReadOnlyOptimal,
-        )?;
+        let (_, format, _) = view_resource(state, attachment.view)?;
+        let expected = if format.is_depth_stencil() {
+            TextureLayout::DepthStencilReadOnlyOptimal
+        } else {
+            TextureLayout::ShaderReadOnlyOptimal
+        };
+        validate_attachment_view_layout(state, list, attachment.view, expected)?;
     }
     Ok(())
 }
@@ -647,8 +865,39 @@ fn validate_framebuffer_desc(
             true,
         )
         .map_err(|error| attachment_error(index, "color", error))?;
+        validate_transient_attachment_ops(
+            state,
+            attachment.view,
+            expected.load_op,
+            expected.store_op,
+        )
+        .map_err(|error| attachment_error(index, "color", error))?;
+        let declared_resolve = render_pass
+            .resolve_attachments
+            .iter()
+            .any(|resolve| resolve.color_attachment as usize == index);
+        if declared_resolve && attachment.resolve_view.is_none() {
+            return Err(attachment_error(
+                index,
+                "color",
+                RhiError::InvalidArgument(
+                    "render pass declares a resolve attachment but framebuffer has no resolve view"
+                        .to_string(),
+                ),
+            ));
+        }
+        if !declared_resolve && attachment.resolve_view.is_some() {
+            return Err(attachment_error(
+                index,
+                "color",
+                RhiError::InvalidArgument(
+                    "framebuffer provides a resolve view not declared by render pass".to_string(),
+                ),
+            ));
+        }
     }
     if let (Some(attachment), Some(expected)) = (&desc.depth_stencil, &render_pass.depth_stencil) {
+        let declared_resolve = expected.resolve_format.is_some();
         validate_framebuffer_attachment(
             state,
             attachment,
@@ -658,9 +907,51 @@ fn validate_framebuffer_desc(
             desc.width,
             desc.height,
             desc.layers,
-            false,
+            declared_resolve,
         )
         .map_err(|error| attachment_error(0, "depth/stencil", error))?;
+        if declared_resolve && attachment.resolve_view.is_none() {
+            return Err(attachment_error(
+                0,
+                "depth/stencil",
+                RhiError::InvalidArgument(
+                    "render pass declares a depth/stencil resolve attachment but framebuffer has no resolve view"
+                        .to_string(),
+                ),
+            ));
+        }
+        if !declared_resolve && attachment.resolve_view.is_some() {
+            return Err(attachment_error(
+                0,
+                "depth/stencil",
+                RhiError::InvalidArgument(
+                    "framebuffer provides a depth/stencil resolve view not declared by render pass"
+                        .to_string(),
+                ),
+            ));
+        }
+        validate_transient_attachment_ops(
+            state,
+            attachment.view,
+            expected.load_op,
+            expected.store_op,
+        )
+        .map_err(|error| attachment_error(0, "depth/stencil", error))?;
+        if expected.stencil_load_op == Some(AttachmentLoadOp::Load)
+            || expected.stencil_store_op == Some(AttachmentStoreOp::Store)
+        {
+            validate_transient_attachment_ops(
+                state,
+                attachment.view,
+                expected
+                    .stencil_load_op
+                    .unwrap_or(AttachmentLoadOp::DontCare),
+                expected
+                    .stencil_store_op
+                    .unwrap_or(AttachmentStoreOp::DontCare),
+            )
+            .map_err(|error| attachment_error(0, "depth/stencil", error))?;
+        }
     }
     for (index, (attachment, expected)) in desc
         .input_attachments
@@ -680,6 +971,41 @@ fn validate_framebuffer_desc(
             false,
         )
         .map_err(|error| attachment_error(index, "input", error))?;
+    }
+    Ok(())
+}
+
+fn validate_transient_attachment_ops(
+    state: &DeviceState,
+    view: TextureViewHandle,
+    load_op: AttachmentLoadOp,
+    store_op: AttachmentStoreOp,
+) -> Result<(), RhiError> {
+    let view_desc = &state
+        .texture_views
+        .get(view)
+        .ok_or(RhiError::InvalidHandle("texture view"))?
+        .desc;
+    let texture = state
+        .textures
+        .get(view_desc.texture)
+        .ok_or(RhiError::InvalidHandle("texture"))?;
+    if !texture
+        .desc
+        .usage
+        .contains(TextureUsage::TRANSIENT_ATTACHMENT)
+    {
+        return Ok(());
+    }
+    if load_op == AttachmentLoadOp::Load {
+        return Err(RhiError::InvalidArgument(
+            "transient memoryless attachment cannot load existing contents".to_string(),
+        ));
+    }
+    if store_op == AttachmentStoreOp::Store {
+        return Err(RhiError::InvalidArgument(
+            "transient memoryless attachment cannot store contents".to_string(),
+        ));
     }
     Ok(())
 }
@@ -748,10 +1074,10 @@ fn validate_framebuffer_attachment(
         ));
     }
     match kind {
-        FramebufferAttachmentKind::Color | FramebufferAttachmentKind::Input => {
+        FramebufferAttachmentKind::Color => {
             if view_desc.aspect != TextureAspect::Color {
                 return Err(RhiError::InvalidArgument(
-                    "color or input attachment view must select the color aspect".to_string(),
+                    "color attachment view must select the color aspect".to_string(),
                 ));
             }
         }
@@ -763,6 +1089,23 @@ fn validate_framebuffer_attachment(
                 return Err(RhiError::InvalidArgument(
                     "depth/stencil attachment view must select the depth or combined aspect"
                         .to_string(),
+                ));
+            }
+        }
+        FramebufferAttachmentKind::Input => {
+            if expected_format.is_depth_stencil() {
+                if matches!(
+                    view_desc.aspect,
+                    TextureAspect::Color | TextureAspect::Stencil
+                ) {
+                    return Err(RhiError::InvalidArgument(
+                        "depth/stencil input attachment view must select the depth or combined aspect"
+                            .to_string(),
+                    ));
+                }
+            } else if view_desc.aspect != TextureAspect::Color {
+                return Err(RhiError::InvalidArgument(
+                    "input attachment view must select the color aspect".to_string(),
                 ));
             }
         }
@@ -783,7 +1126,7 @@ fn validate_framebuffer_attachment(
     if let Some(resolve) = attachment.resolve_view {
         if !allow_resolve {
             return Err(RhiError::InvalidArgument(
-                "depth/stencil resolve attachments are not supported".to_string(),
+                "render pass does not declare a resolve attachment for this attachment".to_string(),
             ));
         }
         if expected_sample_count <= 1 {
@@ -807,18 +1150,47 @@ fn validate_framebuffer_attachment(
                 "resolve target texture must have sample count 1".to_string(),
             ));
         }
-        if resolve_desc.aspect != TextureAspect::Color {
-            return Err(RhiError::InvalidArgument(
-                "resolve target view must select the color aspect".to_string(),
-            ));
-        }
-        if !resolve_texture
-            .usage
-            .contains(TextureUsage::COLOR_ATTACHMENT)
-        {
-            return Err(RhiError::InvalidArgument(
-                "resolve target texture is missing COLOR_ATTACHMENT usage".to_string(),
-            ));
+        match kind {
+            FramebufferAttachmentKind::Color => {
+                if resolve_desc.aspect != TextureAspect::Color {
+                    return Err(RhiError::InvalidArgument(
+                        "color resolve target view must select the color aspect".to_string(),
+                    ));
+                }
+                if !resolve_texture
+                    .usage
+                    .contains(TextureUsage::COLOR_ATTACHMENT)
+                {
+                    return Err(RhiError::InvalidArgument(
+                        "resolve target texture is missing COLOR_ATTACHMENT usage".to_string(),
+                    ));
+                }
+            }
+            FramebufferAttachmentKind::DepthStencil => {
+                if matches!(
+                    resolve_desc.aspect,
+                    TextureAspect::Color | TextureAspect::Stencil
+                ) {
+                    return Err(RhiError::InvalidArgument(
+                        "depth/stencil resolve target view must select the depth or combined aspect"
+                            .to_string(),
+                    ));
+                }
+                if !resolve_texture
+                    .usage
+                    .contains(TextureUsage::DEPTH_STENCIL_ATTACHMENT)
+                {
+                    return Err(RhiError::InvalidArgument(
+                        "depth/stencil resolve target texture is missing DEPTH_STENCIL_ATTACHMENT usage"
+                            .to_string(),
+                    ));
+                }
+            }
+            FramebufferAttachmentKind::Input => {
+                return Err(RhiError::InvalidArgument(
+                    "input attachments cannot declare resolve targets".to_string(),
+                ));
+            }
         }
         if resolve_desc.mip_level_count != 1 {
             return Err(RhiError::InvalidArgument(

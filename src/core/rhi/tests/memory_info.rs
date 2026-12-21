@@ -66,3 +66,29 @@ fn memory_info_tracks_null_resources_and_mappings() {
     assert_eq!(info.allocated_bytes, 0);
     assert_eq!(info.mapped_bytes, 0);
 }
+
+#[test]
+fn memory_statistics_and_heap_budgets_track_null_resources() {
+    let device = device();
+    let empty_stats = device.memory_statistics().unwrap();
+    assert_eq!(empty_stats.allocation_count, 0);
+    assert_eq!(empty_stats.allocation_bytes, 0);
+    assert!(device.memory_heap_budgets().unwrap().is_empty());
+
+    let buffer = device
+        .create_buffer(BufferDesc {
+            size: 256,
+            usage: BufferUsage::UNIFORM,
+            memory: MemoryKind::DeviceLocal,
+            initial_state: BufferState::new(PipelineStage::NONE, AccessFlags::NONE),
+        })
+        .unwrap();
+    let stats = device.memory_statistics().unwrap();
+    assert_eq!(stats.block_count, 1);
+    assert_eq!(stats.allocation_count, 1);
+    assert_eq!(stats.block_bytes, 256);
+    assert_eq!(stats.allocation_bytes, 256);
+    device.destroy_buffer(buffer).unwrap();
+    assert_eq!(device.memory_statistics().unwrap().allocation_count, 0);
+    assert_eq!(device.memory_statistics().unwrap().allocation_bytes, 0);
+}

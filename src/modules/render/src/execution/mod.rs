@@ -17,5 +17,5 @@ pub use executor::{
 pub use frame_data::{FrameDataPrepareContext, FrameDataPrepareRecorder, prepare_frame_data};
 pub use resources::{
     GpuResource, RenderError, RenderResources, buffer_state_for, preferred_texture_format,
-    texture_state_for,
+    texture_state_for, texture_state_for_format,
 };

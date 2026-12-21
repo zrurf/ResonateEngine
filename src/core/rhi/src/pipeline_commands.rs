@@ -1,6 +1,6 @@
 //! Pipeline binding, push constants, input assembly, and draw/dispatch recording.
 
-use crate::commands::encoder_name;
+use crate::commands::{check_recording_thread, encoder_name};
 use crate::device::Device;
 use crate::error::RhiError;
 use crate::handles::{
@@ -23,7 +23,7 @@ impl Device {
         list: CommandListHandle,
         pipeline: GraphicsPipelineHandle,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let (command_list, framebuffer) =
             require_render_encoder(&state, list, "set_graphics_pipeline")?;
         let desc = state
@@ -49,10 +49,12 @@ impl Device {
                 desc.subpass, command_list.encoder_state.subpass
             )));
         }
+        let changed = command_list.encoder_state.graphics_pipeline != Some(pipeline);
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_set_graphics_pipeline(list, pipeline)?;
         }
-        let changed = command_list.encoder_state.graphics_pipeline != Some(pipeline);
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -73,15 +75,17 @@ impl Device {
         list: CommandListHandle,
         pipeline: ComputePipelineHandle,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let command_list = require_compute_encoder(&state, list, "set_compute_pipeline")?;
         if state.compute_pipelines.get(pipeline).is_none() {
             return Err(RhiError::InvalidHandle("compute pipeline"));
         }
+        let changed = command_list.encoder_state.compute_pipeline != Some(pipeline);
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_set_compute_pipeline(list, pipeline)?;
         }
-        let changed = command_list.encoder_state.compute_pipeline != Some(pipeline);
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -105,7 +109,7 @@ impl Device {
         dynamic_offsets: &[u32],
     ) -> Result<(), RhiError> {
         let caps = self.caps();
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let command_list = require_graphics_or_compute_encoder(&state, list, "bind_binding_set")?;
         let encoder = command_list
             .encoder
@@ -212,16 +216,19 @@ impl Device {
                 )));
             }
         }
+        let encoder_kind = encoder.kind();
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_bind_binding_set(
                 list,
-                encoder.kind(),
+                encoder_kind,
                 layout_handle,
                 group,
                 set,
                 dynamic_offsets,
             )?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -246,7 +253,7 @@ impl Device {
         data: &[u8],
     ) -> Result<(), RhiError> {
         let caps = self.caps();
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let command_list = require_graphics_or_compute_encoder(&state, list, "push_constants")?;
         let encoder = command_list
             .encoder
@@ -315,9 +322,11 @@ impl Device {
                 )));
             }
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_push_constants(list, layout_handle, stages, offset, data)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -337,7 +346,7 @@ impl Device {
         buffer: BufferHandle,
         offset: u64,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let (command_list, _) = require_render_encoder(&state, list, "set_vertex_buffer")?;
         let pipeline_handle = command_list
             .encoder_state
@@ -381,9 +390,11 @@ impl Device {
                 "vertex buffer offset must be a multiple of 4".to_string(),
             ));
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_set_vertex_buffer(list, slot, buffer, offset)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -409,7 +420,7 @@ impl Device {
         offset: u64,
         format: IndexFormat,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let (command_list, _) = require_render_encoder(&state, list, "set_index_buffer")?;
         if command_list.encoder_state.graphics_pipeline.is_none() {
             return Err(RhiError::InvalidArgument(
@@ -442,9 +453,11 @@ impl Device {
                 desc.size
             )));
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_set_index_buffer(list, buffer, offset, format)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -467,12 +480,14 @@ impl Device {
         list: CommandListHandle,
         viewport: Viewport,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         require_render_encoder(&state, list, "set_viewport")?;
         validate_viewport(viewport)?;
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_set_viewport(list, viewport)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -489,7 +504,7 @@ impl Device {
         list: CommandListHandle,
         scissor: Rect2D,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let (_, framebuffer) = require_render_encoder(&state, list, "set_scissor")?;
         validate_scissor(scissor)?;
         let framebuffer_desc = state
@@ -505,9 +520,11 @@ impl Device {
                 "scissor rectangle exceeds the framebuffer dimensions".to_string(),
             ));
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_set_scissor(list, scissor)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -527,7 +544,7 @@ impl Device {
         first_vertex: u32,
         first_instance: u32,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let (command_list, _) = require_render_encoder(&state, list, "draw")?;
         let pipeline_handle = command_list
             .encoder_state
@@ -589,6 +606,7 @@ impl Device {
                 )));
             }
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_draw(
                 list,
@@ -598,6 +616,7 @@ impl Device {
                 first_instance,
             )?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -623,7 +642,7 @@ impl Device {
         base_vertex: i32,
         first_instance: u32,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let (command_list, _) = require_render_encoder(&state, list, "draw_indexed")?;
         let pipeline_handle = command_list
             .encoder_state
@@ -713,6 +732,7 @@ impl Device {
                 )));
             }
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_draw_indexed(
                 list,
@@ -723,6 +743,7 @@ impl Device {
                 first_instance,
             )?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -746,7 +767,7 @@ impl Device {
         offset: u64,
         indexed: bool,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let (command_list, _) = require_render_encoder(&state, list, "draw_indirect")?;
         let pipeline_handle = command_list
             .encoder_state
@@ -789,9 +810,11 @@ impl Device {
         } else {
             IndirectDrawKind::Draw
         };
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_draw_indirect(list, buffer, offset, indexed)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -812,7 +835,7 @@ impl Device {
         buffer: BufferHandle,
         offset: u64,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let command_list = require_compute_encoder(&state, list, "dispatch_indirect")?;
         if command_list.encoder_state.compute_pipeline.is_none() {
             return Err(RhiError::InvalidArgument(
@@ -820,9 +843,11 @@ impl Device {
             ));
         }
         validate_indirect_argument_buffer(&state, buffer, offset, 12)?;
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_dispatch_indirect(list, buffer, offset)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -843,16 +868,18 @@ impl Device {
         y: u32,
         z: u32,
     ) -> Result<(), RhiError> {
-        let mut state = self.lock_state();
+        let state = self.lock_state();
         let command_list = require_compute_encoder(&state, list, "dispatch")?;
         if command_list.encoder_state.compute_pipeline.is_none() {
             return Err(RhiError::InvalidArgument(
                 "set a compute pipeline before dispatching".to_string(),
             ));
         }
+        drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_dispatch(list, x, y, z)?;
         }
+        let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
@@ -909,6 +936,7 @@ fn require_recording(
     if command_list.state != CommandListState::Recording {
         return Err(RhiError::CommandListNotRecording);
     }
+    check_recording_thread(command_list)?;
     Ok(command_list)
 }
 
