@@ -1,0 +1,269 @@
+//! Runnable performance baseline covering ECS, Session, EventRouter, and assets.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use resonate_assets::{ChunkStore, ContentHash, MemoryVolume};
+use resonate_ecs::{CommandBuffer, ComponentValue, Phase, QueryFilter, SystemSpec, World};
+use resonate_events::{ConnectionSpec, EventRouter, OverflowPolicy, PortDesc, PortKind};
+use resonate_runtime::Session;
+use resonate_schemas::{ComponentType, TypeLayout, stable_type_id};
+
+fn health_component() -> ComponentType {
+    let qualified = "smoke.Health";
+    ComponentType {
+        type_id: stable_type_id(qualified),
+        qualified_name: qualified.to_string(),
+        module: "smoke".to_string(),
+        name: "Health".to_string(),
+        version: 1,
+        derived: false,
+        fields: Vec::new(),
+        layout: TypeLayout { size: 4, align: 4 },
+        layout_hash: "hash-Health".to_string(),
+        migrations: Vec::new(),
+    }
+}
+
+mod window_preview;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        print_usage();
+        return;
+    }
+    if args.iter().any(|arg| arg == "--window") {
+        let options = match window_preview::PreviewOptions::parse(&args) {
+            Ok(options) => options,
+            Err(message) => {
+                eprintln!("error: {message}");
+                print_usage();
+                std::process::exit(2);
+            }
+        };
+        if let Err(error) = window_preview::run(options) {
+            eprintln!("window preview failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if !args.is_empty() {
+        eprintln!("error: unknown argument '{}'", args[0]);
+        print_usage();
+        std::process::exit(2);
+    }
+    ecs_benchmark();
+    session_benchmark();
+    event_router_benchmark();
+    asset_benchmark();
+}
+
+fn ecs_benchmark() {
+    const ENTITIES: usize = 100_000;
+    const TICKS: usize = 50;
+    let health = health_component();
+    let health_id = health.type_id;
+    let mut world = World::new();
+    world.register_component(health).unwrap();
+
+    let started = Instant::now();
+    let mut commands = CommandBuffer::new();
+    for value in 0..ENTITIES {
+        commands.spawn([ComponentValue::new(
+            health_id,
+            (value as i32).to_ne_bytes().to_vec(),
+        )]);
+    }
+    let result = world.commit_one(&mut commands);
+    assert!(result.errors.is_empty());
+    let spawn_elapsed = started.elapsed();
+
+    world
+        .add_system(
+            SystemSpec::new("perf.health", Phase::Update).writes(health_id),
+            move |context| {
+                context
+                    .visit_query_blocks(QueryFilter::new().with(health_id), &[health_id], |view| {
+                        let column = &view.columns[0];
+                        for row in 0..view.entity_count as usize {
+                            // SAFETY: column points to entity_count rows of Health.
+                            unsafe {
+                                *(column.data.add(row * column.stride as usize) as *mut i32) += 1;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            },
+        )
+        .unwrap();
+
+    let started = Instant::now();
+    for _ in 0..TICKS {
+        world.run_phase(Phase::Update, None).unwrap();
+    }
+    let elapsed = started.elapsed();
+    let entity_updates = (ENTITIES * TICKS) as f64;
+    println!(
+        "ecs spawn_entities={} spawn_ms={:.3} ticks={} tick_s={:.1} entity_updates_s={:.0}",
+        ENTITIES,
+        spawn_elapsed.as_secs_f64() * 1e3,
+        TICKS,
+        TICKS as f64 / elapsed.as_secs_f64(),
+        entity_updates / elapsed.as_secs_f64()
+    );
+}
+
+fn session_benchmark() {
+    const ENTITIES: usize = 20_000;
+    const FRAMES: usize = 200;
+    let health = health_component();
+    let health_id = health.type_id;
+    let mut world = World::new();
+    world.register_component(health).unwrap();
+    let mut commands = CommandBuffer::new();
+    for value in 0..ENTITIES {
+        commands.spawn([ComponentValue::new(
+            health_id,
+            (value as i32).to_ne_bytes().to_vec(),
+        )]);
+    }
+    let result = world.commit_one(&mut commands);
+    assert!(result.errors.is_empty());
+    world
+        .add_system(
+            SystemSpec::new("perf.session.health", Phase::Update).writes(health_id),
+            move |context| {
+                context
+                    .visit_query_blocks(QueryFilter::new().with(health_id), &[health_id], |view| {
+                        let column = &view.columns[0];
+                        for row in 0..view.entity_count as usize {
+                            // SAFETY: column points to entity_count rows of Health.
+                            unsafe {
+                                *(column.data.add(row * column.stride as usize) as *mut i32) += 1;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            },
+        )
+        .unwrap();
+    let mut session = Session::new(world, Duration::from_millis(16)).unwrap();
+    let started = Instant::now();
+    for _ in 0..FRAMES {
+        session
+            .run_frame(Duration::from_millis(16), None, None)
+            .unwrap();
+    }
+    let elapsed = started.elapsed();
+    println!(
+        "session entities={} frames={} frame_ms={:.3} frames_s={:.1}",
+        ENTITIES,
+        FRAMES,
+        elapsed.as_secs_f64() * 1e3 / FRAMES as f64,
+        FRAMES as f64 / elapsed.as_secs_f64()
+    );
+}
+
+fn event_router_benchmark() {
+    const MESSAGES: usize = 100_000;
+    let mut router = EventRouter::new();
+    let receive = router
+        .add_port(PortDesc::new(
+            PortKind::Receive,
+            1,
+            "perf",
+            MESSAGES,
+            OverflowPolicy::DropOldest,
+        ))
+        .unwrap();
+    let send = router
+        .add_port(PortDesc::new(
+            PortKind::Send,
+            1,
+            "perf",
+            MESSAGES,
+            OverflowPolicy::Reject,
+        ))
+        .unwrap();
+    router
+        .connect(ConnectionSpec::Asymmetric {
+            sends: vec![send],
+            receives: vec![receive],
+        })
+        .unwrap();
+    let payload: Arc<[u8]> = Arc::from([7u8; 8]);
+    let started = Instant::now();
+    for _ in 0..MESSAGES {
+        router.send(send, Arc::clone(&payload), 0).unwrap();
+    }
+    let delivered = router.receive(receive).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(delivered.len(), MESSAGES);
+    println!(
+        "events_router messages={} elapsed_ms={:.3} messages_s={:.0}",
+        MESSAGES,
+        elapsed.as_secs_f64() * 1e3,
+        MESSAGES as f64 / elapsed.as_secs_f64()
+    );
+}
+
+fn asset_benchmark() {
+    const CHUNK_BYTES: usize = 4 * 1024 * 1024;
+    const HASH_ROUNDS: usize = 5;
+    const READ_ROUNDS: usize = 10;
+    let data = vec![0xA5u8; CHUNK_BYTES];
+    let started = Instant::now();
+    let mut hash = ContentHash::hash([]);
+    for _ in 0..HASH_ROUNDS {
+        hash = ContentHash::hash(&data);
+    }
+    let hash_elapsed = started.elapsed();
+    let hash_mb_s = (CHUNK_BYTES * HASH_ROUNDS) as f64 / 1e6 / hash_elapsed.as_secs_f64();
+    println!(
+        "assets blake3 chunk_mb={:.1} rounds={} mb_s={:.1}",
+        CHUNK_BYTES as f64 / (1024.0 * 1024.0),
+        HASH_ROUNDS,
+        hash_mb_s
+    );
+
+    let mut volume = MemoryVolume::new();
+    volume
+        .insert(ChunkStore::locator_for(&hash), data.clone())
+        .unwrap();
+    let store = ChunkStore::new(Arc::new(volume));
+    let started = Instant::now();
+    for _ in 0..READ_ROUNDS {
+        let bytes = store.read_chunk(&hash).unwrap();
+        assert_eq!(bytes.len(), CHUNK_BYTES);
+    }
+    let read_elapsed = started.elapsed();
+    let read_mb_s = (CHUNK_BYTES * READ_ROUNDS) as f64 / 1e6 / read_elapsed.as_secs_f64();
+    println!(
+        "assets chunk_store verify_reads={} mb_s={:.1}",
+        READ_ROUNDS, read_mb_s
+    );
+}
+
+fn print_usage() {
+    println!(
+        "Resonate smoke harness
+
+usage:
+    resonate-smoke                         run headless performance baseline
+    resonate-smoke --window [options]      open a real Win32 + Vulkan preview window
+
+window options:
+    --width <pixels>    initial client width (default 1280)
+    --height <pixels>   initial client height (default 720)
+    --frames <count>    exit after presenting count frames
+    --immediate         request Immediate present mode when supported
+    --title <text>      window title
+    --validation        enable VK_LAYER_KHRONOS_validation when available
+    --pipeline-cache <path>
+                        load/save a persisted pipeline cache blob
+    --help, -h          show this help"
+    );
+}

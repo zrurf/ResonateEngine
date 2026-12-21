@@ -1,0 +1,72 @@
+[workspace]
+resolver = "3"
+members = [
+    "src/common/diagnostics",
+    "src/common/math",
+    "src/common/memory",
+    "src/common/platform",
+    "src/common/task",
+    "src/core/schemas",
+    "src/core/abi",
+    "src/core/assets",
+    "src/core/clr",
+    "src/core/ecs",
+    "src/core/events",
+    "src/core/input",
+    "src/core/runtime",
+    "src/core/rhi",
+    "src/core/rhi-vulkan",
+    "src/core/scene",
+    "src/modules/render",
+    "src/tools/schemac",
+    "src/tools/smoke",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+resonate-abi = { path = "src/core/abi" }
+resonate-assets = { path = "src/core/assets" }
+resonate-clr = { path = "src/core/clr" }
+resonate-diagnostics = { path = "src/common/diagnostics" }
+resonate-ecs = { path = "src/core/ecs" }
+resonate-events = { path = "src/core/events" }
+resonate-input = { path = "src/core/input" }
+resonate-memory = { path = "src/common/memory" }
+resonate-platform = { path = "src/common/platform" }
+resonate-render = { path = "src/modules/render" }
+resonate-rhi = { path = "src/core/rhi" }
+resonate-rhi-vulkan = { path = "src/core/rhi-vulkan" }
+resonate-runtime = { path = "src/core/runtime" }
+resonate-scene = { path = "src/core/scene" }
+resonate-schemas = { path = "src/core/schemas" }
+resonate-task = { path = "src/common/task" }
+
+blake3 = "1"
+clap = { version = "4.6", features = ["derive"] }
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more", "allocator-api2", "equivalent", "raw-entry"] }
+mimalloc = { git = "https://github.com/microsoft/mimalloc", tag = "v3.7.2" }
+parking_lot = "0.13"
+quick-xml = "0.42"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.dev.package.mimalloc-sys]
+opt-level = 3

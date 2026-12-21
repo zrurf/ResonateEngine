@@ -1,0 +1,20 @@
+[package]
+name = "resonate-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
+checked = []
+
+[dependencies]
+hashbrown.workspace = true
+mimalloc = { workspace = true, optional = true }
+parking_lot.workspace = true
+thiserror.workspace = true

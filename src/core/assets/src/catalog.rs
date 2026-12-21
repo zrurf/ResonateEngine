@@ -1,0 +1,160 @@
+use std::collections::BTreeMap;
+
+use crate::{AssetError, AssetId, ContentHash};
+
+/// Dependency strength of one asset record reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AssetDependencyKind {
+    Strong,
+    Optional,
+    Weak,
+}
+
+/// One cooked asset dependency entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AssetDependency {
+    pub asset_id: AssetId,
+    pub kind: AssetDependencyKind,
+}
+
+/// Immutable-style runtime record describing one cooked asset product.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetRecord {
+    pub id: AssetId,
+    pub kind: u64,
+    pub format_version: u32,
+    pub chunks: Vec<ContentHash>,
+    pub size_hint: u64,
+    pub dependencies: Vec<AssetDependency>,
+}
+
+/// Compatibility metadata carried by a catalog snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogCompatibility {
+    pub format_version: u32,
+    pub engine_version: Option<String>,
+    pub target_platform: Option<String>,
+}
+
+impl Default for CatalogCompatibility {
+    fn default() -> Self {
+        Self {
+            format_version: 1,
+            engine_version: None,
+            target_platform: None,
+        }
+    }
+}
+
+impl CatalogCompatibility {
+    pub fn new(format_version: u32) -> Self {
+        Self {
+            format_version,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_engine_version(mut self, version: impl Into<String>) -> Self {
+        self.engine_version = Some(version.into());
+        self
+    }
+
+    pub fn with_target_platform(mut self, platform: impl Into<String>) -> Self {
+        self.target_platform = Some(platform.into());
+        self
+    }
+
+    /// Check catalog compatibility against the host expectation.
+    ///
+    /// `None` host fields mean the host does not constrain that dimension;
+    /// `"any"` in either platform field matches every platform.
+    pub fn validate_against(&self, host: &CatalogCompatibility) -> Result<(), AssetError> {
+        if self.format_version != host.format_version {
+            return Err(AssetError::CatalogIncompatible(format!(
+                "catalog format version {} does not match host format version {}",
+                self.format_version, host.format_version
+            )));
+        }
+        if let (Some(catalog_engine), Some(host_engine)) =
+            (&self.engine_version, &host.engine_version)
+            && catalog_engine != host_engine
+        {
+            return Err(AssetError::CatalogIncompatible(format!(
+                "catalog engine version '{catalog_engine}' does not match host '{host_engine}'"
+            )));
+        }
+        if let (Some(catalog_platform), Some(host_platform)) =
+            (&self.target_platform, &host.target_platform)
+            && catalog_platform != "any"
+            && host_platform != "any"
+            && catalog_platform != host_platform
+        {
+            return Err(AssetError::CatalogIncompatible(format!(
+                "catalog target platform '{catalog_platform}' does not match host '{host_platform}'"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Snapshot of asset records for one catalog generation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssetCatalog {
+    generation: u64,
+    entries: BTreeMap<AssetId, AssetRecord>,
+    compatibility: CatalogCompatibility,
+}
+
+impl AssetCatalog {
+    pub fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            entries: BTreeMap::new(),
+            compatibility: CatalogCompatibility::default(),
+        }
+    }
+
+    pub fn with_compatibility(generation: u64, compatibility: CatalogCompatibility) -> Self {
+        Self {
+            generation,
+            entries: BTreeMap::new(),
+            compatibility,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn compatibility(&self) -> &CatalogCompatibility {
+        &self.compatibility
+    }
+
+    pub fn insert(&mut self, record: AssetRecord) -> Option<AssetRecord> {
+        self.entries.insert(record.id, record)
+    }
+
+    pub fn remove(&mut self, id: AssetId) -> Option<AssetRecord> {
+        self.entries.remove(&id)
+    }
+
+    pub fn get(&self, id: AssetId) -> Option<&AssetRecord> {
+        self.entries.get(&id)
+    }
+
+    pub fn contains(&self, id: AssetId) -> bool {
+        self.entries.contains_key(&id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &AssetRecord> {
+        self.entries.values()
+    }
+}

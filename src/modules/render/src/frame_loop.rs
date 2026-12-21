@@ -1,0 +1,664 @@
+//! Render frame loop coordinating Presenter acquisition/presentation with
+//! RenderFrameDriver preparation, cached resources, and command submission.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use resonate_platform::PlatformBackend;
+use resonate_rhi::{Device, PresentResult, QueryPoolDesc, QueryPoolHandle, QueryType, RhiError};
+use thiserror::Error;
+
+use crate::execution::{
+    ExecutedCommands, FrameDataPrepareRecorder, GpuResource, PassRecorder, RenderError,
+    RenderExecutionError, RenderFrameDriver, RenderQueues, RenderTiming,
+};
+use crate::graph::{
+    ExecutionPlan, GraphError, RenderGraph, ResolutionPlan, ResourceId, ViewportExtent,
+};
+use crate::presentation::{
+    AcquireOutcome, AcquiredFrame, FramePlan, FramePoll, Presenter, PresenterError,
+    ResolutionDecision,
+};
+
+/// Result of one [`RenderFrameLoop::render_frame`] attempt.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameOutcome {
+    WaitForPresent {
+        in_flight: u32,
+        max_frames_in_flight: u32,
+    },
+    OutOfDate,
+    Presented {
+        frame: AcquiredFrame,
+        result: PresentResult,
+        render_scale: Option<f32>,
+        submissions: usize,
+        plan: FramePlan,
+        started_at: Duration,
+    },
+}
+
+/// Host-provided frame pacing wait hook. The renderer computes a
+/// [`FramePlan`] with a deterministic wait duration; the host translates that
+/// into a platform timer wait and reports the monotonic timestamp when the
+/// frame actually starts.
+pub trait FrameWait {
+    fn wait_until(&mut self, plan: FramePlan, now: Duration) -> Duration;
+}
+
+/// Deterministic wait hook that performs no sleeping and advances the frame
+/// clock directly to the planned start timestamp.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ImmediateFrameWait;
+
+impl FrameWait for ImmediateFrameWait {
+    fn wait_until(&mut self, plan: FramePlan, _now: Duration) -> Duration {
+        plan.scheduled_at
+    }
+}
+
+/// Errors from frame-loop orchestration.
+#[derive(Debug, Error)]
+pub enum FrameLoopError {
+    #[error("presenter error: {0}")]
+    Presenter(#[from] PresenterError),
+    #[error("render execution error: {0}")]
+    Execution(#[from] RenderExecutionError),
+    #[error("frame data error: {0}")]
+    Data(#[from] RenderError),
+    #[error("RHI error: {0}")]
+    Rhi(#[from] RhiError),
+    #[error("swapchain has no images for presentation")]
+    NoSwapchainImages,
+    #[error("render graph error: {0}")]
+    Graph(#[from] GraphError),
+    #[error("GPU timing slot count must be in [1, 1024], got {0}")]
+    InvalidTimingSlotCount(u32),
+    #[error("GPU timing is already enabled")]
+    TimingAlreadyEnabled,
+    #[error("GPU timing still has frames in flight")]
+    TimingInFlight,
+}
+
+#[derive(Debug)]
+struct PendingFrame {
+    commands: ExecutedCommands,
+    timing_slot: Option<u32>,
+}
+
+#[derive(Debug)]
+struct FrameTimingState {
+    pool: QueryPoolHandle,
+    in_use: Vec<bool>,
+    last_completed: Option<Duration>,
+    generation: u64,
+    observed_generation: u64,
+}
+
+fn resolve_timing_slot(
+    device: &Device,
+    timing: &mut Option<FrameTimingState>,
+    slot: u32,
+) -> Result<(), FrameLoopError> {
+    let Some(state) = timing.as_mut() else {
+        return Ok(());
+    };
+    let results = device.query_pool_results(state.pool, slot * 2, 2)?;
+    let _ = device.reset_query_pool(state.pool, slot * 2, 2);
+    if let (Some(start), Some(end)) = (results[0], results[1])
+        && end >= start
+    {
+        let frequency = device.caps().timestamp_frequency_hz;
+        if frequency > 0 {
+            let ticks = u128::from(end - start);
+            let total_nanos = ticks.saturating_mul(1_000_000_000) / u128::from(frequency);
+            let seconds = (total_nanos / 1_000_000_000).min(u128::from(u64::MAX)) as u64;
+            let nanos = (total_nanos % 1_000_000_000) as u32;
+            state.last_completed = Some(Duration::new(seconds, nanos));
+            state.generation = state.generation.saturating_add(1);
+        }
+    }
+    if let Some(used) = state.in_use.get_mut(slot as usize) {
+        *used = false;
+    }
+    Ok(())
+}
+
+fn release_timing_slot(timing: &mut Option<FrameTimingState>, slot: u32) {
+    if let Some(state) = timing.as_mut()
+        && let Some(used) = state.in_use.get_mut(slot as usize)
+    {
+        *used = false;
+    }
+}
+
+/// Frame wait hook backed by a `resonate-platform` backend.
+///
+/// The scheduled wait is forwarded to [`PlatformBackend::wait_events`] so the
+/// call is interruptible by platform events and uses the backend's native wait
+/// primitive. The returned start timestamp comes from the platform monotonic
+/// clock, which must match the clock domain used for the `now` values passed
+/// to [`RenderFrameLoop::render_frame_with_wait`].
+#[derive(Debug, Clone, Copy)]
+pub struct PlatformFrameWait<'a, P: PlatformBackend + ?Sized> {
+    platform: &'a P,
+}
+
+impl<'a, P: PlatformBackend + ?Sized> PlatformFrameWait<'a, P> {
+    pub fn new(platform: &'a P) -> Self {
+        Self { platform }
+    }
+
+    /// Current platform monotonic timestamp as a `Duration`.
+    pub fn now(&self) -> Duration {
+        self.platform.mono_now().as_duration()
+    }
+}
+
+impl<P: PlatformBackend + ?Sized> FrameWait for PlatformFrameWait<'_, P> {
+    fn wait_until(&mut self, plan: FramePlan, _now: Duration) -> Duration {
+        if !plan.wait.is_zero() {
+            let _woken = self.platform.wait_events(plan.wait);
+        }
+        self.platform.mono_now().as_duration()
+    }
+}
+
+/// Owns a Presenter and RenderFrameDriver and runs the per-frame
+/// acquire -> prepare -> execute -> present sequence, keeping completion fences
+/// alive with their submitted commands until drained.
+#[derive(Debug)]
+pub struct RenderFrameLoop {
+    presenter: Presenter,
+    driver: RenderFrameDriver,
+    present_resource: ResourceId,
+    base_external: BTreeMap<ResourceId, GpuResource>,
+    pending_frames: Vec<PendingFrame>,
+    timing: Option<FrameTimingState>,
+}
+
+impl RenderFrameLoop {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        device: &Device,
+        presenter: Presenter,
+        graph: &RenderGraph,
+        plan: &ExecutionPlan,
+        resolution: &ResolutionPlan,
+        base_external: BTreeMap<ResourceId, GpuResource>,
+        present_resource: ResourceId,
+    ) -> Result<Self, FrameLoopError> {
+        let images = device.swapchain_images(presenter.swapchain())?;
+        let first = *images.first().ok_or(FrameLoopError::NoSwapchainImages)?;
+        let mut initial_external = base_external.clone();
+        initial_external.insert(present_resource, GpuResource::Texture(first));
+        let driver = RenderFrameDriver::new(device, graph, plan, resolution, &initial_external)?;
+        Ok(Self {
+            presenter,
+            driver,
+            present_resource,
+            base_external,
+            pending_frames: Vec::new(),
+            timing: None,
+        })
+    }
+
+    pub fn presenter(&self) -> &Presenter {
+        &self.presenter
+    }
+
+    pub fn presenter_mut(&mut self) -> &mut Presenter {
+        &mut self.presenter
+    }
+
+    pub fn driver(&self) -> &RenderFrameDriver {
+        &self.driver
+    }
+
+    pub fn driver_mut(&mut self) -> &mut RenderFrameDriver {
+        &mut self.driver
+    }
+
+    pub fn base_external(&self) -> &BTreeMap<ResourceId, GpuResource> {
+        &self.base_external
+    }
+
+    pub fn base_external_mut(&mut self) -> &mut BTreeMap<ResourceId, GpuResource> {
+        &mut self.base_external
+    }
+
+    pub fn present_resource(&self) -> ResourceId {
+        self.present_resource
+    }
+
+    pub fn pending_command_count(&self) -> usize {
+        self.pending_frames.len()
+    }
+
+    pub fn is_gpu_timing_enabled(&self) -> bool {
+        self.timing.is_some()
+    }
+
+    /// Last completed GPU frame duration measured with timestamp queries.
+    pub fn gpu_frame_timing(&self) -> Option<Duration> {
+        self.timing.as_ref().and_then(|state| state.last_completed)
+    }
+
+    /// Enable per-frame GPU timestamp queries using a ring of `slot_count`
+    /// query pairs. Frames that find all slots in use skip timing.
+    pub fn enable_gpu_timing(
+        &mut self,
+        device: &Device,
+        slot_count: u32,
+    ) -> Result<(), FrameLoopError> {
+        if self.timing.is_some() {
+            return Err(FrameLoopError::TimingAlreadyEnabled);
+        }
+        if !(1..=1024).contains(&slot_count) {
+            return Err(FrameLoopError::InvalidTimingSlotCount(slot_count));
+        }
+        let count = slot_count
+            .checked_mul(2)
+            .ok_or(FrameLoopError::InvalidTimingSlotCount(slot_count))?;
+        let pool = device.create_query_pool(QueryPoolDesc {
+            query_type: QueryType::Timestamp,
+            count,
+        })?;
+        self.timing = Some(FrameTimingState {
+            pool,
+            in_use: vec![false; slot_count as usize],
+            last_completed: None,
+            generation: 0,
+            observed_generation: 0,
+        });
+        Ok(())
+    }
+
+    /// Disable GPU timing and destroy its query pool. Fails while any frame
+    /// with a timing record is still in flight.
+    pub fn disable_gpu_timing(&mut self, device: &Device) -> Result<(), FrameLoopError> {
+        let Some(state) = self.timing.as_ref() else {
+            return Ok(());
+        };
+        let pool = state.pool;
+        self.drain_pending(device)?;
+        if self
+            .pending_frames
+            .iter()
+            .any(|pending| pending.timing_slot.is_some())
+        {
+            return Err(FrameLoopError::TimingInFlight);
+        }
+        device.destroy_query_pool(pool)?;
+        self.timing = None;
+        Ok(())
+    }
+
+    /// Drain completed frame commands and return the latest GPU frame timing.
+    pub fn poll_gpu_timing(&mut self, device: &Device) -> Result<Option<Duration>, FrameLoopError> {
+        self.drain_pending(device)?;
+        Ok(self.gpu_frame_timing())
+    }
+
+    /// Drain completed frames and feed each newly completed GPU frame time to
+    /// the dynamic resolution controller together with `cpu_frame_time`.
+    ///
+    /// Returns `None` when no new GPU timing sample completed since the last
+    /// call, or when GPU timing is not enabled.
+    pub fn observe_gpu_timing(
+        &mut self,
+        device: &Device,
+        cpu_frame_time: Duration,
+    ) -> Result<Option<ResolutionDecision>, FrameLoopError> {
+        self.drain_pending(device)?;
+        let (generation, gpu_frame_time) = match self.timing.as_ref() {
+            Some(state)
+                if state.generation > state.observed_generation
+                    && state.last_completed.is_some() =>
+            {
+                (state.generation, state.last_completed)
+            }
+            _ => return Ok(None),
+        };
+        let Some(gpu_frame_time) = gpu_frame_time else {
+            return Ok(None);
+        };
+        if let Some(state) = self.timing.as_mut() {
+            state.observed_generation = generation;
+        }
+        Ok(self
+            .presenter
+            .observe_frame_times(gpu_frame_time, cpu_frame_time)?)
+    }
+
+    /// Run one frame through pacing, acquisition, FrameData preparation,
+    /// cached graph execution, and presentation with a completion fence.
+    pub fn render_frame(
+        &mut self,
+        device: &Device,
+        queues: RenderQueues,
+        graph: &RenderGraph,
+        now: Duration,
+        prepare_recorder: &mut dyn FrameDataPrepareRecorder,
+        pass_recorder: &mut dyn PassRecorder,
+    ) -> Result<FrameOutcome, FrameLoopError> {
+        let mut wait = ImmediateFrameWait;
+        self.render_frame_with_wait(
+            device,
+            queues,
+            graph,
+            now,
+            &mut wait,
+            prepare_recorder,
+            pass_recorder,
+        )
+    }
+
+    /// Run one frame using a host-provided pacing wait hook. The hook is
+    /// called when the frame plan requires a non-zero wait and returns the
+    /// monotonic frame start timestamp reported in [`FrameOutcome::Presented`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_with_wait(
+        &mut self,
+        device: &Device,
+        queues: RenderQueues,
+        graph: &RenderGraph,
+        now: Duration,
+        waiter: &mut dyn FrameWait,
+        prepare_recorder: &mut dyn FrameDataPrepareRecorder,
+        pass_recorder: &mut dyn PassRecorder,
+    ) -> Result<FrameOutcome, FrameLoopError> {
+        self.drain_pending(device)?;
+        self.driver
+            .prepare_frame_data(prepare_recorder)
+            .map_err(FrameLoopError::Data)?;
+        if self.presenter.needs_recreate() {
+            return Ok(FrameOutcome::OutOfDate);
+        }
+        let plan = match self.presenter.plan_frame(now)? {
+            FramePoll::WaitForPresent {
+                in_flight,
+                max_frames_in_flight,
+            } => {
+                return Ok(FrameOutcome::WaitForPresent {
+                    in_flight,
+                    max_frames_in_flight,
+                });
+            }
+            FramePoll::Start(plan) => plan,
+        };
+        let started_at = if plan.wait.is_zero() {
+            now
+        } else {
+            waiter.wait_until(plan, now)
+        };
+        let acquired = match self.presenter.acquire_frame(device)? {
+            AcquireOutcome::Acquired(frame) => frame,
+            AcquireOutcome::OutOfDate => return Ok(FrameOutcome::OutOfDate),
+        };
+        let mut external = self.base_external.clone();
+        external.insert(
+            self.present_resource,
+            GpuResource::Texture(acquired.texture),
+        );
+        let timing_slot = self.timing.as_mut().and_then(|state| {
+            let slot = state.in_use.iter().position(|used| !used)? as u32;
+            state.in_use[slot as usize] = true;
+            Some(slot)
+        });
+        let timing = timing_slot
+            .zip(self.timing.as_ref())
+            .map(|(slot, state)| RenderTiming {
+                query_pool: state.pool,
+                start_query: slot * 2,
+                end_query: slot * 2 + 1,
+            });
+        let present_swapchain = self.presenter.swapchain();
+        let commands = match self.driver.execute_with_timing_and_presentation(
+            device,
+            queues,
+            graph,
+            &external,
+            pass_recorder,
+            timing,
+            Some(present_swapchain),
+        ) {
+            Ok(commands) => commands,
+            Err(error) => {
+                if let Some(slot) = timing_slot {
+                    release_timing_slot(&mut self.timing, slot);
+                }
+                let _ = self.presenter.abandon_frame(device);
+                return Err(error.into());
+            }
+        };
+        let submissions = commands.submissions().len();
+        let completion = commands.completion_fence();
+        let present_result = match completion {
+            Some((fence, value)) => {
+                match self
+                    .presenter
+                    .present_frame_with_fence(device, fence, value)
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        if let Some(slot) = timing_slot {
+                            release_timing_slot(&mut self.timing, slot);
+                        }
+                        let _ = commands.destroy(device);
+                        return Err(error.into());
+                    }
+                }
+            }
+            None => match self.presenter.present_frame(device) {
+                Ok(result) => result,
+                Err(error) => {
+                    if let Some(slot) = timing_slot {
+                        release_timing_slot(&mut self.timing, slot);
+                    }
+                    let _ = commands.destroy(device);
+                    return Err(error.into());
+                }
+            },
+        };
+        self.pending_frames.push(PendingFrame {
+            commands,
+            timing_slot,
+        });
+        Ok(FrameOutcome::Presented {
+            frame: acquired,
+            result: present_result,
+            render_scale: self.presenter.render_scale(),
+            submissions,
+            plan,
+            started_at,
+        })
+    }
+
+    fn drain_pending(&mut self, device: &Device) -> Result<(), FrameLoopError> {
+        self.drain_pending_inner(device, false)
+    }
+
+    fn drain_all_pending(&mut self, device: &Device) -> Result<(), FrameLoopError> {
+        self.drain_pending_inner(device, true)
+    }
+
+    fn drain_pending_inner(
+        &mut self,
+        device: &Device,
+        require_complete: bool,
+    ) -> Result<(), FrameLoopError> {
+        match self.presenter.wait_frame_completions(device) {
+            Ok(_) => {}
+            Err(PresenterError::FrameStillInFlight { .. }) if !require_complete => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let pending = std::mem::take(&mut self.pending_frames);
+        let mut first_error = None;
+        for frame in pending {
+            if let Some(slot) = frame.timing_slot
+                && let Err(error) = resolve_timing_slot(device, &mut self.timing, slot)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+            if let Err(error) = frame.commands.destroy(device)
+                && first_error.is_none()
+            {
+                first_error = Some(error.into());
+            }
+        }
+        self.driver.drain_retired(device);
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Update the internal render resolution while keeping the current
+    /// swapchain target. Cached graph objects are rebuilt only if the
+    /// resolution plan changes.
+    pub fn set_resolution(
+        &mut self,
+        device: &Device,
+        graph: &RenderGraph,
+        resolution: &ResolutionPlan,
+    ) -> Result<bool, FrameLoopError> {
+        let images = device.swapchain_images(self.presenter.swapchain())?;
+        let first = *images.first().ok_or(FrameLoopError::NoSwapchainImages)?;
+        let mut external = self.base_external.clone();
+        external.insert(self.present_resource, GpuResource::Texture(first));
+        let changed = self
+            .driver
+            .set_resolution(device, graph, resolution, &external)?;
+        if changed {
+            self.drain_pending(device)?;
+        }
+        Ok(changed)
+    }
+
+    /// Feed GPU/CPU frame times to the Presenter dynamic resolution
+    /// controller and return its decision.
+    pub fn observe_frame_times(
+        &mut self,
+        gpu_frame_time: Duration,
+        cpu_frame_time: Duration,
+    ) -> Result<Option<ResolutionDecision>, FrameLoopError> {
+        Ok(self
+            .presenter
+            .observe_frame_times(gpu_frame_time, cpu_frame_time)?)
+    }
+
+    /// Map the current dynamic resolution scale onto `base_extent` and apply
+    /// the resulting internal resolution plan.
+    pub fn apply_render_scale(
+        &mut self,
+        device: &Device,
+        graph: &RenderGraph,
+        base_extent: ViewportExtent,
+    ) -> Result<bool, FrameLoopError> {
+        let scale = self.presenter.render_scale().unwrap_or(1.0);
+        let width =
+            ((base_extent.width as f32 * scale).round() as u32).clamp(1, base_extent.width.max(1));
+        let height = ((base_extent.height as f32 * scale).round() as u32)
+            .clamp(1, base_extent.height.max(1));
+        let resolution = graph.resolve(ViewportExtent { width, height })?;
+        self.set_resolution(device, graph, &resolution)
+    }
+
+    /// Recreate the presenting swapchain after releasing cached views and
+    /// render-pass objects that reference old swapchain images. The pass
+    /// recorder releases graphics pipelines bound to cached render passes
+    /// after all frames have completed and before those passes are destroyed.
+    pub fn recreate(
+        &mut self,
+        device: &Device,
+        pass_recorder: &mut dyn PassRecorder,
+    ) -> Result<resonate_rhi::SwapchainInfo, FrameLoopError> {
+        self.drain_all_pending(device)?;
+        self.driver.drain_retired(device);
+        pass_recorder.release_graphics_pipelines(device)?;
+        self.driver.release_render_pass_objects(device)?;
+        Ok(self.presenter.recreate(device)?)
+    }
+
+    /// Resize the presenting surface and recreate its swapchain, releasing
+    /// cached swapchain image views first.
+    pub fn resize(
+        &mut self,
+        device: &Device,
+        width: u32,
+        height: u32,
+        pass_recorder: &mut dyn PassRecorder,
+    ) -> Result<resonate_rhi::SwapchainInfo, FrameLoopError> {
+        self.drain_all_pending(device)?;
+        self.driver.drain_retired(device);
+        pass_recorder.release_graphics_pipelines(device)?;
+        self.driver.release_render_pass_objects(device)?;
+        Ok(self.presenter.resize(device, width, height)?)
+    }
+
+    /// Resize the presenting surface, recreate its swapchain, and rebuild the
+    /// driver resolution plan for the new swapchain extent.
+    pub fn resize_and_resolve(
+        &mut self,
+        device: &Device,
+        graph: &RenderGraph,
+        width: u32,
+        height: u32,
+        pass_recorder: &mut dyn PassRecorder,
+    ) -> Result<resonate_rhi::SwapchainInfo, FrameLoopError> {
+        let info = self.resize(device, width, height, pass_recorder)?;
+        let resolution = graph.resolve(ViewportExtent {
+            width: info.width,
+            height: info.height,
+        })?;
+        self.set_resolution(device, graph, &resolution)?;
+        self.driver.drain_retired(device);
+        Ok(info)
+    }
+
+    /// Wait for outstanding frames, release pass-recorder pipelines and cached
+    /// objects, then shut down the swapchain and surface.
+    pub fn destroy(
+        mut self,
+        device: &Device,
+        pass_recorder: &mut dyn PassRecorder,
+    ) -> Result<(), FrameLoopError> {
+        // Do not tear down cached resources or presentation objects while a
+        // completion fence still reports GPU work in flight.
+        self.drain_all_pending(device)?;
+        let Self {
+            mut presenter,
+            driver,
+            mut timing,
+            ..
+        } = self;
+        let mut first_error = None;
+        if let Some(state) = timing.take()
+            && let Err(error) = device.destroy_query_pool(state.pool)
+            && first_error.is_none()
+        {
+            first_error = Some(error.into());
+        }
+        if let Err(error) = pass_recorder.release_graphics_pipelines(device)
+            && first_error.is_none()
+        {
+            first_error = Some(error.into());
+        }
+        if let Err(error) = driver.destroy(device)
+            && first_error.is_none()
+        {
+            first_error = Some(error.into());
+        }
+        if let Err(error) = presenter.shutdown(device)
+            && first_error.is_none()
+        {
+            first_error = Some(error.into());
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+}

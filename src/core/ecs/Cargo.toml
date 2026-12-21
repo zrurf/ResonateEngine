@@ -1,0 +1,17 @@
+[package]
+name = "resonate-ecs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+resonate-memory.workspace = true
+resonate-schemas.workspace = true
+resonate-task.workspace = true
+
+parking_lot.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <AssemblyName>Resonate.Builder</AssemblyName>
+    <RootNamespace>Resonate.Builder</RootNamespace>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src/**/*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.FileSystemGlobbing" Version="11.0.1" />
+    <PackageReference Include="System.CommandLine" Version="3.0.1" />
+    <PackageReference Include="Tomlyn" Version="2.11.6" />
+  </ItemGroup>
+</Project>

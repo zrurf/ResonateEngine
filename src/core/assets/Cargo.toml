@@ -1,0 +1,23 @@
+[package]
+name = "resonate-assets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+resonate-schemas.workspace = true
+resonate-task.workspace = true
+
+blake3.workspace = true
+hashbrown.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

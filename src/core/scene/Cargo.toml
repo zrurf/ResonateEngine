@@ -1,0 +1,15 @@
+[package]
+name = "resonate-scene"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+resonate-ecs.workspace = true
+resonate-schemas.workspace = true
+
+thiserror.workspace = true

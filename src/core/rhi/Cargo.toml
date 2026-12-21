@@ -1,0 +1,14 @@
+[package]
+name = "resonate-rhi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hashbrown.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true

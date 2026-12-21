@@ -1,0 +1,11 @@
+schema = 1
+
+[project]
+name = "ResonateEngine"
+version = "0.1.0"
+
+[packages]
+include = ["."]
+
+[build]
+default_profile = "dev"

@@ -1,0 +1,30 @@
+[package]
+name = "resonate-smoke"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+resonate-assets.workspace = true
+resonate-ecs.workspace = true
+resonate-events.workspace = true
+resonate-platform.workspace = true
+resonate-render.workspace = true
+resonate-rhi.workspace = true
+resonate-rhi-vulkan.workspace = true
+resonate-runtime.workspace = true
+resonate-schemas.workspace = true
+
+[dev-dependencies]
+resonate-abi.workspace = true
+resonate-clr.workspace = true
+resonate-diagnostics.workspace = true
+resonate-scene.workspace = true
+
+parking_lot.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,19 @@
+# Rust build outputs
+/target/
+/.build/
+
+# C# / .NET
+**/bin/
+**/obj/
+
+# IDE / editor
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.rs.bk
+
+# OS
+Thumbs.db
+.DS_Store

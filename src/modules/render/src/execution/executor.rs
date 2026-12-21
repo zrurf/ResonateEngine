@@ -1,0 +1,1524 @@
+//! Null/RHI command recording driver for compiled RenderGraph plans.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::graph::{
+    AttachmentRole, DependencyReason, ExecutionPlan, PassId, PassKind, QueueKind,
+    QueueSubmissionPlan, QueueWorkItem, RenderGraph, RenderPassSubpassDependency, ResolutionPlan,
+    ResourceId, ResourceKind,
+};
+use resonate_rhi::{
+    AccessFlags, Barrier, BarrierFlags, BufferBarrier, ClearColorValue, ClearDepthStencilValue,
+    CommandListHandle, CommandPoolDesc, CommandPoolHandle, ComputeEncoder,
+    DepthStencilAttachmentDesc, Device, FenceHandle, FenceSignal, FenceWait, FramebufferAttachment,
+    FramebufferDesc, FramebufferHandle, InputAttachmentDesc, PipelineStage, PresentationSubmit,
+    QueryPoolHandle, QueueHandle, Rect2D, RenderPassBeginInfo, RenderPassDesc, RenderPassEncoder,
+    RenderPassHandle, RhiError, SubmissionIndex, SubmitInfo, SubpassDependencyDesc,
+    SubpassDependencyEndpoint, SubpassDependencyRegion, SubresourceRange, SwapchainHandle,
+    TextureAspect, TextureBarrier, TextureViewDesc, TextureViewHandle, TextureViewType,
+    TransferEncoder,
+};
+use thiserror::Error;
+
+use super::cache::RenderFrameCache;
+use super::{GpuResource, RenderError, RenderResources, texture_state_for};
+
+/// RHI queues used to execute a RenderGraph plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderQueues {
+    pub graphics: QueueHandle,
+    pub compute: Option<QueueHandle>,
+    pub transfer: Option<QueueHandle>,
+}
+
+impl RenderQueues {
+    pub fn new(graphics: QueueHandle) -> Self {
+        Self {
+            graphics,
+            compute: None,
+            transfer: None,
+        }
+    }
+
+    pub fn with_compute(mut self, queue: QueueHandle) -> Self {
+        self.compute = Some(queue);
+        self
+    }
+
+    pub fn with_transfer(mut self, queue: QueueHandle) -> Self {
+        self.transfer = Some(queue);
+        self
+    }
+
+    pub fn get(&self, kind: QueueKind) -> Option<QueueHandle> {
+        match kind {
+            QueueKind::Graphics => Some(self.graphics),
+            QueueKind::Compute => self.compute,
+            QueueKind::Transfer => self.transfer,
+        }
+    }
+}
+
+/// Errors from command recording or frame submission.
+#[derive(Debug, Error)]
+pub enum RenderExecutionError {
+    #[error("render resource error: {0}")]
+    Resource(#[from] RenderError),
+    #[error("plan requires a {0:?} queue, but RenderQueues does not provide one")]
+    MissingQueue(QueueKind),
+    #[error("standalone graphics pass {0:?} has no render pass group")]
+    StandaloneGraphicsPass(PassId),
+    #[error("resource {0:?} has no GPU handle for execution")]
+    MissingGpuResource(ResourceId),
+    #[error("resource {0:?} is not a texture and cannot be a render pass attachment")]
+    ExpectedTexture(ResourceId),
+    #[error("render pass group {0} has no lowered attachment metadata")]
+    MissingGroupLowering(u32),
+    #[error("render pass group {0} has no lowered group description")]
+    MissingRenderPassGroup(u32),
+    #[error("pass {0:?} is not present in the graph")]
+    MissingPass(PassId),
+    #[error("render frame cache does not match the supplied plan or has been destroyed")]
+    StaleFrameCache,
+    #[error("frame data must be prepared and frozen before executing a frame")]
+    FrameDataNotPrepared,
+    #[error("attachment resource {resource:?} has unsupported kind {kind:?}")]
+    UnsupportedAttachmentKind {
+        resource: ResourceId,
+        kind: ResourceKind,
+    },
+    #[error("render pass group {0} produced an invalid framebuffer contract: {1}")]
+    InvalidFramebufferContract(u32, String),
+    #[error("pass {pass:?} recording failed: {source}")]
+    PassRecording {
+        pass: PassId,
+        #[source]
+        source: RhiError,
+    },
+    #[error("RHI error: {0}")]
+    Rhi(#[from] RhiError),
+}
+
+/// Context for recording commands for one subpass inside a render pass group.
+#[derive(Debug)]
+pub struct RenderPassRecordContext<'a> {
+    pub device: &'a Device,
+    pub pass: PassId,
+    pub group_index: u32,
+    pub subpass: u32,
+    pub framebuffer: FramebufferHandle,
+    pub render_pass: RenderPassHandle,
+    pub render_area: Rect2D,
+    pub encoder: &'a RenderPassEncoder<'a>,
+    pub resources: &'a RenderResources,
+}
+
+/// Context for recording commands for a standalone compute pass.
+#[derive(Debug)]
+pub struct ComputeRecordContext<'a> {
+    pub pass: PassId,
+    pub encoder: &'a ComputeEncoder<'a>,
+    pub resources: &'a RenderResources,
+}
+
+/// Context for recording commands for a standalone transfer pass.
+#[derive(Debug)]
+pub struct TransferRecordContext<'a> {
+    pub pass: PassId,
+    pub encoder: &'a TransferEncoder<'a>,
+    pub resources: &'a RenderResources,
+}
+
+/// User hook for recording pass work. Default methods are no-ops, allowing an
+/// executor to run structural barriers and render pass setup with stub passes.
+pub trait PassRecorder {
+    /// Release graphics pipelines created against cached render passes before
+    /// the frame loop destroys and rebuilds those render passes (swapchain
+    /// recreation, resize, or contract changes). Called only after all
+    /// submitted frames using the pipelines have completed.
+    fn release_graphics_pipelines(&mut self, _device: &Device) -> Result<(), RhiError> {
+        Ok(())
+    }
+
+    fn record_render_pass(
+        &mut self,
+        _context: &RenderPassRecordContext<'_>,
+    ) -> Result<(), RhiError> {
+        Ok(())
+    }
+
+    fn record_compute(&mut self, _context: &ComputeRecordContext<'_>) -> Result<(), RhiError> {
+        Ok(())
+    }
+
+    fn record_transfer(&mut self, _context: &TransferRecordContext<'_>) -> Result<(), RhiError> {
+        Ok(())
+    }
+}
+
+/// GPU timestamp query pair recorded around one frame's command work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderTiming {
+    pub query_pool: QueryPoolHandle,
+    pub start_query: u32,
+    pub end_query: u32,
+}
+
+/// One submitted command list for a queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueSubmissionRecord {
+    pub queue: QueueKind,
+    pub command_list: CommandListHandle,
+    pub submission: SubmissionIndex,
+}
+
+/// Recorded and submitted command lists and synchronization objects for one frame.
+#[derive(Debug)]
+pub struct ExecutedCommands {
+    command_pools: Vec<CommandPoolHandle>,
+    command_lists: Vec<CommandListHandle>,
+    timeline_fences: Vec<FenceHandle>,
+    submissions: Vec<QueueSubmissionRecord>,
+    completion: Option<(FenceHandle, u64)>,
+    destroyed: bool,
+}
+
+impl ExecutedCommands {
+    pub fn command_lists(&self) -> &[CommandListHandle] {
+        &self.command_lists
+    }
+
+    pub fn submissions(&self) -> &[QueueSubmissionRecord] {
+        &self.submissions
+    }
+
+    pub fn timeline_fences(&self) -> &[FenceHandle] {
+        &self.timeline_fences
+    }
+
+    /// Fence and value that complete all frame work for single-queue plans.
+    pub fn completion_fence(&self) -> Option<(FenceHandle, u64)> {
+        self.completion
+    }
+
+    pub fn is_destroyed(&self) -> bool {
+        self.destroyed
+    }
+
+    pub fn destroy(mut self, device: &Device) -> Result<(), RhiError> {
+        self.destroy_in_place(device)
+    }
+
+    fn destroy_in_place(&mut self, device: &Device) -> Result<(), RhiError> {
+        if self.destroyed {
+            return Ok(());
+        }
+        cleanup_command_objects(
+            device,
+            &self.command_pools,
+            &self.command_lists,
+            &self.timeline_fences,
+        );
+        self.command_pools.clear();
+        self.command_lists.clear();
+        self.timeline_fences.clear();
+        self.completion = None;
+        self.destroyed = true;
+        Ok(())
+    }
+}
+
+/// Result of executing one frame, owning all temporary RHI objects created.
+#[derive(Debug)]
+pub struct ExecutedFrame {
+    resources: RenderResources,
+    render_passes: Vec<RenderPassHandle>,
+    framebuffers: Vec<FramebufferHandle>,
+    texture_views: Vec<TextureViewHandle>,
+    commands: ExecutedCommands,
+}
+
+impl ExecutedFrame {
+    pub fn resources(&self) -> &RenderResources {
+        &self.resources
+    }
+
+    pub fn resources_mut(&mut self) -> &mut RenderResources {
+        &mut self.resources
+    }
+
+    pub fn command_lists(&self) -> &[CommandListHandle] {
+        self.commands.command_lists()
+    }
+
+    pub fn submissions(&self) -> &[QueueSubmissionRecord] {
+        self.commands.submissions()
+    }
+
+    pub fn framebuffers(&self) -> &[FramebufferHandle] {
+        &self.framebuffers
+    }
+
+    pub fn render_passes(&self) -> &[RenderPassHandle] {
+        &self.render_passes
+    }
+
+    pub fn texture_views(&self) -> &[TextureViewHandle] {
+        &self.texture_views
+    }
+
+    pub fn timeline_fences(&self) -> &[FenceHandle] {
+        self.commands.timeline_fences()
+    }
+
+    pub fn completion_fence(&self) -> Option<(FenceHandle, u64)> {
+        self.commands.completion_fence()
+    }
+
+    pub fn is_destroyed(&self) -> bool {
+        self.commands.is_destroyed()
+    }
+
+    /// Destroy all temporary objects and owned GPU resources in dependency order.
+    pub fn destroy(mut self, device: &Device) -> Result<(), RhiError> {
+        self.destroy_in_place(device)?;
+        Ok(())
+    }
+
+    fn destroy_in_place(&mut self, device: &Device) -> Result<(), RhiError> {
+        if self.is_destroyed() {
+            return Ok(());
+        }
+        self.commands.destroy_in_place(device)?;
+        cleanup_scene_objects(
+            device,
+            &mut self.resources,
+            &self.framebuffers,
+            &self.render_passes,
+            &self.texture_views,
+        )?;
+        self.framebuffers.clear();
+        self.render_passes.clear();
+        self.texture_views.clear();
+        Ok(())
+    }
+}
+
+fn cleanup_command_objects(
+    device: &Device,
+    command_pools: &[CommandPoolHandle],
+    command_lists: &[CommandListHandle],
+    timeline_fences: &[FenceHandle],
+) {
+    for &list in command_lists.iter().rev() {
+        if matches!(
+            device.command_list_state(list),
+            Ok(resonate_rhi::CommandListState::Recording)
+        ) {
+            let _ = device.end_command_list(list);
+        }
+        let _ = device.destroy_command_list(list);
+    }
+    for &pool in command_pools.iter().rev() {
+        let _ = device.destroy_command_pool(pool);
+    }
+    for &fence in timeline_fences.iter().rev() {
+        let _ = device.destroy_fence(fence);
+    }
+}
+
+fn cleanup_scene_objects(
+    device: &Device,
+    resources: &mut RenderResources,
+    framebuffers: &[FramebufferHandle],
+    render_passes: &[RenderPassHandle],
+    texture_views: &[TextureViewHandle],
+) -> Result<(), RhiError> {
+    for &framebuffer in framebuffers.iter().rev() {
+        let _ = device.destroy_framebuffer(framebuffer);
+    }
+    for &render_pass in render_passes.iter().rev() {
+        let _ = device.destroy_render_pass(render_pass);
+    }
+    for &view in texture_views.iter().rev() {
+        let _ = device.destroy_texture_view(view);
+    }
+    resources.destroy(device)
+}
+
+#[derive(Debug)]
+pub(super) struct PreparedGroup {
+    pub(super) begin_info: RenderPassBeginInfo,
+}
+
+/// Records and submits a compiled RenderGraph plan using the RHI contract.
+#[derive(Debug)]
+pub struct RenderExecutor;
+
+impl RenderExecutor {
+    /// Execute `plan` on the provided queues, recording render pass groups and
+    /// standalone passes and lowering cross-queue dependencies to timeline
+    /// fence waits/signals. All GPU resources and temporary objects are owned
+    /// by the returned frame.
+    pub fn execute(
+        device: &Device,
+        queues: RenderQueues,
+        graph: &RenderGraph,
+        plan: &ExecutionPlan,
+        resolution: &ResolutionPlan,
+        external: &BTreeMap<ResourceId, GpuResource>,
+        recorder: &mut dyn PassRecorder,
+    ) -> Result<ExecutedFrame, RenderExecutionError> {
+        Self::execute_inner(
+            device, queues, graph, plan, resolution, external, recorder, None, None,
+        )
+    }
+
+    /// Execute one frame without cached objects and record a GPU timestamp
+    /// query pair around the frame's command work.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_with_timing(
+        device: &Device,
+        queues: RenderQueues,
+        graph: &RenderGraph,
+        plan: &ExecutionPlan,
+        resolution: &ResolutionPlan,
+        external: &BTreeMap<ResourceId, GpuResource>,
+        recorder: &mut dyn PassRecorder,
+        timing: RenderTiming,
+    ) -> Result<ExecutedFrame, RenderExecutionError> {
+        Self::execute_inner(
+            device,
+            queues,
+            graph,
+            plan,
+            resolution,
+            external,
+            recorder,
+            Some(timing),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_inner(
+        device: &Device,
+        queues: RenderQueues,
+        graph: &RenderGraph,
+        plan: &ExecutionPlan,
+        resolution: &ResolutionPlan,
+        external: &BTreeMap<ResourceId, GpuResource>,
+        recorder: &mut dyn PassRecorder,
+        timing: Option<RenderTiming>,
+        present_swapchain: Option<SwapchainHandle>,
+    ) -> Result<ExecutedFrame, RenderExecutionError> {
+        validate_queues(queues, plan)?;
+        let mut resources = RenderResources::create(graph, plan, resolution, device, external)?;
+        let prepared = match prepare_render_pass_groups(device, graph, plan, &resources, None) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = resources.destroy(device);
+                return Err(error);
+            }
+        };
+        let commands = match record_frame(
+            device,
+            queues,
+            graph,
+            plan,
+            &resources,
+            &prepared.groups,
+            recorder,
+            timing,
+            present_swapchain,
+        ) {
+            Ok(commands) => commands,
+            Err(error) => {
+                let _ = cleanup_scene_objects(
+                    device,
+                    &mut resources,
+                    &prepared.framebuffers,
+                    &prepared.render_passes,
+                    &prepared.texture_views,
+                );
+                return Err(error);
+            }
+        };
+        Ok(ExecutedFrame {
+            resources,
+            render_passes: prepared.render_passes,
+            framebuffers: prepared.framebuffers,
+            texture_views: prepared.texture_views,
+            commands,
+        })
+    }
+
+    /// Record and submit one frame using resources, views, render passes, and
+    /// framebuffers already cached by [`RenderFrameCache`]. The cache must
+    /// have been updated for `plan` and must still be alive.
+    pub fn execute_cached(
+        device: &Device,
+        queues: RenderQueues,
+        graph: &RenderGraph,
+        plan: &ExecutionPlan,
+        cache: &RenderFrameCache,
+        recorder: &mut dyn PassRecorder,
+    ) -> Result<ExecutedCommands, RenderExecutionError> {
+        Self::execute_cached_inner(device, queues, graph, plan, cache, recorder, None, None)
+    }
+
+    /// Record and submit one cached frame while bracketing the command work
+    /// with a GPU timestamp query pair.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_cached_with_timing(
+        device: &Device,
+        queues: RenderQueues,
+        graph: &RenderGraph,
+        plan: &ExecutionPlan,
+        cache: &RenderFrameCache,
+        recorder: &mut dyn PassRecorder,
+        timing: RenderTiming,
+    ) -> Result<ExecutedCommands, RenderExecutionError> {
+        Self::execute_cached_inner(
+            device,
+            queues,
+            graph,
+            plan,
+            cache,
+            recorder,
+            Some(timing),
+            None,
+        )
+    }
+
+    /// Record and submit one cached frame with optional GPU timing and
+    /// swapchain presentation synchronization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_cached_with_timing_and_presentation(
+        device: &Device,
+        queues: RenderQueues,
+        graph: &RenderGraph,
+        plan: &ExecutionPlan,
+        cache: &RenderFrameCache,
+        recorder: &mut dyn PassRecorder,
+        timing: Option<RenderTiming>,
+        present_swapchain: Option<SwapchainHandle>,
+    ) -> Result<ExecutedCommands, RenderExecutionError> {
+        Self::execute_cached_inner(
+            device,
+            queues,
+            graph,
+            plan,
+            cache,
+            recorder,
+            timing,
+            present_swapchain,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_cached_inner(
+        device: &Device,
+        queues: RenderQueues,
+        graph: &RenderGraph,
+        plan: &ExecutionPlan,
+        cache: &RenderFrameCache,
+        recorder: &mut dyn PassRecorder,
+        timing: Option<RenderTiming>,
+        present_swapchain: Option<SwapchainHandle>,
+    ) -> Result<ExecutedCommands, RenderExecutionError> {
+        if cache.is_destroyed() || cache.plan() != plan {
+            return Err(RenderExecutionError::StaleFrameCache);
+        }
+        validate_queues(queues, plan)?;
+        record_frame(
+            device,
+            queues,
+            graph,
+            plan,
+            cache.resources(),
+            cache.prepared_groups(),
+            recorder,
+            timing,
+            present_swapchain,
+        )
+    }
+}
+
+fn validate_queues(queues: RenderQueues, plan: &ExecutionPlan) -> Result<(), RenderExecutionError> {
+    for submission in plan.queue_submissions() {
+        if queues.get(submission.queue).is_none() {
+            return Err(RenderExecutionError::MissingQueue(submission.queue));
+        }
+        for wait in &submission.waits {
+            if queues.get(wait.from_queue).is_none() {
+                return Err(RenderExecutionError::MissingQueue(wait.from_queue));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_frame(
+    device: &Device,
+    queues: RenderQueues,
+    graph: &RenderGraph,
+    plan: &ExecutionPlan,
+    resources: &RenderResources,
+    prepared: &BTreeMap<u32, PreparedGroup>,
+    recorder: &mut dyn PassRecorder,
+    timing: Option<RenderTiming>,
+    present_swapchain: Option<SwapchainHandle>,
+) -> Result<ExecutedCommands, RenderExecutionError> {
+    let mut command_pools: Vec<CommandPoolHandle> = Vec::new();
+    let mut command_lists: Vec<CommandListHandle> = Vec::new();
+    let mut timeline_fences: Vec<FenceHandle> = Vec::new();
+    let mut queue_objects: Vec<(QueueKind, CommandPoolHandle, FenceHandle)> = Vec::new();
+    for submission in plan.queue_submissions() {
+        if queue_objects
+            .iter()
+            .any(|(queue, _, _)| *queue == submission.queue)
+        {
+            continue;
+        }
+        let pool = match device.create_command_pool(CommandPoolDesc {
+            queue: submission.queue,
+            thread: 0,
+            frame_slot: 0,
+        }) {
+            Ok(pool) => pool,
+            Err(error) => {
+                cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+                return Err(error.into());
+            }
+        };
+        command_pools.push(pool);
+        let fence = match device.create_timeline_fence(0) {
+            Ok(fence) => fence,
+            Err(error) => {
+                cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+                return Err(error.into());
+            }
+        };
+        timeline_fences.push(fence);
+        queue_objects.push((submission.queue, pool, fence));
+    }
+
+    let pass_order: BTreeMap<PassId, usize> = plan
+        .passes()
+        .iter()
+        .enumerate()
+        .map(|(index, pass)| (*pass, index))
+        .collect();
+    let mut steps: Vec<WorkStep<'_>> = Vec::new();
+    for submission in plan.queue_submissions() {
+        for item in &submission.items {
+            let Some(&order) = pass_order.get(&item_first_pass(item)) else {
+                cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+                return Err(RenderExecutionError::MissingPass(item_first_pass(item)));
+            };
+            steps.push(WorkStep {
+                submission,
+                item,
+                order,
+            });
+        }
+    }
+    steps.sort_by_key(|step| (step.order, queue_rank(step.submission.queue)));
+
+    let mut submissions = Vec::new();
+    let mut seen_barriers = BTreeSet::new();
+    let single_queue = plan.queue_submissions().len() == 1;
+    let total_steps = steps.len();
+    let mut first_step_for_queue: Vec<(QueueKind, usize)> = Vec::new();
+    let mut last_step_for_queue: Vec<(QueueKind, usize)> = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        if let Some(entry) = last_step_for_queue
+            .iter_mut()
+            .find(|(queue, _)| *queue == step.submission.queue)
+        {
+            entry.1 = index;
+        } else {
+            first_step_for_queue.push((step.submission.queue, index));
+            last_step_for_queue.push((step.submission.queue, index));
+        }
+    }
+    let mut queue_last_signal: Vec<(QueueKind, u64)> = Vec::new();
+    let mut completion = None;
+    for (step_index, step) in steps.into_iter().enumerate() {
+        let queue = step.submission.queue;
+        let Some(&(_, pool, _)) = queue_objects
+            .iter()
+            .find(|(candidate, _, _)| *candidate == queue)
+        else {
+            cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+            return Err(RenderExecutionError::MissingQueue(queue));
+        };
+        let Some(queue_handle) = queues.get(queue) else {
+            cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+            return Err(RenderExecutionError::MissingQueue(queue));
+        };
+        let list = match device.create_command_list(pool) {
+            Ok(list) => list,
+            Err(error) => {
+                cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+                return Err(error.into());
+            }
+        };
+        command_lists.push(list);
+
+        let mut waits = Vec::new();
+        let mut wait_error = None;
+        for wait in step
+            .submission
+            .waits
+            .iter()
+            .filter(|wait| item_contains_pass(step.item, wait.before_pass))
+        {
+            let Some(&(_, _, fence)) = queue_objects
+                .iter()
+                .find(|(candidate, _, _)| *candidate == wait.from_queue)
+            else {
+                wait_error = Some(RenderExecutionError::MissingQueue(wait.from_queue));
+                break;
+            };
+            waits.push(FenceWait {
+                fence,
+                value: wait.value,
+            });
+        }
+        if let Some(error) = wait_error {
+            cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+            return Err(error);
+        }
+        let graph_signal = step
+            .submission
+            .signals
+            .iter()
+            .filter(|signal| item_contains_pass(step.item, signal.after_pass))
+            .map(|signal| signal.value)
+            .max();
+        let is_first_for_queue = first_step_for_queue
+            .iter()
+            .any(|(candidate, index)| *candidate == queue && *index == step_index);
+        let is_last_for_queue = last_step_for_queue
+            .iter()
+            .any(|(candidate, index)| *candidate == queue && *index == step_index);
+        let previous_signal = queue_last_signal
+            .iter()
+            .find(|(candidate, _)| *candidate == queue)
+            .map(|(_, value)| *value)
+            .unwrap_or(0);
+        let signal_value = match (graph_signal, is_last_for_queue) {
+            (Some(value), _) => Some(value.max(previous_signal.saturating_add(1))),
+            (None, true) => Some(previous_signal.saturating_add(1)),
+            (None, false) => None,
+        };
+        if let Some(value) = signal_value {
+            if let Some(entry) = queue_last_signal
+                .iter_mut()
+                .find(|(candidate, _)| *candidate == queue)
+            {
+                entry.1 = value;
+            } else {
+                queue_last_signal.push((queue, value));
+            }
+        }
+        let signal = match signal_value {
+            Some(value) => {
+                let Some(&(_, _, fence)) = queue_objects
+                    .iter()
+                    .find(|(candidate, _, _)| *candidate == queue)
+                else {
+                    cleanup_command_objects(
+                        device,
+                        &command_pools,
+                        &command_lists,
+                        &timeline_fences,
+                    );
+                    return Err(RenderExecutionError::MissingQueue(queue));
+                };
+                if single_queue && is_last_for_queue {
+                    completion = Some((fence, value));
+                }
+                Some(FenceSignal { fence, value })
+            }
+            None => None,
+        };
+        let presentation =
+            if queue == QueueKind::Graphics && (is_first_for_queue || is_last_for_queue) {
+                present_swapchain.map(|swapchain| PresentationSubmit {
+                    swapchain,
+                    wait_for_acquire: is_first_for_queue,
+                    signal_present_ready: is_last_for_queue,
+                })
+            } else {
+                None
+            };
+        match record_item_submission(
+            device,
+            queue_handle,
+            queue,
+            list,
+            graph,
+            plan,
+            prepared,
+            resources,
+            recorder,
+            step.item,
+            waits,
+            signal,
+            presentation,
+            &mut seen_barriers,
+            timing,
+            timing.is_some() && step_index == 0,
+            timing.is_some() && single_queue && step_index + 1 == total_steps,
+        ) {
+            Ok(index) => submissions.push(QueueSubmissionRecord {
+                queue,
+                command_list: list,
+                submission: index,
+            }),
+            Err(error) => {
+                cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+                return Err(error);
+            }
+        }
+    }
+    if !single_queue && !last_step_for_queue.is_empty() {
+        let completion_fence = match device.create_timeline_fence(0) {
+            Ok(fence) => fence,
+            Err(error) => {
+                cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+                return Err(error.into());
+            }
+        };
+        timeline_fences.push(completion_fence);
+        let final_queue = last_step_for_queue[0].0;
+        let Some(&(_, pool, _)) = queue_objects
+            .iter()
+            .find(|(candidate, _, _)| *candidate == final_queue)
+        else {
+            cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+            return Err(RenderExecutionError::MissingQueue(final_queue));
+        };
+        let Some(queue_handle) = queues.get(final_queue) else {
+            cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+            return Err(RenderExecutionError::MissingQueue(final_queue));
+        };
+        let list = match device.create_command_list(pool) {
+            Ok(list) => list,
+            Err(error) => {
+                cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+                return Err(error.into());
+            }
+        };
+        command_lists.push(list);
+        if let Err(error) = device.begin_command_list(list) {
+            cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+            return Err(error.into());
+        }
+        if let Some(timing) = timing
+            && let Err(error) =
+                write_timing_timestamp(device, list, timing, timing.end_query, final_queue)
+        {
+            cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+            return Err(error.into());
+        }
+        if let Err(error) = device.end_command_list(list) {
+            cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+            return Err(error.into());
+        }
+        let mut waits = Vec::new();
+        for &(queue, value) in &queue_last_signal {
+            if queue == final_queue {
+                continue;
+            }
+            let Some(&(_, _, fence)) = queue_objects
+                .iter()
+                .find(|(candidate, _, _)| *candidate == queue)
+            else {
+                cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+                return Err(RenderExecutionError::MissingQueue(queue));
+            };
+            waits.push(FenceWait { fence, value });
+        }
+        let submission = match device.submit_with_info(SubmitInfo {
+            queue: queue_handle,
+            command_lists: vec![list],
+            waits,
+            signal: Some(FenceSignal {
+                fence: completion_fence,
+                value: 1,
+            }),
+            presentation: None,
+        }) {
+            Ok(submission) => submission,
+            Err(error) => {
+                cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+                return Err(error.into());
+            }
+        };
+        submissions.push(QueueSubmissionRecord {
+            queue: final_queue,
+            command_list: list,
+            submission,
+        });
+        completion = Some((completion_fence, 1));
+    }
+    let _ = total_steps;
+    Ok(ExecutedCommands {
+        command_pools,
+        command_lists,
+        timeline_fences,
+        submissions,
+        completion,
+        destroyed: false,
+    })
+}
+
+#[derive(Debug)]
+pub(super) struct PreparedRenderPassGroups {
+    pub(super) groups: BTreeMap<u32, PreparedGroup>,
+    pub(super) render_passes: Vec<RenderPassHandle>,
+    pub(super) framebuffers: Vec<FramebufferHandle>,
+    pub(super) texture_views: Vec<TextureViewHandle>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_render_pass_groups(
+    device: &Device,
+    graph: &RenderGraph,
+    plan: &ExecutionPlan,
+    resources: &RenderResources,
+    reusable_render_passes: Option<&[RenderPassHandle]>,
+) -> Result<PreparedRenderPassGroups, RenderExecutionError> {
+    let mut render_passes = Vec::new();
+    let mut created_render_passes = Vec::new();
+    let mut framebuffers = Vec::new();
+    let mut texture_views = Vec::new();
+    let prepared = (|| -> Result<BTreeMap<u32, PreparedGroup>, RenderExecutionError> {
+        let mut views_by_resource: BTreeMap<ResourceId, TextureViewHandle> = BTreeMap::new();
+        let mut prepared = BTreeMap::new();
+        for group in plan.render_pass_groups() {
+            let lowering = plan
+                .render_pass_group_lowering(group.index)
+                .ok_or(RenderExecutionError::MissingGroupLowering(group.index))?;
+            let mut color_attachments = Vec::new();
+            let mut framebuffer_color = Vec::new();
+            let mut depth_stencil = None;
+            let mut framebuffer_depth = None;
+            let mut input_attachments = Vec::new();
+            let mut framebuffer_input = Vec::new();
+            let mut clear_colors = Vec::new();
+            let mut width = 0u32;
+            let mut height = 0u32;
+            let mut layers = 1u32;
+            for attachment in &lowering.attachments {
+                let gpu = resources.get(attachment.resource).ok_or(
+                    RenderExecutionError::MissingGpuResource(attachment.resource),
+                )?;
+                let texture = gpu
+                    .as_texture()
+                    .ok_or(RenderExecutionError::ExpectedTexture(attachment.resource))?;
+                let texture_desc = device.texture_desc(texture)?;
+                let view = if let Some(&view) = views_by_resource.get(&attachment.resource) {
+                    view
+                } else {
+                    let view = create_attachment_view(
+                        device,
+                        graph,
+                        attachment.resource,
+                        texture,
+                        &texture_desc,
+                    )?;
+                    texture_views.push(view);
+                    views_by_resource.insert(attachment.resource, view);
+                    view
+                };
+                width = width.max(texture_desc.width);
+                height = height.max(texture_desc.height);
+                layers = layers.max(texture_desc.depth_or_layers);
+                match attachment.role {
+                    AttachmentRole::Color => {
+                        color_attachments.push(resonate_rhi::ColorAttachmentDesc {
+                            format: texture_desc.format,
+                            sample_count: texture_desc.sample_count,
+                            load_op: attachment.load_op,
+                            store_op: attachment.store_op,
+                        });
+                        framebuffer_color.push(FramebufferAttachment {
+                            view,
+                            resolve_view: None,
+                        });
+                        clear_colors.push(clear_color_for(texture_desc.format, attachment.load_op));
+                    }
+                    AttachmentRole::DepthStencil => {
+                        depth_stencil = Some(DepthStencilAttachmentDesc {
+                            format: texture_desc.format,
+                            sample_count: texture_desc.sample_count,
+                            load_op: attachment.load_op,
+                            store_op: attachment.store_op,
+                            stencil_load_op: texture_desc
+                                .format
+                                .has_stencil()
+                                .then_some(attachment.load_op),
+                            stencil_store_op: texture_desc
+                                .format
+                                .has_stencil()
+                                .then_some(attachment.store_op),
+                        });
+                        framebuffer_depth = Some(FramebufferAttachment {
+                            view,
+                            resolve_view: None,
+                        });
+                    }
+                    AttachmentRole::Input => {
+                        input_attachments.push(InputAttachmentDesc {
+                            format: texture_desc.format,
+                            sample_count: texture_desc.sample_count,
+                        });
+                        framebuffer_input.push(FramebufferAttachment {
+                            view,
+                            resolve_view: None,
+                        });
+                    }
+                }
+            }
+            if width == 0 || height == 0 {
+                return Err(RenderExecutionError::InvalidFramebufferContract(
+                    group.index,
+                    "render pass group has no color or depth attachments".to_string(),
+                ));
+            }
+            let color_count = color_attachments.len();
+            let depth_count = usize::from(depth_stencil.is_some());
+            let subpass_dependencies = lowering
+                .subpasses
+                .iter()
+                .flat_map(|subpass| subpass.dependencies_before.iter())
+                .map(|dependency| {
+                    subpass_dependency_desc(
+                        dependency,
+                        &lowering.attachments,
+                        color_count,
+                        depth_count,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let render_pass_desc = RenderPassDesc {
+                color_attachments,
+                depth_stencil,
+                input_attachments,
+                subpass_count: lowering.subpasses.len().max(1) as u32,
+                subpass_dependencies,
+            };
+            let reusable = reusable_render_passes
+                .and_then(|passes| passes.get(group.index as usize))
+                .copied()
+                .filter(|handle| {
+                    device.render_pass_desc(*handle).ok().as_ref() == Some(&render_pass_desc)
+                });
+            let render_pass = match reusable {
+                Some(handle) => handle,
+                None => {
+                    let handle = device.create_render_pass(render_pass_desc)?;
+                    created_render_passes.push(handle);
+                    handle
+                }
+            };
+            render_passes.push(render_pass);
+            let framebuffer = device.create_framebuffer(FramebufferDesc {
+                render_pass,
+                width,
+                height,
+                layers,
+                color_attachments: framebuffer_color,
+                depth_stencil: framebuffer_depth,
+                input_attachments: framebuffer_input,
+            })?;
+            framebuffers.push(framebuffer);
+            let depth_clear = lowering
+                .attachments
+                .iter()
+                .any(|attachment| {
+                    attachment.role == AttachmentRole::DepthStencil
+                        && attachment.load_op == resonate_rhi::AttachmentLoadOp::Clear
+                })
+                .then_some(ClearDepthStencilValue {
+                    depth: 1.0,
+                    stencil: 0,
+                });
+            prepared.insert(
+                group.index,
+                PreparedGroup {
+                    begin_info: RenderPassBeginInfo {
+                        framebuffer,
+                        render_area: Rect2D {
+                            x: 0,
+                            y: 0,
+                            width,
+                            height,
+                        },
+                        clear_colors,
+                        clear_depth_stencil: depth_clear,
+                    },
+                },
+            );
+        }
+        Ok(prepared)
+    })();
+    match prepared {
+        Ok(groups) => Ok(PreparedRenderPassGroups {
+            groups,
+            render_passes,
+            framebuffers,
+            texture_views,
+        }),
+        Err(error) => {
+            for &framebuffer in framebuffers.iter().rev() {
+                let _ = device.destroy_framebuffer(framebuffer);
+            }
+            for &render_pass in created_render_passes.iter().rev() {
+                let _ = device.destroy_render_pass(render_pass);
+            }
+            for &view in texture_views.iter().rev() {
+                let _ = device.destroy_texture_view(view);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn subpass_dependency_desc(
+    dependency: &RenderPassSubpassDependency,
+    attachments: &[crate::graph::RenderPassAttachmentLowering],
+    color_count: usize,
+    depth_count: usize,
+) -> SubpassDependencyDesc {
+    let role = attachments
+        .iter()
+        .find(|attachment| attachment.resource == dependency.resource)
+        .map(|attachment| attachment.role)
+        .unwrap_or(AttachmentRole::Color);
+    let (stage, read_access, write_access) = match role {
+        AttachmentRole::Color => (
+            PipelineStage::RENDER_TARGET,
+            AccessFlags::COLOR_ATTACHMENT_READ,
+            AccessFlags::COLOR_ATTACHMENT_WRITE,
+        ),
+        AttachmentRole::DepthStencil => (
+            PipelineStage::DEPTH_STENCIL,
+            AccessFlags::DEPTH_STENCIL_READ,
+            AccessFlags::DEPTH_STENCIL_WRITE,
+        ),
+        AttachmentRole::Input => (
+            PipelineStage::FRAGMENT_SHADER,
+            AccessFlags::SHADER_SAMPLED_READ,
+            AccessFlags::SHADER_SAMPLED_READ,
+        ),
+    };
+    let (src_access, dst_access) = match dependency.kind {
+        DependencyReason::ReadAfterWrite { .. } => (write_access, read_access),
+        DependencyReason::WriteAfterRead { .. } => (read_access, write_access),
+        DependencyReason::WriteAfterWrite { .. } => (write_access, write_access),
+        DependencyReason::FrameData { .. } | DependencyReason::Explicit => {
+            (AccessFlags::NONE, AccessFlags::NONE)
+        }
+    };
+    let region = dependency.region_scoped.then(|| {
+        let position = match role {
+            AttachmentRole::Color => attachments
+                .iter()
+                .filter(|attachment| attachment.role == AttachmentRole::Color)
+                .position(|attachment| attachment.resource == dependency.resource)
+                .unwrap_or(0),
+            AttachmentRole::DepthStencil => 0,
+            AttachmentRole::Input => attachments
+                .iter()
+                .filter(|attachment| attachment.role == AttachmentRole::Input)
+                .position(|attachment| attachment.resource == dependency.resource)
+                .unwrap_or(0),
+        };
+        let (attachment, aspect) = match role {
+            AttachmentRole::Color => (position, TextureAspect::Color),
+            AttachmentRole::DepthStencil => (color_count, TextureAspect::Depth),
+            AttachmentRole::Input => (color_count + depth_count + position, TextureAspect::Color),
+        };
+        SubpassDependencyRegion {
+            attachment: attachment as u32,
+            aspect,
+        }
+    });
+    SubpassDependencyDesc {
+        src_subpass: SubpassDependencyEndpoint::Subpass(dependency.from_subpass),
+        dst_subpass: SubpassDependencyEndpoint::Subpass(dependency.to_subpass),
+        src_stage: stage,
+        dst_stage: stage,
+        src_access,
+        dst_access,
+        region,
+    }
+}
+
+fn clear_color_for(
+    format: resonate_rhi::TextureFormat,
+    load_op: resonate_rhi::AttachmentLoadOp,
+) -> ClearColorValue {
+    if format.is_uint() {
+        ClearColorValue::Uint(if load_op == resonate_rhi::AttachmentLoadOp::Clear {
+            [0, 0, 0, 1]
+        } else {
+            [0, 0, 0, 0]
+        })
+    } else if load_op == resonate_rhi::AttachmentLoadOp::Clear {
+        ClearColorValue::Float([0.0, 0.0, 0.0, 1.0])
+    } else {
+        ClearColorValue::Float([0.0; 4])
+    }
+}
+
+fn create_attachment_view(
+    device: &Device,
+    graph: &RenderGraph,
+    resource: ResourceId,
+    texture: resonate_rhi::TextureHandle,
+    texture_desc: &resonate_rhi::TextureDesc,
+) -> Result<TextureViewHandle, RenderExecutionError> {
+    let kind = graph
+        .resource(resource)
+        .map(|desc| desc.kind)
+        .ok_or(RenderExecutionError::MissingGpuResource(resource))?;
+    let (view_type, layers) = match kind {
+        ResourceKind::Texture2D => (TextureViewType::D2, 1),
+        ResourceKind::Texture2DArray => (TextureViewType::D2Array, texture_desc.depth_or_layers),
+        other => {
+            return Err(RenderExecutionError::UnsupportedAttachmentKind {
+                resource,
+                kind: other,
+            });
+        }
+    };
+    let aspect = if texture_desc.format.is_depth_stencil() {
+        TextureAspect::Depth
+    } else {
+        TextureAspect::Color
+    };
+    Ok(device.create_texture_view(TextureViewDesc {
+        texture,
+        view_type,
+        format: None,
+        aspect,
+        base_mip_level: 0,
+        mip_level_count: 1,
+        base_array_layer: 0,
+        array_layer_count: layers,
+    })?)
+}
+
+fn write_timing_timestamp(
+    device: &Device,
+    list: CommandListHandle,
+    timing: RenderTiming,
+    query: u32,
+    queue: QueueKind,
+) -> Result<(), RhiError> {
+    if queue == QueueKind::Transfer {
+        let encoder = device.begin_transfer_encoder(list)?;
+        let result = encoder.write_timestamp(timing.query_pool, query, PipelineStage::ALL_COMMANDS);
+        let end = encoder.end();
+        result?;
+        end
+    } else {
+        let encoder = device.begin_compute_encoder(list)?;
+        let result = encoder.write_timestamp(timing.query_pool, query, PipelineStage::ALL_COMMANDS);
+        let end = encoder.end();
+        result?;
+        end
+    }
+}
+
+struct WorkStep<'a> {
+    submission: &'a QueueSubmissionPlan,
+    item: &'a QueueWorkItem,
+    order: usize,
+}
+
+fn queue_rank(queue: QueueKind) -> u8 {
+    match queue {
+        QueueKind::Graphics => 0,
+        QueueKind::Compute => 1,
+        QueueKind::Transfer => 2,
+    }
+}
+
+fn item_first_pass(item: &QueueWorkItem) -> PassId {
+    match item {
+        QueueWorkItem::RenderPass { passes, .. } => passes.first().copied().unwrap_or(PassId(0)),
+        QueueWorkItem::StandalonePass(pass) => *pass,
+    }
+}
+
+fn item_contains_pass(item: &QueueWorkItem, pass: PassId) -> bool {
+    match item {
+        QueueWorkItem::RenderPass { passes, .. } => passes.contains(&pass),
+        QueueWorkItem::StandalonePass(candidate) => *candidate == pass,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_item_submission(
+    device: &Device,
+    queue_handle: QueueHandle,
+    queue: QueueKind,
+    list: CommandListHandle,
+    graph: &RenderGraph,
+    plan: &ExecutionPlan,
+    prepared: &BTreeMap<u32, PreparedGroup>,
+    resources: &RenderResources,
+    recorder: &mut dyn PassRecorder,
+    item: &QueueWorkItem,
+    waits: Vec<FenceWait>,
+    signal: Option<FenceSignal>,
+    presentation: Option<PresentationSubmit>,
+    seen_barriers: &mut BTreeSet<ResourceId>,
+    timing: Option<RenderTiming>,
+    write_start_timestamp: bool,
+    write_end_timestamp: bool,
+) -> Result<SubmissionIndex, RenderExecutionError> {
+    device.begin_command_list(list)?;
+    if write_start_timestamp && let Some(timing) = timing {
+        write_timing_timestamp(device, list, timing, timing.start_query, queue)?;
+    }
+    record_work_item(
+        device,
+        list,
+        queue,
+        graph,
+        plan,
+        prepared,
+        resources,
+        recorder,
+        item,
+        seen_barriers,
+    )?;
+    if write_end_timestamp && let Some(timing) = timing {
+        write_timing_timestamp(device, list, timing, timing.end_query, queue)?;
+    }
+    device.end_command_list(list)?;
+    Ok(device.submit_with_info(SubmitInfo {
+        queue: queue_handle,
+        command_lists: vec![list],
+        waits,
+        signal,
+        presentation,
+    })?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_work_item(
+    device: &Device,
+    list: CommandListHandle,
+    queue: QueueKind,
+    graph: &RenderGraph,
+    plan: &ExecutionPlan,
+    prepared: &BTreeMap<u32, PreparedGroup>,
+    resources: &RenderResources,
+    recorder: &mut dyn PassRecorder,
+    item: &QueueWorkItem,
+    seen_barriers: &mut BTreeSet<ResourceId>,
+) -> Result<(), RenderExecutionError> {
+    match item {
+        QueueWorkItem::RenderPass {
+            group_index,
+            passes,
+        } => {
+            record_item_barriers(device, list, queue, plan, resources, passes, seen_barriers)?;
+            let group = prepared
+                .get(group_index)
+                .ok_or(RenderExecutionError::MissingGroupLowering(*group_index))?;
+            let encoder = device.begin_render_pass(list, group.begin_info.clone())?;
+            let framebuffer = group.begin_info.framebuffer;
+            let render_pass = device.framebuffer_desc(framebuffer)?.render_pass;
+            let render_area = group.begin_info.render_area;
+            let mut failure = None;
+            for (subpass, pass) in passes.iter().enumerate() {
+                if subpass > 0
+                    && let Err(error) = encoder.next_subpass()
+                {
+                    encoder.end()?;
+                    return Err(error.into());
+                }
+                let context = RenderPassRecordContext {
+                    device,
+                    pass: *pass,
+                    group_index: *group_index,
+                    subpass: subpass as u32,
+                    framebuffer,
+                    render_pass,
+                    render_area,
+                    encoder: &encoder,
+                    resources,
+                };
+                if let Err(source) = recorder.record_render_pass(&context) {
+                    failure = Some(RenderExecutionError::PassRecording {
+                        pass: *pass,
+                        source,
+                    });
+                    break;
+                }
+            }
+            let end = encoder.end();
+            if let Some(error) = failure {
+                end?;
+                return Err(error);
+            }
+            end?;
+        }
+        QueueWorkItem::StandalonePass(pass) => {
+            let Some(pass_desc) = graph.pass(*pass) else {
+                return Err(RenderExecutionError::MissingPass(*pass));
+            };
+            record_item_barriers(
+                device,
+                list,
+                queue,
+                plan,
+                resources,
+                &[*pass],
+                seen_barriers,
+            )?;
+            match pass_desc.kind {
+                PassKind::Graphics => {
+                    return Err(RenderExecutionError::StandaloneGraphicsPass(*pass));
+                }
+                PassKind::Compute => {
+                    let encoder = device.begin_compute_encoder(list)?;
+                    let context = ComputeRecordContext {
+                        pass: *pass,
+                        encoder: &encoder,
+                        resources,
+                    };
+                    let result = recorder.record_compute(&context);
+                    let end = encoder.end();
+                    if let Err(source) = result {
+                        end?;
+                        return Err(RenderExecutionError::PassRecording {
+                            pass: *pass,
+                            source,
+                        });
+                    }
+                    end?;
+                }
+                PassKind::Transfer => {
+                    let encoder = device.begin_transfer_encoder(list)?;
+                    let context = TransferRecordContext {
+                        pass: *pass,
+                        encoder: &encoder,
+                        resources,
+                    };
+                    let result = recorder.record_transfer(&context);
+                    let end = encoder.end();
+                    if let Err(source) = result {
+                        end?;
+                        return Err(RenderExecutionError::PassRecording {
+                            pass: *pass,
+                            source,
+                        });
+                    }
+                    end?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record_item_barriers(
+    device: &Device,
+    list: CommandListHandle,
+    queue: QueueKind,
+    plan: &ExecutionPlan,
+    resources: &RenderResources,
+    passes: &[PassId],
+    seen_barriers: &mut BTreeSet<ResourceId>,
+) -> Result<(), RenderExecutionError> {
+    let mut barriers = Vec::new();
+    for &pass in passes {
+        for barrier in plan.barriers_before(pass) {
+            let gpu = resources
+                .get(barrier.resource)
+                .ok_or(RenderExecutionError::MissingGpuResource(barrier.resource))?;
+            match gpu {
+                GpuResource::Texture(texture) => {
+                    let desc = device.texture_desc(texture)?;
+                    let before = texture_state_for(barrier.before);
+                    let after = texture_state_for(barrier.after);
+                    let layout_before = if seen_barriers.insert(barrier.resource) {
+                        device
+                            .texture_layouts(texture)?
+                            .first()
+                            .copied()
+                            .unwrap_or(before.layout)
+                    } else {
+                        before.layout
+                    };
+                    barriers.push(Barrier::Texture(TextureBarrier {
+                        texture,
+                        range: SubresourceRange::new(0, desc.mip_levels, 0, array_layers(&desc)),
+                        sync_before: before.stage,
+                        sync_after: after.stage,
+                        access_before: before.access,
+                        access_after: after.access,
+                        layout_before,
+                        layout_after: after.layout,
+                        flags: BarrierFlags::NONE,
+                    }));
+                }
+                GpuResource::Buffer(buffer) => {
+                    let before = super::buffer_state_for(barrier.before);
+                    let after = super::buffer_state_for(barrier.after);
+                    barriers.push(Barrier::Buffer(BufferBarrier {
+                        buffer,
+                        offset: 0,
+                        size: None,
+                        sync_before: before.stage,
+                        sync_after: after.stage,
+                        access_before: before.access,
+                        access_after: after.access,
+                    }));
+                }
+            }
+        }
+    }
+    if barriers.is_empty() {
+        return Ok(());
+    }
+    match queue {
+        QueueKind::Transfer => {
+            let encoder = device.begin_transfer_encoder(list)?;
+            let result = encoder.barrier(&barriers);
+            let end = encoder.end();
+            result?;
+            end?;
+        }
+        QueueKind::Graphics | QueueKind::Compute => {
+            let encoder = device.begin_compute_encoder(list)?;
+            let result = encoder.barrier(&barriers);
+            let end = encoder.end();
+            result?;
+            end?;
+        }
+    }
+    Ok(())
+}
+
+fn array_layers(desc: &resonate_rhi::TextureDesc) -> u32 {
+    match desc.dimension {
+        resonate_rhi::TextureDimension::D3 => 1,
+        resonate_rhi::TextureDimension::D1 | resonate_rhi::TextureDimension::D2 => {
+            desc.depth_or_layers
+        }
+    }
+}

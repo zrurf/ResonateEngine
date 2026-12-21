@@ -1,0 +1,26 @@
+schema = 1
+
+[package]
+name = "workspace"
+description = "Resonate root rust workspace."
+
+[build]
+tool = "command"
+command = "cargo"
+args = ["build", "--workspace"]
+working_directory = "."
+
+[build.cache]
+strategy = "content"
+inputs = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "rustfmt.toml",
+    ".cargo/**",
+    "src/**",
+]
+exclude = ["target/**", ".build/**"]
+
+[build.artifacts]
+include = ["target/debug/resonate-smoke", "target/debug/resonate-smoke.exe"]

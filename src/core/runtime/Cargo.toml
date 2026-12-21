@@ -1,0 +1,25 @@
+[package]
+name = "resonate-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+resonate-abi.workspace = true
+resonate-diagnostics.workspace = true
+resonate-ecs.workspace = true
+resonate-events.workspace = true
+resonate-input.workspace = true
+resonate-platform.workspace = true
+resonate-schemas.workspace = true
+resonate-task.workspace = true
+
+hashbrown.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

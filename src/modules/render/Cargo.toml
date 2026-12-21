@@ -1,0 +1,16 @@
+[package]
+name = "resonate-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+resonate-platform.workspace = true
+resonate-rhi.workspace = true
+
+blake3.workspace = true
+thiserror.workspace = true
