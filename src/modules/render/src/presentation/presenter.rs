@@ -407,10 +407,10 @@ impl Presenter {
         };
         let pending = self.pending_completions[position];
         match device.wait_fence(pending.fence, pending.value) {
-            Ok(()) => {
-                self.pending_completions.remove(position);
-                Ok(())
-            }
+            // Keep the record until the frame loop's completion poll drains it;
+            // removing it here would hide the completion from that poll while
+            // the frame's commands are still pending.
+            Ok(()) => Ok(()),
             Err(RhiError::FenceNotSignaled {
                 requested,
                 completed,

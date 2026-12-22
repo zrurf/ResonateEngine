@@ -521,6 +521,68 @@ fn presenter_waits_for_image_completion_before_reacquiring_image() {
 }
 
 #[test]
+fn presenter_keeps_completed_image_record_until_poll_drains_it() {
+    let device = make_device();
+    let queue = device.create_queue(QueueKind::Graphics).unwrap();
+    let mut presenter = Presenter::new(
+        &device,
+        queue,
+        SurfaceDesc::new(0x7500, 320, 180),
+        make_swapchain_desc(),
+        pacer_config(PacingMode::Vsync, 16),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        presenter.plan_frame(Duration::ZERO).unwrap(),
+        FramePoll::Start(_)
+    ));
+    let first = match presenter.acquire_frame(&device).unwrap() {
+        AcquireOutcome::Acquired(frame) => frame,
+        other => panic!("unexpected acquire outcome {other:?}"),
+    };
+    assert_eq!(first.image_index, 0);
+    let fence = device.create_fence().unwrap();
+    assert_eq!(
+        presenter
+            .present_frame_with_fence(&device, fence, 1)
+            .unwrap(),
+        PresentResult::Presented
+    );
+    device.submit(queue, &[], Some(fence)).unwrap();
+
+    assert!(matches!(
+        presenter.plan_frame(Duration::from_millis(16)).unwrap(),
+        FramePoll::Start(_)
+    ));
+    let second = match presenter.acquire_frame(&device).unwrap() {
+        AcquireOutcome::Acquired(frame) => frame,
+        other => panic!("unexpected acquire outcome {other:?}"),
+    };
+    assert_eq!(second.image_index, 1);
+    assert_eq!(
+        presenter.present_frame(&device).unwrap(),
+        PresentResult::Presented
+    );
+    assert_eq!(presenter.pending_frame_completions().len(), 1);
+
+    assert!(matches!(
+        presenter.plan_frame(Duration::from_millis(32)).unwrap(),
+        FramePoll::Start(_)
+    ));
+    let third = match presenter.acquire_frame(&device).unwrap() {
+        AcquireOutcome::Acquired(frame) => frame,
+        other => panic!("unexpected acquire outcome {other:?}"),
+    };
+    assert_eq!(third.image_index, 0);
+    // Reacquiring the image waited on the fence, but the completion record
+    // must remain visible to the frame loop's poll so it can release commands.
+    assert_eq!(presenter.pending_frame_completions().len(), 1);
+    assert_eq!(presenter.poll_frame_completions(&device).unwrap(), 1);
+    assert!(presenter.pending_frame_completions().is_empty());
+}
+
+#[test]
 fn presenter_recreate_with_desc_updates_swapchain_configuration() {
     let device = make_device();
     let queue = device.create_queue(QueueKind::Graphics).unwrap();
