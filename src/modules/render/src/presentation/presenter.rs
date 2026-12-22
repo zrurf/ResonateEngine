@@ -471,6 +471,24 @@ impl Presenter {
         Ok(drained)
     }
 
+    /// Poll tracked GPU frame completions without blocking and remove the
+    /// completed prefix in presentation order. Returns how many completion
+    /// records were released.
+    pub fn poll_frame_completions(&mut self, device: &Device) -> Result<usize, PresenterError> {
+        if self.shutdown {
+            return Err(PresenterError::Shutdown);
+        }
+        let mut drained = 0;
+        while let Some(pending) = self.pending_completions.first().copied() {
+            if device.fence_value(pending.fence)? < pending.value {
+                break;
+            }
+            self.pending_completions.remove(0);
+            drained += 1;
+        }
+        Ok(drained)
+    }
+
     /// Recreate the swapchain using the current surface extent and request.
     pub fn recreate(&mut self, device: &Device) -> Result<SwapchainInfo, PresenterError> {
         let desc = self.swapchain_desc.clone();

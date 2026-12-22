@@ -421,6 +421,8 @@ fn presenter_waits_for_image_completion_before_reacquiring_image() {
         PresentResult::Presented
     );
     assert_eq!(presenter.pending_frame_completions().len(), 1);
+    assert_eq!(presenter.poll_frame_completions(&device).unwrap(), 0);
+    assert_eq!(presenter.pending_frame_completions().len(), 1);
 
     // The third acquisition would reuse image 0, which is still pending on
     // its GPU completion fence. The pacing slot is released and no RHI image
@@ -454,6 +456,8 @@ fn presenter_waits_for_image_completion_before_reacquiring_image() {
     assert_eq!(presenter.pending_frame_completions().len(), 1);
 
     device.submit(queue, &[], Some(first_fence)).unwrap();
+    assert_eq!(presenter.poll_frame_completions(&device).unwrap(), 1);
+    assert!(presenter.pending_frame_completions().is_empty());
     assert!(matches!(
         presenter.plan_frame(Duration::from_millis(48)).unwrap(),
         FramePoll::Start(_)

@@ -189,6 +189,11 @@ fn frame_loop_presents_successive_frames_and_cleans_up() {
         }
         other => panic!("unexpected frame outcome {other:?}"),
     }
+    let timings = frame_loop
+        .last_frame_timings()
+        .expect("presented frame must expose CPU timing breakdown");
+    assert_eq!(timings.missed_periods, 0);
+    assert!(timings.total >= timings.execute);
     assert_eq!(frame_loop.pending_command_count(), 1);
     assert_eq!(frame_loop.presenter().pending_frame_completions().len(), 1);
     assert_eq!(frame_loop.presenter().prepared_frame(), None);

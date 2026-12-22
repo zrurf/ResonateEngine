@@ -2,10 +2,12 @@
 //! RenderFrameDriver preparation, cached resources, and command submission.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use resonate_platform::PlatformBackend;
-use resonate_rhi::{Device, PresentResult, QueryPoolDesc, QueryPoolHandle, QueryType, RhiError};
+use resonate_rhi::{
+    Device, FenceHandle, PresentResult, QueryPoolDesc, QueryPoolHandle, QueryType, RhiError,
+};
 use thiserror::Error;
 
 use crate::execution::{
@@ -36,6 +38,26 @@ pub enum FrameOutcome {
         plan: FramePlan,
         started_at: Duration,
     },
+}
+
+/// CPU-side timing breakdown for the last presented frame.
+///
+/// Durations cover host-side phases only; GPU execution time is measured
+/// separately with [`RenderFrameLoop::gpu_frame_timing`]. `wait` is the time
+/// spent in the host pacing wait, which is where vsync/frame-slot blocking is
+/// observed, while `present` covers the queue present call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FrameTimings {
+    pub drain: Duration,
+    pub prepare_data: Duration,
+    pub plan: Duration,
+    pub wait: Duration,
+    pub acquire: Duration,
+    pub execute: Duration,
+    pub present: Duration,
+    pub total: Duration,
+    pub missed_periods: u32,
+    pub late_by: Duration,
 }
 
 /// Host-provided frame pacing wait hook. The renderer computes a
@@ -84,6 +106,7 @@ pub enum FrameLoopError {
 struct PendingFrame {
     commands: ExecutedCommands,
     timing_slot: Option<u32>,
+    completion: Option<(FenceHandle, u64)>,
 }
 
 #[derive(Debug)]
@@ -175,6 +198,7 @@ pub struct RenderFrameLoop {
     base_external: BTreeMap<ResourceId, GpuResource>,
     pending_frames: Vec<PendingFrame>,
     timing: Option<FrameTimingState>,
+    last_frame_timings: Option<FrameTimings>,
 }
 
 impl RenderFrameLoop {
@@ -200,6 +224,7 @@ impl RenderFrameLoop {
             base_external,
             pending_frames: Vec::new(),
             timing: None,
+            last_frame_timings: None,
         })
     }
 
@@ -242,6 +267,11 @@ impl RenderFrameLoop {
     /// Last completed GPU frame duration measured with timestamp queries.
     pub fn gpu_frame_timing(&self) -> Option<Duration> {
         self.timing.as_ref().and_then(|state| state.last_completed)
+    }
+
+    /// CPU-side timing breakdown captured for the most recently presented frame.
+    pub fn last_frame_timings(&self) -> Option<FrameTimings> {
+        self.last_frame_timings
     }
 
     /// Enable per-frame GPU timestamp queries using a ring of `slot_count`
@@ -369,13 +399,18 @@ impl RenderFrameLoop {
         prepare_recorder: &mut dyn FrameDataPrepareRecorder,
         pass_recorder: &mut dyn PassRecorder,
     ) -> Result<FrameOutcome, FrameLoopError> {
+        let frame_started = Instant::now();
         self.drain_pending(device)?;
+        let drain = frame_started.elapsed();
+        let prepare_started = Instant::now();
         self.driver
             .prepare_frame_data(prepare_recorder)
             .map_err(FrameLoopError::Data)?;
+        let prepare_data = prepare_started.elapsed();
         if self.presenter.needs_recreate() {
             return Ok(FrameOutcome::OutOfDate);
         }
+        let plan_started = Instant::now();
         let plan = match self.presenter.plan_frame(now)? {
             FramePoll::WaitForPresent {
                 in_flight,
@@ -388,15 +423,27 @@ impl RenderFrameLoop {
             }
             FramePoll::Start(plan) => plan,
         };
+        let plan_time = plan_started.elapsed();
+        let wait_started = Instant::now();
         let started_at = if plan.wait.is_zero() {
             now
         } else {
             waiter.wait_until(plan, now)
         };
-        let acquired = match self.presenter.acquire_frame(device)? {
-            AcquireOutcome::Acquired(frame) => frame,
-            AcquireOutcome::OutOfDate => return Ok(FrameOutcome::OutOfDate),
+        let wait = wait_started.elapsed();
+        let acquire_started = Instant::now();
+        let acquired = match self.presenter.acquire_frame(device) {
+            Ok(AcquireOutcome::Acquired(frame)) => frame,
+            Ok(AcquireOutcome::OutOfDate) => return Ok(FrameOutcome::OutOfDate),
+            Err(PresenterError::FrameStillInFlight { .. }) => {
+                return Ok(FrameOutcome::WaitForPresent {
+                    in_flight: self.presenter.pacer().in_flight(),
+                    max_frames_in_flight: self.presenter.pacer().config().max_frames_in_flight,
+                });
+            }
+            Err(error) => return Err(error.into()),
         };
+        let acquire = acquire_started.elapsed();
         let mut external = self.base_external.clone();
         external.insert(
             self.present_resource,
@@ -415,6 +462,7 @@ impl RenderFrameLoop {
                 end_query: slot * 2 + 1,
             });
         let present_swapchain = self.presenter.swapchain();
+        let execute_started = Instant::now();
         let commands = match self.driver.execute_with_timing_and_presentation(
             device,
             queues,
@@ -433,8 +481,10 @@ impl RenderFrameLoop {
                 return Err(error.into());
             }
         };
+        let execute = execute_started.elapsed();
         let submissions = commands.submissions().len();
         let completion = commands.completion_fence();
+        let present_started = Instant::now();
         let present_result = match completion {
             Some((fence, value)) => {
                 match self
@@ -462,9 +512,23 @@ impl RenderFrameLoop {
                 }
             },
         };
+        let present = present_started.elapsed();
+        self.last_frame_timings = Some(FrameTimings {
+            drain,
+            prepare_data,
+            plan: plan_time,
+            wait,
+            acquire,
+            execute,
+            present,
+            total: frame_started.elapsed(),
+            missed_periods: plan.missed_periods,
+            late_by: plan.late_by,
+        });
         self.pending_frames.push(PendingFrame {
             commands,
             timing_slot,
+            completion,
         });
         Ok(FrameOutcome::Presented {
             frame: acquired,
@@ -489,25 +553,57 @@ impl RenderFrameLoop {
         device: &Device,
         require_complete: bool,
     ) -> Result<(), FrameLoopError> {
-        match self.presenter.wait_frame_completions(device) {
-            Ok(_) => {}
-            Err(PresenterError::FrameStillInFlight { .. }) if !require_complete => return Ok(()),
-            Err(error) => return Err(error.into()),
-        }
-        let pending = std::mem::take(&mut self.pending_frames);
+        let completed = if require_complete {
+            self.presenter.wait_frame_completions(device)?;
+            usize::MAX
+        } else {
+            self.presenter.poll_frame_completions(device)?
+        };
+        let mut pending = std::mem::take(&mut self.pending_frames);
         let mut first_error = None;
-        for frame in pending {
-            if let Some(slot) = frame.timing_slot
-                && let Err(error) = resolve_timing_slot(device, &mut self.timing, slot)
-                && first_error.is_none()
-            {
-                first_error = Some(error);
+        if require_complete {
+            for frame in pending {
+                if let Some(slot) = frame.timing_slot
+                    && let Err(error) = resolve_timing_slot(device, &mut self.timing, slot)
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+                if let Err(error) = frame.commands.destroy(device)
+                    && first_error.is_none()
+                {
+                    first_error = Some(error.into());
+                }
             }
-            if let Err(error) = frame.commands.destroy(device)
-                && first_error.is_none()
-            {
-                first_error = Some(error.into());
+        } else {
+            let mut credits = completed;
+            let mut remaining = Vec::with_capacity(pending.len());
+            for frame in pending.drain(..) {
+                let ready = match frame.completion {
+                    Some(_) if credits > 0 => {
+                        credits -= 1;
+                        true
+                    }
+                    Some(_) => false,
+                    None => true,
+                };
+                if !ready {
+                    remaining.push(frame);
+                    continue;
+                }
+                if let Some(slot) = frame.timing_slot
+                    && let Err(error) = resolve_timing_slot(device, &mut self.timing, slot)
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+                if let Err(error) = frame.commands.destroy(device)
+                    && first_error.is_none()
+                {
+                    first_error = Some(error.into());
+                }
             }
+            self.pending_frames = remaining;
         }
         self.driver.drain_retired(device);
         if let Some(error) = first_error {

@@ -571,7 +571,7 @@ pub(crate) mod renderer {
                 surface_caps.present_modes[0]
             };
         let min_image_count = surface_caps.min_image_count.max(1);
-        let desired_images = min_image_count.max(2);
+        let desired_images = min_image_count.max(3);
         let image_count = if surface_caps.max_image_count > 0 {
             desired_images.min(surface_caps.max_image_count)
         } else {
@@ -588,14 +588,17 @@ pub(crate) mod renderer {
                 .with_present_mode(present_mode)
                 .with_image_count(image_count),
             FramePacerConfig {
-                mode: if options.immediate {
+                // FIFO presentation already blocks acquire/present on the
+                // display refresh; stacking the pacer's independent refresh
+                // timer on top can phase-lock to half refresh.
+                mode: if options.immediate || present_mode == PresentMode::Fifo {
                     PacingMode::Immediate
                 } else {
                     PacingMode::Vsync
                 },
                 refresh_interval: REFRESH_INTERVAL,
                 target_frame_rate: None,
-                max_frames_in_flight: image_count.clamp(1, 2),
+                max_frames_in_flight: image_count.clamp(1, 3),
             },
             None,
         )?;
@@ -1070,6 +1073,17 @@ pub(crate) mod renderer {
         let mut presented = 0u64;
         let mut report_start = Instant::now();
         let mut report_frames = 0u64;
+        let mut report_stalls = 0u64;
+        let mut sum_drain = Duration::ZERO;
+        let mut sum_plan = Duration::ZERO;
+        let mut sum_wait = Duration::ZERO;
+        let mut sum_prepare = Duration::ZERO;
+        let mut sum_acquire = Duration::ZERO;
+        let mut sum_execute = Duration::ZERO;
+        let mut sum_present = Duration::ZERO;
+        let mut sum_total = Duration::ZERO;
+        let mut sum_late = Duration::ZERO;
+        let mut sum_missed = 0u64;
         loop {
             let mut quit = false;
             let mut resized = None;
@@ -1141,6 +1155,18 @@ pub(crate) mod renderer {
                 FrameOutcome::Presented { frame, result, .. } => {
                     presented += 1;
                     report_frames += 1;
+                    if let Some(timings) = frame_loop.last_frame_timings() {
+                        sum_drain += timings.drain;
+                        sum_plan += timings.plan;
+                        sum_wait += timings.wait;
+                        sum_prepare += timings.prepare_data;
+                        sum_acquire += timings.acquire;
+                        sum_execute += timings.execute;
+                        sum_present += timings.present;
+                        sum_total += timings.total;
+                        sum_late += timings.late_by;
+                        sum_missed += u64::from(timings.missed_periods);
+                    }
                     if result != PresentResult::Presented || frame_loop.presenter().needs_recreate()
                     {
                         let info = frame_loop.recreate(device, recorder)?;
@@ -1166,14 +1192,27 @@ pub(crate) mod renderer {
                     if report_start.elapsed() >= Duration::from_secs(1) {
                         let info = frame_loop.presenter().info();
                         let elapsed = report_start.elapsed().as_secs_f32();
+                        let frames = report_frames.max(1) as f64;
+                        let avg_ms = |duration: Duration| duration.as_secs_f64() * 1000.0 / frames;
                         let message = format!(
-                            "frame={} fps={:.1} image={} size={}x{} format={:?}",
+                            "frame={} fps={:.1} image={} size={}x{} format={:?} drain={:.2}ms plan={:.2}ms wait={:.2}ms prep={:.2}ms acq={:.2}ms exec={:.2}ms present={:.2}ms total={:.2}ms late={:.2}ms missed={} stalls={}",
                             presented,
                             report_frames as f32 / elapsed,
                             frame.image_index,
                             info.width,
                             info.height,
-                            info.format
+                            info.format,
+                            avg_ms(sum_drain),
+                            avg_ms(sum_plan),
+                            avg_ms(sum_wait),
+                            avg_ms(sum_prepare),
+                            avg_ms(sum_acquire),
+                            avg_ms(sum_execute),
+                            avg_ms(sum_present),
+                            avg_ms(sum_total),
+                            avg_ms(sum_late),
+                            sum_missed,
+                            report_stalls
                         );
                         println!("{message}");
                         #[cfg(target_os = "android")]
@@ -1184,9 +1223,21 @@ pub(crate) mod renderer {
                         );
                         report_start = Instant::now();
                         report_frames = 0;
+                        report_stalls = 0;
+                        sum_drain = Duration::ZERO;
+                        sum_plan = Duration::ZERO;
+                        sum_wait = Duration::ZERO;
+                        sum_prepare = Duration::ZERO;
+                        sum_acquire = Duration::ZERO;
+                        sum_execute = Duration::ZERO;
+                        sum_present = Duration::ZERO;
+                        sum_total = Duration::ZERO;
+                        sum_late = Duration::ZERO;
+                        sum_missed = 0;
                     }
                 }
                 FrameOutcome::WaitForPresent { .. } => {
+                    report_stalls += 1;
                     platform.wait_events(Duration::from_millis(1));
                 }
                 FrameOutcome::OutOfDate => {
