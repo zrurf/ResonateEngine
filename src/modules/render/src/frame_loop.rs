@@ -106,8 +106,15 @@ pub enum FrameLoopError {
 struct PendingFrame {
     commands: ExecutedCommands,
     timing_slot: Option<u32>,
+    /// Drains already spent waiting for this frame's timing queries.
+    timing_retries: u32,
     completion: Option<(FenceHandle, u64)>,
 }
+
+/// Number of drains a frame may wait for its GPU timing queries before the
+/// sample is dropped. Bounded so a device that never publishes query results
+/// cannot retain frame commands.
+const MAX_TIMING_RETRIES: u32 = 4;
 
 #[derive(Debug)]
 struct FrameTimingState {
@@ -118,19 +125,25 @@ struct FrameTimingState {
     observed_generation: u64,
 }
 
+/// Read one timing slot and release it once the results are settled.
+///
+/// Returns `false` while the GPU has not published both timestamps yet: the
+/// completion fence can signal before the timestamp writes are visible to the
+/// host, and resetting the slot at that point would drop the sample.
 fn resolve_timing_slot(
     device: &Device,
     timing: &mut Option<FrameTimingState>,
     slot: u32,
-) -> Result<(), FrameLoopError> {
+) -> Result<bool, FrameLoopError> {
     let Some(state) = timing.as_mut() else {
-        return Ok(());
+        return Ok(true);
     };
     let results = device.query_pool_results(state.pool, slot * 2, 2)?;
+    let (Some(start), Some(end)) = (results[0], results[1]) else {
+        return Ok(false);
+    };
     let _ = device.reset_query_pool(state.pool, slot * 2, 2);
-    if let (Some(start), Some(end)) = (results[0], results[1])
-        && end >= start
-    {
+    if end >= start {
         let frequency = device.caps().timestamp_frequency_hz;
         if frequency > 0 {
             let ticks = u128::from(end - start);
@@ -144,7 +157,7 @@ fn resolve_timing_slot(
     if let Some(used) = state.in_use.get_mut(slot as usize) {
         *used = false;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn release_timing_slot(timing: &mut Option<FrameTimingState>, slot: u32) {
@@ -528,6 +541,7 @@ impl RenderFrameLoop {
         self.pending_frames.push(PendingFrame {
             commands,
             timing_slot,
+            timing_retries: 0,
             completion,
         });
         Ok(FrameOutcome::Presented {
@@ -563,11 +577,17 @@ impl RenderFrameLoop {
         let mut first_error = None;
         if require_complete {
             for frame in pending {
-                if let Some(slot) = frame.timing_slot
-                    && let Err(error) = resolve_timing_slot(device, &mut self.timing, slot)
-                    && first_error.is_none()
-                {
-                    first_error = Some(error);
+                if let Some(slot) = frame.timing_slot {
+                    match resolve_timing_slot(device, &mut self.timing, slot) {
+                        Ok(true) => {}
+                        Ok(false) => release_timing_slot(&mut self.timing, slot),
+                        Err(error) => {
+                            release_timing_slot(&mut self.timing, slot);
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
                 }
                 if let Err(error) = frame.commands.destroy(device)
                     && first_error.is_none()
@@ -578,7 +598,7 @@ impl RenderFrameLoop {
         } else {
             let mut credits = completed;
             let mut remaining = Vec::with_capacity(pending.len());
-            for frame in pending.drain(..) {
+            for mut frame in pending.drain(..) {
                 let ready = match frame.completion {
                     Some(_) if credits > 0 => {
                         credits -= 1;
@@ -591,11 +611,22 @@ impl RenderFrameLoop {
                     remaining.push(frame);
                     continue;
                 }
-                if let Some(slot) = frame.timing_slot
-                    && let Err(error) = resolve_timing_slot(device, &mut self.timing, slot)
-                    && first_error.is_none()
-                {
-                    first_error = Some(error);
+                if let Some(slot) = frame.timing_slot {
+                    match resolve_timing_slot(device, &mut self.timing, slot) {
+                        Ok(true) => {}
+                        Ok(false) if frame.timing_retries < MAX_TIMING_RETRIES => {
+                            frame.timing_retries += 1;
+                            remaining.push(frame);
+                            continue;
+                        }
+                        Ok(false) => release_timing_slot(&mut self.timing, slot),
+                        Err(error) => {
+                            release_timing_slot(&mut self.timing, slot);
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
                 }
                 if let Err(error) = frame.commands.destroy(device)
                     && first_error.is_none()
@@ -644,6 +675,14 @@ impl RenderFrameLoop {
         Ok(self
             .presenter
             .observe_frame_times(gpu_frame_time, cpu_frame_time)?)
+    }
+
+    /// Wait for every in-flight frame and release its recorded commands.
+    ///
+    /// Required before destroying objects that recorded command lists may still
+    /// reference, such as the descriptor views of replaced render targets.
+    pub fn finish_pending_frames(&mut self, device: &Device) -> Result<(), FrameLoopError> {
+        self.drain_all_pending(device)
     }
 
     /// Map the current dynamic resolution scale onto `base_extent` and apply

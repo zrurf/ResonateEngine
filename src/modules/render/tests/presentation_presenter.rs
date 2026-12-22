@@ -232,6 +232,56 @@ fn presenter_feeds_dynamic_resolution_controller_from_frame_times() {
 }
 
 #[test]
+fn presenter_scales_against_the_target_frame_rate_not_the_refresh_interval() {
+    let device = make_device();
+    let queue = device.create_queue(QueueKind::Graphics).unwrap();
+    let mut presenter = Presenter::new(
+        &device,
+        queue,
+        SurfaceDesc::new(0x3100, 320, 180),
+        make_swapchain_desc(),
+        FramePacerConfig {
+            mode: PacingMode::Immediate,
+            refresh_interval: Duration::from_micros(16_667),
+            target_frame_rate: Some(30.0),
+            max_frames_in_flight: 2,
+        },
+        Some(DynamicResolutionConfig {
+            min_scale: 0.5,
+            max_scale: 1.0,
+            ..DynamicResolutionConfig::default()
+        }),
+    )
+    .unwrap();
+    // Immediate pacing reports a zero effective interval, so the controller
+    // target must come from the 30 fps cap instead of the refresh interval.
+    let decision = presenter
+        .observe_frame_times(Duration::from_millis(100), Duration::from_millis(5))
+        .unwrap()
+        .expect("an enabled controller must report a decision");
+    assert!(
+        (decision.gpu_ratio - 3.0).abs() < 0.1,
+        "100 ms on a 33.3 ms target must be a 3x ratio, got {}",
+        decision.gpu_ratio
+    );
+    assert_eq!(presenter.render_scale(), Some(1.0));
+
+    let mut scaled_down = None;
+    for _ in 0..8 {
+        scaled_down = presenter
+            .observe_frame_times(Duration::from_millis(100), Duration::from_millis(5))
+            .unwrap();
+    }
+    let decision = scaled_down.unwrap();
+    assert!(
+        decision.changed(),
+        "sustained over-budget frames must downscale"
+    );
+    assert!(decision.scale < 1.0 && decision.scale >= 0.5);
+    assert_eq!(presenter.render_scale(), Some(decision.scale));
+}
+
+#[test]
 fn presenter_shutdown_destroys_swapchain_and_surface() {
     let device = make_device();
     let queue = device.create_queue(QueueKind::Graphics).unwrap();

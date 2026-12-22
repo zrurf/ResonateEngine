@@ -7,6 +7,7 @@ use resonate_embedding::EmbeddingConfig;
 use resonate_embedding::android::{AndroidEngineRunner, install_android_runner_factory};
 use resonate_platform::AndroidPlatform;
 
+use crate::window_preview::AntialiasMode;
 use crate::window_preview::PreviewOptions;
 use crate::window_preview::renderer;
 
@@ -32,6 +33,11 @@ impl AndroidEngineRunner for SmokeRunner {
             validation: false,
             pipeline_cache: Some(pipeline_cache.to_string_lossy().into_owned()),
             render_scale: 1.0,
+            exposure: 1.0,
+            antialias: AntialiasMode::Fxaa,
+            dynamic_resolution: false,
+            target_fps: 60.0,
+            min_render_scale: 0.5,
         };
         renderer::run_with_platform(
             platform.as_ref(),

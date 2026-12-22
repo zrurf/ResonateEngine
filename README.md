@@ -4,7 +4,7 @@ Resonate Engine is a modular game engine built on data-oriented design, pairing 
 
 ## Repository Contents
 
-- A Rust workspace implementing the engine core and composable modules: schema-driven data, ECS, scene and runtime, events, input, platform services, RHI/RenderGraph/presentation with a Vulkan backend, and the `render` module (RenderExtract, Forward+/clustered lighting, GPU cluster build and visibility culling, indirect draws, directional CSM shadows with filtered PCF, material/texture/mesh/shader runtime, and offscreen render-scale + present blit).
+- A Rust workspace implementing the engine core and composable modules: schema-driven data, ECS, scene and runtime, events, input, platform services, RHI/RenderGraph/presentation with a Vulkan backend, and the `render` module (RenderExtract, Forward+/clustered lighting, GPU cluster build and visibility culling, indirect draws, directional CSM shadows with filtered PCF, HDR scene color with exposure/tonemap, metallic-roughness PBR with procedural environment fallback, FXAA spatial antialiasing, material/texture/mesh/shader runtime, and offscreen render-scale/dynamic-resolution + present blit).
 - A unified asset pipeline: `.rasset` wrapper shell, content blobs/catalog, format/kind registries, `AssetService`, and cooked kinds for shaders, materials, raw meshes, raw textures, and PNG images.
 - Embedding and platform wrappers under `src/sdk/`: stable C ABI/Android JNI embedding host, Kotlin Android wrapper, Rust Windows window wrapper, Swift iOS wrapper skeleton, C# contracts, and sample assemblies.
 - Build and preview tools under `src/tools/`: the Builder (`Resonate.Builder`), unified cook worker (`resonate-cook`), schema compiler (`resonate-schemac`), offline Slang diagnostic compiler (`resonate-shaderc`), and smoke/preview/benchmark harness (`resonate-smoke`).
@@ -52,7 +52,7 @@ dotnet test src/tools/builder/tests/Resonate.Builder.Tests/Resonate.Builder.Test
 cargo run --release -p resonate-smoke -- --window
 ```
 
-Useful options include `--frames <count>`, `--width/--height <pixels>`, `--pipeline-cache <path>`, `--validation`, `--immediate`, and `--render-scale <0.25..1.0>`. A render scale below `1.0` renders the scene into an offscreen viewport-sized color target and blits it to the full-resolution present target; the window/desktop resolution is never changed.
+Useful options include `--frames <count>`, `--width/--height <pixels>`, `--pipeline-cache <path>`, `--validation`, `--immediate`, `--render-scale <0.25..1.0>`, `--exposure <0..16>`, `--aa none|fxaa`, and `--dynamic-resolution` with `--target-fps <15..240>` / `--min-render-scale <0.25..1.0>`. The default forward path renders lighting into a half-float HDR scene target and resolves it with exposure + Khronos PBR Neutral tone mapping when the device and swapchain support it (otherwise it logs the reason and falls back to the LDR path). FXAA runs on the tone-mapped LDR result at render resolution before the present blit upscales it. Dynamic resolution adjusts only the internal render scale from GPU/CPU frame timing feedback while the swapchain and window/desktop resolution stay unchanged. A render scale below `1.0` renders the scene into an offscreen viewport-sized color target and blits it to the full-resolution present target.
 
 The Android preview is packaged as a thin wrapper Activity over `libresonate_smoke.so` with cooked content under `assets/content/` (see `src/tools/smoke/android/` and `src/sdk/wrapper/android/`).
 

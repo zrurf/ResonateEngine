@@ -214,6 +214,43 @@ fn material_instances_validate_and_pack_overrides() {
 }
 
 #[test]
+fn preview_material_declares_pbr_scalar_defaults_and_overrides() {
+    let xml = include_str!("../../../tools/smoke/assets/preview_forward.rmat");
+    let definition = parse_material_str("preview.rmat", xml).unwrap();
+    assert_eq!(definition.shader.model, "surface_pbr");
+    let mut instance = MaterialInstance::new(definition).unwrap();
+    assert_eq!(
+        instance.parameter("metallic"),
+        Some(&resonate_render::material::MaterialValue::Scalar(0.0))
+    );
+    assert_eq!(
+        instance.parameter("roughness"),
+        Some(&resonate_render::material::MaterialValue::Scalar(0.6))
+    );
+    instance
+        .set_override(
+            "metallic",
+            resonate_render::material::MaterialValue::Scalar(1.0),
+        )
+        .unwrap();
+    instance
+        .set_override(
+            "roughness",
+            resonate_render::material::MaterialValue::Scalar(0.25),
+        )
+        .unwrap();
+    let resolved = instance.resolved_definition();
+    assert_eq!(
+        resolved.parameters["metallic"].value,
+        resonate_render::material::MaterialValue::Scalar(1.0)
+    );
+    assert_eq!(
+        resolved.parameters["roughness"].value,
+        resonate_render::material::MaterialValue::Scalar(0.25)
+    );
+}
+
+#[test]
 fn material_sampler_config_is_per_material_and_overridable() {
     fn instance(name: &str, sampler: &str) -> MaterialInstance {
         let document = format!(

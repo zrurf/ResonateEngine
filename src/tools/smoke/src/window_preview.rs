@@ -2,6 +2,25 @@
 
 use std::error::Error;
 
+/// Screen-space antialiasing mode requested for the preview output chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AntialiasMode {
+    None,
+    Fxaa,
+}
+
+impl AntialiasMode {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "none" => Ok(Self::None),
+            "fxaa" => Ok(Self::Fxaa),
+            other => Err(format!(
+                "invalid --aa mode '{other}', expected none or fxaa"
+            )),
+        }
+    }
+}
+
 /// Command-line options for the real-window preview.
 #[derive(Debug, Clone)]
 pub struct PreviewOptions {
@@ -13,6 +32,11 @@ pub struct PreviewOptions {
     pub validation: bool,
     pub pipeline_cache: Option<String>,
     pub render_scale: f32,
+    pub exposure: f32,
+    pub antialias: AntialiasMode,
+    pub dynamic_resolution: bool,
+    pub target_fps: f32,
+    pub min_render_scale: f32,
 }
 
 impl Default for PreviewOptions {
@@ -26,6 +50,11 @@ impl Default for PreviewOptions {
             validation: false,
             pipeline_cache: None,
             render_scale: 1.0,
+            exposure: 1.0,
+            antialias: AntialiasMode::Fxaa,
+            dynamic_resolution: false,
+            target_fps: 60.0,
+            min_render_scale: 0.5,
         }
     }
 }
@@ -99,9 +128,66 @@ impl PreviewOptions {
                     }
                     options.render_scale = scale;
                 }
+                "--exposure" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--exposure requires a value".to_string())?;
+                    let exposure = value
+                        .parse::<f32>()
+                        .map_err(|_| format!("invalid --exposure value '{value}'"))?;
+                    if !exposure.is_finite() || !(0.0..=16.0).contains(&exposure) {
+                        return Err(format!("--exposure must be in [0.0, 16.0], got {value}"));
+                    }
+                    options.exposure = exposure;
+                }
+                "--aa" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--aa requires a value".to_string())?;
+                    options.antialias = AntialiasMode::parse(value)?;
+                }
+                "--dynamic-resolution" => options.dynamic_resolution = true,
+                "--target-fps" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--target-fps requires a value".to_string())?;
+                    let target = value
+                        .parse::<f32>()
+                        .map_err(|_| format!("invalid --target-fps value '{value}'"))?;
+                    if !target.is_finite() || !(15.0..=240.0).contains(&target) {
+                        return Err(format!("--target-fps must be in [15, 240], got {value}"));
+                    }
+                    options.target_fps = target;
+                }
+                "--min-render-scale" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--min-render-scale requires a value".to_string())?;
+                    let scale = value
+                        .parse::<f32>()
+                        .map_err(|_| format!("invalid --min-render-scale value '{value}'"))?;
+                    if !scale.is_finite() || !(0.25..=1.0).contains(&scale) {
+                        return Err(format!(
+                            "--min-render-scale must be in [0.25, 1.0], got {value}"
+                        ));
+                    }
+                    options.min_render_scale = scale;
+                }
                 other => return Err(format!("unknown preview option '{other}'")),
             }
             index += 1;
+        }
+        // Dynamic resolution scales down from the initial render scale, so the
+        // configured minimum must not exceed it.
+        if options.dynamic_resolution && options.min_render_scale > options.render_scale {
+            return Err(format!(
+                "--min-render-scale ({}) must not exceed --render-scale ({})",
+                options.min_render_scale, options.render_scale
+            ));
         }
         Ok(options)
     }
@@ -156,7 +242,9 @@ pub(crate) mod renderer {
         ForwardPipeline, ForwardPipelineConfig, ForwardQuality, ForwardSceneRenderer,
     };
     use resonate_render::pipeline_cache::PipelineCacheBlob;
-    use resonate_render::presentation::{FramePacerConfig, PacingMode, Presenter};
+    use resonate_render::presentation::{
+        DynamicResolutionConfig, FramePacerConfig, PacingMode, Presenter,
+    };
     use resonate_render::shader::{CookedShader, ShaderStageKind, SlangCompiler};
     use resonate_render::texture::{GpuTextureCache, RawTexture, parse_raw_texture_source_parts};
     use resonate_rhi::{
@@ -166,7 +254,7 @@ pub(crate) mod renderer {
         TextureState, TextureUsage,
     };
 
-    use super::PreviewOptions;
+    use super::{AntialiasMode, PreviewOptions};
 
     /// Shader/material inputs for the preview pipeline. Desktop previews
     /// compile Slang source at development time; Android previews load cooked
@@ -179,6 +267,8 @@ pub(crate) mod renderer {
             visibility_cull_shader_source: &'a str,
             shadow_shader_source: &'a str,
             blit_shader_source: &'a str,
+            tonemap_shader_source: &'a str,
+            fxaa_shader_source: &'a str,
             material_xml: &'a str,
             mesh_json: &'a str,
             texture_json: &'a str,
@@ -192,6 +282,10 @@ pub(crate) mod renderer {
             shadow_shader: Option<Box<CookedShader>>,
             blit_vertex_shader: Option<Box<CookedShader>>,
             blit_fragment_shader: Option<Box<CookedShader>>,
+            tonemap_vertex_shader: Option<Box<CookedShader>>,
+            tonemap_fragment_shader: Option<Box<CookedShader>>,
+            fxaa_vertex_shader: Option<Box<CookedShader>>,
+            fxaa_fragment_shader: Option<Box<CookedShader>>,
             material: Box<CookedMaterial>,
             mesh: RawMesh,
             texture: RawTexture,
@@ -381,6 +475,8 @@ pub(crate) mod renderer {
                 ),
                 shadow_shader_source: include_str!("../assets/preview_shadow.slang"),
                 blit_shader_source: include_str!("../assets/preview_blit.slang"),
+                tonemap_shader_source: include_str!("../assets/preview_tonemap.slang"),
+                fxaa_shader_source: include_str!("../assets/preview_fxaa.slang"),
                 material_xml: include_str!("../assets/preview_forward.rmat"),
                 mesh_json: include_str!("../assets/preview_mesh.mesh.json"),
                 texture_json: include_str!("../assets/preview_checkerboard.texture.json"),
@@ -426,6 +522,10 @@ pub(crate) mod renderer {
         let mut shadow = None;
         let mut blit_vertex = None;
         let mut blit_fragment = None;
+        let mut tonemap_vertex = None;
+        let mut tonemap_fragment = None;
+        let mut fxaa_vertex = None;
+        let mut fxaa_fragment = None;
         let mut material = None;
         let mut mesh = None;
         let mut texture = None;
@@ -440,6 +540,10 @@ pub(crate) mod renderer {
                                 shadow = Some(shader);
                             } else if shader.entry_point == "vsBlit" {
                                 blit_vertex = Some(shader);
+                            } else if shader.entry_point == "vsTonemap" {
+                                tonemap_vertex = Some(shader);
+                            } else if shader.entry_point == "vsFxaa" {
+                                fxaa_vertex = Some(shader);
                             } else {
                                 vertex = Some(shader);
                             }
@@ -447,6 +551,10 @@ pub(crate) mod renderer {
                         ShaderStageKind::Fragment => {
                             if shader.entry_point == "fsBlit" {
                                 blit_fragment = Some(shader);
+                            } else if shader.entry_point == "fsTonemap" {
+                                tonemap_fragment = Some(shader);
+                            } else if shader.entry_point == "fsFxaa" {
+                                fxaa_fragment = Some(shader);
                             } else {
                                 fragment = Some(shader);
                             }
@@ -486,6 +594,10 @@ pub(crate) mod renderer {
             shadow_shader: shadow.map(Box::new),
             blit_vertex_shader: blit_vertex.map(Box::new),
             blit_fragment_shader: blit_fragment.map(Box::new),
+            tonemap_vertex_shader: tonemap_vertex.map(Box::new),
+            tonemap_fragment_shader: tonemap_fragment.map(Box::new),
+            fxaa_vertex_shader: fxaa_vertex.map(Box::new),
+            fxaa_fragment_shader: fxaa_fragment.map(Box::new),
             material: Box::new(material),
             mesh,
             texture,
@@ -578,6 +690,13 @@ pub(crate) mod renderer {
             desired_images
         };
 
+        let resolution_config = options
+            .dynamic_resolution
+            .then_some(DynamicResolutionConfig {
+                min_scale: options.min_render_scale,
+                max_scale: options.render_scale,
+                ..DynamicResolutionConfig::default()
+            });
         let presenter = Presenter::new(
             &device,
             graphics_queue,
@@ -597,10 +716,12 @@ pub(crate) mod renderer {
                     PacingMode::Vsync
                 },
                 refresh_interval: REFRESH_INTERVAL,
-                target_frame_rate: None,
+                // The pacer interval also supplies the dynamic resolution
+                // target frame time, so an explicit target rate must reach it.
+                target_frame_rate: options.dynamic_resolution.then_some(options.target_fps),
                 max_frames_in_flight: image_count.clamp(1, 3),
             },
-            None,
+            resolution_config,
         )?;
         let swapchain_info = presenter.info();
         println!(
@@ -654,20 +775,49 @@ pub(crate) mod renderer {
                 ..
             } => blit_vertex_shader.is_some() && blit_fragment_shader.is_some(),
         };
+        let has_tonemap = match &assets {
+            PreviewAssets::SlangSource {
+                tonemap_shader_source,
+                ..
+            } => !tonemap_shader_source.trim().is_empty(),
+            PreviewAssets::Cooked {
+                tonemap_vertex_shader,
+                tonemap_fragment_shader,
+                ..
+            } => tonemap_vertex_shader.is_some() && tonemap_fragment_shader.is_some(),
+        };
+        let has_fxaa = match &assets {
+            PreviewAssets::SlangSource {
+                fxaa_shader_source, ..
+            } => !fxaa_shader_source.trim().is_empty(),
+            PreviewAssets::Cooked {
+                fxaa_vertex_shader,
+                fxaa_fragment_shader,
+                ..
+            } => fxaa_vertex_shader.is_some() && fxaa_fragment_shader.is_some(),
+        };
         let render_scale = options.render_scale;
-        let present_blit = render_scale < 1.0;
+        let dynamic_resolution = options.dynamic_resolution;
+        // Dynamic resolution only rebuilds external targets and the resolution
+        // plan, so the graph topology must already contain the present blit even
+        // when the initial scale equals 1.0.
+        let present_blit = render_scale < 1.0 || dynamic_resolution;
         if present_blit && !has_blit {
             return Err("render scale below 1.0 requires the present blit shader assets".into());
         }
+        let hdr_tonemap = resolve_hdr_tonemap(&device, format, has_tonemap);
+        let fxaa = resolve_fxaa(&device, format, has_fxaa, options.antialias);
         let forward = ForwardPipeline::build(
             ForwardPipelineConfig::for_quality(format, depth_format, quality)
                 .with_cluster_build_compute(has_cluster_compute)
                 .with_visibility_cull(has_visibility_cull)
                 .with_directional_shadow(has_shadow)
-                .with_present_blit(present_blit),
+                .with_present_blit(present_blit)
+                .with_hdr_tonemap(hdr_tonemap)
+                .with_fxaa(fxaa),
         )?;
         println!(
-            "forward pipeline: {:?} (depth {:?}, {} passes, cluster compute {}, visibility cull {}, directional shadow {}, present blit {}, render scale {:.2})",
+            "forward pipeline: {:?} (depth {:?}, {} passes, cluster compute {}, visibility cull {}, directional shadow {}, present blit {}, hdr tonemap {}, fxaa {}, render scale {:.2}, exposure {:.2})",
             forward.path(),
             depth_format,
             forward.graph().pass_count(),
@@ -675,8 +825,19 @@ pub(crate) mod renderer {
             if has_visibility_cull { "on" } else { "off" },
             if has_shadow { "on" } else { "off" },
             if present_blit { "on" } else { "off" },
-            render_scale
+            if hdr_tonemap { "on" } else { "off" },
+            if fxaa { "on" } else { "off" },
+            render_scale,
+            options.exposure
         );
+        if dynamic_resolution {
+            println!(
+                "dynamic resolution: on (target {:.1} fps, scale [{:.2}, {:.2}])",
+                options.target_fps, options.min_render_scale, render_scale
+            );
+        } else {
+            println!("dynamic resolution: off (static render scale {render_scale:.2})");
+        }
         let graph = forward.graph();
         let render_extent =
             scaled_viewport(swapchain_info.width, swapchain_info.height, render_scale);
@@ -720,6 +881,8 @@ pub(crate) mod renderer {
             visibility_cull_shader,
             shadow_shader,
             blit_shaders,
+            tonemap_shaders,
+            fxaa_shaders,
         ) = match assets {
             PreviewAssets::SlangSource {
                 shader_source,
@@ -727,6 +890,8 @@ pub(crate) mod renderer {
                 visibility_cull_shader_source,
                 shadow_shader_source,
                 blit_shader_source,
+                tonemap_shader_source,
+                fxaa_shader_source,
                 material_xml,
                 mesh_json,
                 texture_json,
@@ -794,9 +959,43 @@ pub(crate) mod renderer {
                     )?;
                     Some((vs, fs))
                 };
+                let tonemap_shaders = if tonemap_shader_source.trim().is_empty() {
+                    None
+                } else {
+                    let vs = slangc.compile_vulkan_spirv_source(
+                        tonemap_shader_source,
+                        "preview_tonemap",
+                        "vsTonemap",
+                        ShaderStageKind::Vertex,
+                    )?;
+                    let fs = slangc.compile_vulkan_spirv_source(
+                        tonemap_shader_source,
+                        "preview_tonemap",
+                        "fsTonemap",
+                        ShaderStageKind::Fragment,
+                    )?;
+                    Some((vs, fs))
+                };
                 let material_definition = parse_material_str("preview.rmat", material_xml)?;
                 let mesh = parse_raw_mesh_json(mesh_json)?;
                 let texture = parse_raw_texture_source_parts(texture_json, texture_pixels)?;
+                let fxaa_shaders = if fxaa_shader_source.trim().is_empty() {
+                    None
+                } else {
+                    let vs = slangc.compile_vulkan_spirv_source(
+                        fxaa_shader_source,
+                        "preview_fxaa",
+                        "vsFxaa",
+                        ShaderStageKind::Vertex,
+                    )?;
+                    let fs = slangc.compile_vulkan_spirv_source(
+                        fxaa_shader_source,
+                        "preview_fxaa",
+                        "fsFxaa",
+                        ShaderStageKind::Fragment,
+                    )?;
+                    Some((vs, fs))
+                };
                 (
                     shaders,
                     MaterialInstance::new(material_definition)?,
@@ -806,6 +1005,8 @@ pub(crate) mod renderer {
                     visibility_cull_shader,
                     shadow_shader,
                     blit_shaders,
+                    tonemap_shaders,
+                    fxaa_shaders,
                 )
             }
             PreviewAssets::Cooked {
@@ -816,6 +1017,10 @@ pub(crate) mod renderer {
                 shadow_shader,
                 blit_vertex_shader,
                 blit_fragment_shader,
+                tonemap_vertex_shader,
+                tonemap_fragment_shader,
+                fxaa_vertex_shader,
+                fxaa_fragment_shader,
                 material,
                 mesh,
                 texture,
@@ -823,6 +1028,14 @@ pub(crate) mod renderer {
                 let shaders = MaterialShaderPair::new(*vertex, *fragment)?;
                 let material = MaterialInstance::from_cooked(&material)?;
                 let blit_shaders = match (blit_vertex_shader, blit_fragment_shader) {
+                    (Some(vertex), Some(fragment)) => Some((*vertex, *fragment)),
+                    _ => None,
+                };
+                let tonemap_shaders = match (tonemap_vertex_shader, tonemap_fragment_shader) {
+                    (Some(vertex), Some(fragment)) => Some((*vertex, *fragment)),
+                    _ => None,
+                };
+                let fxaa_shaders = match (fxaa_vertex_shader, fxaa_fragment_shader) {
                     (Some(vertex), Some(fragment)) => Some((*vertex, *fragment)),
                     _ => None,
                 };
@@ -835,6 +1048,8 @@ pub(crate) mod renderer {
                     visibility_cull_shader.map(|shader| *shader),
                     shadow_shader.map(|shader| *shader),
                     blit_shaders,
+                    tonemap_shaders,
+                    fxaa_shaders,
                 )
             }
         };
@@ -866,25 +1081,26 @@ pub(crate) mod renderer {
             recorder.set_present_blit_shader(&device, blit_vertex, blit_fragment)?;
             recorder.set_present_blit_pass(forward.present_blit_pass());
         }
-        if has_compute_shader || has_shadow || present_blit {
+        if let Some((tonemap_vertex, tonemap_fragment)) = tonemap_shaders {
+            recorder.set_tonemap_shader(&device, tonemap_vertex, tonemap_fragment)?;
+            recorder.set_tonemap_pass(forward.tonemap_pass());
+            recorder.set_tonemap_exposure(options.exposure);
+        }
+        if let Some((fxaa_vertex, fxaa_fragment)) = fxaa_shaders {
+            recorder.set_fxaa_shader(&device, fxaa_vertex, fxaa_fragment)?;
+            recorder.set_fxaa_pass(forward.fxaa_pass());
+        }
+        if has_compute_shader || has_shadow || present_blit || fxaa {
             recorder.set_scene_viewport(render_extent);
         }
         recorder.upload_mesh(&device, PREVIEW_MESH_ASSET_ID, &mesh)?;
         let mut scene = PreviewScene::new(render_extent.width, render_extent.height)?;
-        let scene_color_resource = forward.scene_color_resource();
-        let mut offscreen_target = None;
-        let mut base_external = std::collections::BTreeMap::new();
-        if let Some(resource) = scene_color_resource {
-            let texture =
-                create_render_target(&device, render_extent.width, render_extent.height, format)?;
-            recorder.set_present_blit_target(&device, Some(texture))?;
-            offscreen_target = Some(texture);
-            base_external.insert(resource, GpuResource::Texture(texture));
-        }
+        let mut targets = RenderTargets::new(&forward, format);
+        let (mut target_bindings, _) = targets.create(&device, &mut recorder, render_extent)?;
         if let Some(resource) = forward.shadow_map_resource()
             && let Some(texture) = recorder.shadow_map_texture()
         {
-            base_external.insert(resource, GpuResource::Texture(texture));
+            target_bindings.insert(resource, GpuResource::Texture(texture));
         }
         let mut frame_loop = RenderFrameLoop::new(
             &device,
@@ -892,9 +1108,23 @@ pub(crate) mod renderer {
             graph,
             &plan,
             &resolution,
-            base_external,
+            target_bindings,
             forward.present_resource(),
         )?;
+        let mut dynamic_resolution = dynamic_resolution;
+        if dynamic_resolution {
+            // Dynamic resolution needs completed GPU frame times; devices
+            // without timestamp queries keep the static render scale.
+            match frame_loop.enable_gpu_timing(&device, 2) {
+                Ok(()) => println!("gpu timing: on ({render_scale:.2} render scale feedback)"),
+                Err(error) => {
+                    println!(
+                        "gpu timing: off ({error}); dynamic resolution disabled, keeping render scale {render_scale:.2}"
+                    );
+                    dynamic_resolution = false;
+                }
+            }
+        }
         let mut data_recorder = NoopDataRecorder;
 
         let outcome = run_event_loop(
@@ -907,10 +1137,9 @@ pub(crate) mod renderer {
             &mut scene,
             &mut data_recorder,
             forward.shadow_map_resource(),
-            scene_color_resource,
-            &mut offscreen_target,
-            format,
+            &mut targets,
             render_scale,
+            dynamic_resolution,
             options.frames,
         );
 
@@ -952,13 +1181,7 @@ pub(crate) mod renderer {
                 .destroy(&device)
                 .map_err(|error| Box::new(error) as Box<dyn Error>),
         );
-        if let Some(texture) = offscreen_target {
-            record_cleanup(
-                device
-                    .destroy_texture(texture)
-                    .map_err(|error| Box::new(error) as Box<dyn Error>),
-            );
-        }
+        record_cleanup(targets.destroy(&device));
         record_cleanup(
             device
                 .destroy_queue(graphics_queue)
@@ -1019,36 +1242,271 @@ pub(crate) mod renderer {
         })?)
     }
 
+    /// Decide whether the HDR scene-color + tonemap variant can run on this
+    /// device and output chain. The scene color needs a half-float attachment
+    /// that can also be sampled with linear filtering, and the tonemap pass
+    /// relies on the swapchain format's sRGB encoding for the final OETF.
+    fn resolve_hdr_tonemap(device: &Device, format: TextureFormat, has_tonemap: bool) -> bool {
+        if !has_tonemap {
+            println!("hdr tonemap: off (tonemap shader assets unavailable)");
+            return false;
+        }
+        let srgb_output = matches!(
+            format,
+            TextureFormat::Bgra8UnormSrgb | TextureFormat::Rgba8UnormSrgb
+        );
+        if !srgb_output {
+            println!("hdr tonemap: off (swapchain format {format:?} is not sRGB encoded)");
+            return false;
+        }
+        let features = device
+            .caps()
+            .format_features
+            .get(TextureFormat::Rgba16Float);
+        if !(features.color_attachment && features.sampled && features.linear_filter) {
+            println!(
+                "hdr tonemap: off (Rgba16Float unsupported: attachment={}, sampled={}, linear_filter={})",
+                features.color_attachment, features.sampled, features.linear_filter
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Decide whether LDR antialiasing can run on this device and output
+    /// chain. FXAA samples the LDR target with linear filtering, so the
+    /// swapchain format must be filterable.
+    fn resolve_fxaa(
+        device: &Device,
+        format: TextureFormat,
+        has_fxaa: bool,
+        requested: AntialiasMode,
+    ) -> bool {
+        if requested == AntialiasMode::None {
+            println!("fxaa: off (--aa none)");
+            return false;
+        }
+        if !has_fxaa {
+            println!("fxaa: off (fxaa shader assets unavailable)");
+            return false;
+        }
+        let features = device.caps().format_features.get(format);
+        if !(features.sampled && features.linear_filter) {
+            println!(
+                "fxaa: off (swapchain format {format:?} is not linearly filterable: sampled={}, linear_filter={})",
+                features.sampled, features.linear_filter
+            );
+            return false;
+        }
+        true
+    }
+
+    /// External render targets that sit between the forward pass and the
+    /// swapchain: HDR scene color, the LDR scene color and the FXAA output.
+    /// They are rebuilt together whenever the render resolution changes.
+    struct RenderTargets {
+        hdr_resource: Option<ResourceId>,
+        scene_color_resource: Option<ResourceId>,
+        fxaa_resource: Option<ResourceId>,
+        fxaa: bool,
+        present_blit: bool,
+        format: TextureFormat,
+        hdr: Option<TextureHandle>,
+        scene_color: Option<TextureHandle>,
+        fxaa_target: Option<TextureHandle>,
+    }
+
+    impl RenderTargets {
+        fn new(pipeline: &ForwardPipeline, format: TextureFormat) -> Self {
+            let config = pipeline.config();
+            Self {
+                hdr_resource: pipeline.hdr_scene_color_resource(),
+                scene_color_resource: pipeline.scene_color_resource(),
+                fxaa_resource: pipeline.fxaa_color_resource(),
+                fxaa: config.fxaa,
+                present_blit: config.present_blit,
+                format,
+                hdr: None,
+                scene_color: None,
+                fxaa_target: None,
+            }
+        }
+
+        fn has_external_targets(&self) -> bool {
+            self.hdr_resource.is_some()
+                || self.scene_color_resource.is_some()
+                || self.fxaa_resource.is_some()
+        }
+
+        /// Create the targets for `extent` and point the recorder at them.
+        ///
+        /// Returns the resource bindings for the frame loop together with the
+        /// previous textures, which the caller destroys only after the frame
+        /// loop has switched to the new resolution.
+        #[allow(clippy::type_complexity)]
+        fn create(
+            &mut self,
+            device: &Device,
+            recorder: &mut ForwardSceneRenderer,
+            extent: ViewportExtent,
+        ) -> Result<
+            (
+                std::collections::BTreeMap<ResourceId, GpuResource>,
+                Vec<TextureHandle>,
+            ),
+            Box<dyn Error>,
+        > {
+            let hdr = match self.hdr_resource {
+                Some(_) => Some(create_render_target(
+                    device,
+                    extent.width,
+                    extent.height,
+                    TextureFormat::Rgba16Float,
+                )?),
+                None => None,
+            };
+            let scene_color = match self.scene_color_resource {
+                Some(_) => Some(create_render_target(
+                    device,
+                    extent.width,
+                    extent.height,
+                    self.format,
+                )?),
+                None => None,
+            };
+            let fxaa_target = match self.fxaa_resource {
+                Some(_) => Some(create_render_target(
+                    device,
+                    extent.width,
+                    extent.height,
+                    self.format,
+                )?),
+                None => None,
+            };
+            let mut wire = || -> Result<(), Box<dyn Error>> {
+                if let Some(texture) = hdr {
+                    recorder.set_tonemap_source(device, Some(texture))?;
+                }
+                if self.fxaa {
+                    if let Some(texture) = scene_color {
+                        recorder.set_fxaa_source(device, Some(texture))?;
+                    }
+                    if self.present_blit
+                        && let Some(texture) = fxaa_target
+                    {
+                        recorder.set_present_blit_target(device, Some(texture))?;
+                    }
+                } else if let Some(texture) = scene_color {
+                    recorder.set_present_blit_target(device, Some(texture))?;
+                }
+                Ok(())
+            };
+            if let Err(error) = wire() {
+                for texture in [hdr, scene_color, fxaa_target].into_iter().flatten() {
+                    let _ = device.destroy_texture(texture);
+                }
+                return Err(error);
+            }
+
+            let mut bindings = std::collections::BTreeMap::new();
+            if let (Some(resource), Some(texture)) = (self.hdr_resource, hdr) {
+                bindings.insert(resource, GpuResource::Texture(texture));
+            }
+            if let (Some(resource), Some(texture)) = (self.scene_color_resource, scene_color) {
+                bindings.insert(resource, GpuResource::Texture(texture));
+            }
+            if let (Some(resource), Some(texture)) = (self.fxaa_resource, fxaa_target) {
+                bindings.insert(resource, GpuResource::Texture(texture));
+            }
+            let mut replaced = Vec::new();
+            for (slot, texture) in [
+                (&mut self.hdr, hdr),
+                (&mut self.scene_color, scene_color),
+                (&mut self.fxaa_target, fxaa_target),
+            ] {
+                if let Some(texture) = texture
+                    && let Some(previous) = slot.replace(texture)
+                {
+                    replaced.push(previous);
+                }
+            }
+            Ok((bindings, replaced))
+        }
+
+        /// Rebuild the targets for `scale` times the swapchain extent, install
+        /// them, resolve the new plan and only then destroy the old textures.
+        fn refresh(
+            &mut self,
+            device: &Device,
+            frame_loop: &mut RenderFrameLoop,
+            graph: &RenderGraph,
+            recorder: &mut ForwardSceneRenderer,
+            base_extent: ViewportExtent,
+            scale: f32,
+        ) -> Result<ViewportExtent, Box<dyn Error>> {
+            let extent = scaled_viewport(base_extent.width, base_extent.height, scale);
+            // Replaced views and textures can still be referenced by in-flight
+            // command lists, so finish them before touching the bindings.
+            frame_loop.finish_pending_frames(device)?;
+            let (bindings, replaced) = self.create(device, recorder, extent)?;
+            for (resource, gpu_resource) in bindings {
+                frame_loop
+                    .base_external_mut()
+                    .insert(resource, gpu_resource);
+            }
+            let resolution = graph.resolve_with_caps(extent, &device.caps())?;
+            frame_loop.set_resolution(device, graph, &resolution)?;
+            for texture in replaced {
+                device.destroy_texture(texture)?;
+            }
+            Ok(extent)
+        }
+
+        fn destroy(self, device: &Device) -> Result<(), Box<dyn Error>> {
+            let mut first_error: Option<Box<dyn Error>> = None;
+            for texture in [self.hdr, self.scene_color, self.fxaa_target]
+                .into_iter()
+                .flatten()
+            {
+                if let Err(error) = device.destroy_texture(texture)
+                    && first_error.is_none()
+                {
+                    first_error = Some(Box::new(error));
+                }
+            }
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+    }
+
+    /// Rebuild the external targets for the current swapchain extent and
+    /// `scale`, then resize the scene camera and the vertex viewport to match.
     #[allow(clippy::too_many_arguments)]
-    fn refresh_scene_color_target(
+    fn rebuild_targets(
         device: &Device,
         frame_loop: &mut RenderFrameLoop,
         graph: &RenderGraph,
         recorder: &mut ForwardSceneRenderer,
-        scene_color_resource: Option<ResourceId>,
-        target: &mut Option<TextureHandle>,
-        width: u32,
-        height: u32,
-        format: TextureFormat,
+        scene: &mut PreviewScene,
+        targets: &mut RenderTargets,
+        info: resonate_rhi::SwapchainInfo,
         scale: f32,
     ) -> Result<ViewportExtent, Box<dyn Error>> {
-        let extent = scaled_viewport(width, height, scale);
-        if let Some(resource) = scene_color_resource {
-            let new_target = create_render_target(device, extent.width, extent.height, format)?;
-            if let Err(error) = recorder.set_present_blit_target(device, Some(new_target)) {
-                let _ = device.destroy_texture(new_target);
-                return Err(error.into());
-            }
-            frame_loop
-                .base_external_mut()
-                .insert(resource, GpuResource::Texture(new_target));
-            let resolution = graph.resolve_with_caps(extent, &device.caps())?;
+        let base = ViewportExtent {
+            width: info.width,
+            height: info.height,
+        };
+        let extent = if targets.has_external_targets() {
+            targets.refresh(device, frame_loop, graph, recorder, base, scale)?
+        } else {
+            let resolution = graph.resolve_with_caps(base, &device.caps())?;
             frame_loop.set_resolution(device, graph, &resolution)?;
-            let old = target.replace(new_target);
-            if let Some(old) = old {
-                device.destroy_texture(old)?;
-            }
-        }
+            base
+        };
+        scene.resize(extent.width, extent.height)?;
+        recorder.set_scene_viewport(extent);
         Ok(extent)
     }
 
@@ -1063,13 +1521,15 @@ pub(crate) mod renderer {
         scene: &mut PreviewScene,
         data_recorder: &mut NoopDataRecorder,
         shadow_map_resource: Option<ResourceId>,
-        scene_color_resource: Option<ResourceId>,
-        offscreen_target: &mut Option<TextureHandle>,
-        render_format: TextureFormat,
+        targets: &mut RenderTargets,
         render_scale: f32,
+        dynamic_resolution: bool,
         max_frames: Option<u64>,
     ) -> Result<(), Box<dyn Error>> {
         let mut waiter = PlatformFrameWait::new(platform);
+        let mut scale = render_scale;
+        let info = frame_loop.presenter().info();
+        let mut extent = scaled_viewport(info.width, info.height, scale);
         let mut presented = 0u64;
         let mut report_start = Instant::now();
         let mut report_frames = 0u64;
@@ -1104,28 +1564,13 @@ pub(crate) mod renderer {
             if let Some((width, height)) = resized {
                 let current = frame_loop.presenter().info();
                 if width != current.width || height != current.height {
-                    let info = if scene_color_resource.is_some() {
-                        frame_loop.resize(device, width, height, recorder)?
-                    } else {
-                        frame_loop.resize_and_resolve(device, graph, width, height, recorder)?
-                    };
-                    let extent = refresh_scene_color_target(
-                        device,
-                        frame_loop,
-                        graph,
-                        recorder,
-                        scene_color_resource,
-                        offscreen_target,
-                        info.width,
-                        info.height,
-                        render_format,
-                        render_scale,
+                    let info = frame_loop.resize(device, width, height, recorder)?;
+                    extent = rebuild_targets(
+                        device, frame_loop, graph, recorder, scene, targets, info, scale,
                     )?;
-                    scene.resize(extent.width, extent.height)?;
-                    recorder.set_scene_viewport(extent);
                     println!(
-                        "resized: {}x{} (format {:?}, render {}x{})",
-                        info.width, info.height, info.format, extent.width, extent.height
+                        "resized: {}x{} (format {:?}, render {}x{}, scale {:.2})",
+                        info.width, info.height, info.format, extent.width, extent.height, scale
                     );
                 }
             }
@@ -1166,27 +1611,37 @@ pub(crate) mod renderer {
                         sum_total += timings.total;
                         sum_late += timings.late_by;
                         sum_missed += u64::from(timings.missed_periods);
+                        if dynamic_resolution
+                            && let Some(decision) =
+                                frame_loop.observe_gpu_timing(device, timings.total)?
+                            && decision.changed()
+                        {
+                            scale = decision.scale;
+                            let info = frame_loop.presenter().info();
+                            extent = rebuild_targets(
+                                device, frame_loop, graph, recorder, scene, targets, info, scale,
+                            )?;
+                            println!(
+                                "dynamic resolution: scale {:.2} -> {:.2} ({:?}, gpu {:.2}x cpu {:.2}x target, render {}x{})",
+                                decision.previous_scale,
+                                decision.scale,
+                                decision.reason,
+                                decision.gpu_ratio,
+                                decision.cpu_ratio,
+                                extent.width,
+                                extent.height
+                            );
+                        }
                     }
                     if result != PresentResult::Presented || frame_loop.presenter().needs_recreate()
                     {
                         let info = frame_loop.recreate(device, recorder)?;
-                        let extent = refresh_scene_color_target(
-                            device,
-                            frame_loop,
-                            graph,
-                            recorder,
-                            scene_color_resource,
-                            offscreen_target,
-                            info.width,
-                            info.height,
-                            render_format,
-                            render_scale,
+                        extent = rebuild_targets(
+                            device, frame_loop, graph, recorder, scene, targets, info, scale,
                         )?;
-                        scene.resize(extent.width, extent.height)?;
-                        recorder.set_scene_viewport(extent);
                         println!(
-                            "recreated after present {:?}: {}x{} (render {}x{})",
-                            result, info.width, info.height, extent.width, extent.height
+                            "recreated after present {:?}: {}x{} (render {}x{}, scale {:.2})",
+                            result, info.width, info.height, extent.width, extent.height, scale
                         );
                     }
                     if report_start.elapsed() >= Duration::from_secs(1) {
@@ -1195,7 +1650,7 @@ pub(crate) mod renderer {
                         let frames = report_frames.max(1) as f64;
                         let avg_ms = |duration: Duration| duration.as_secs_f64() * 1000.0 / frames;
                         let message = format!(
-                            "frame={} fps={:.1} image={} size={}x{} format={:?} drain={:.2}ms plan={:.2}ms wait={:.2}ms prep={:.2}ms acq={:.2}ms exec={:.2}ms present={:.2}ms total={:.2}ms late={:.2}ms missed={} stalls={}",
+                            "frame={} fps={:.1} image={} size={}x{} format={:?} drain={:.2}ms plan={:.2}ms wait={:.2}ms prep={:.2}ms acq={:.2}ms exec={:.2}ms present={:.2}ms total={:.2}ms late={:.2}ms missed={} stalls={} scale={:.2} render={}x{}",
                             presented,
                             report_frames as f32 / elapsed,
                             frame.image_index,
@@ -1212,7 +1667,10 @@ pub(crate) mod renderer {
                             avg_ms(sum_total),
                             avg_ms(sum_late),
                             sum_missed,
-                            report_stalls
+                            report_stalls,
+                            scale,
+                            extent.width,
+                            extent.height
                         );
                         println!("{message}");
                         #[cfg(target_os = "android")]
@@ -1242,23 +1700,12 @@ pub(crate) mod renderer {
                 }
                 FrameOutcome::OutOfDate => {
                     let info = frame_loop.recreate(device, recorder)?;
-                    let extent = refresh_scene_color_target(
-                        device,
-                        frame_loop,
-                        graph,
-                        recorder,
-                        scene_color_resource,
-                        offscreen_target,
-                        info.width,
-                        info.height,
-                        render_format,
-                        render_scale,
+                    extent = rebuild_targets(
+                        device, frame_loop, graph, recorder, scene, targets, info, scale,
                     )?;
-                    scene.resize(extent.width, extent.height)?;
-                    recorder.set_scene_viewport(extent);
                     println!(
-                        "recreated out-of-date swapchain: {}x{} (render {}x{})",
-                        info.width, info.height, extent.width, extent.height
+                        "recreated out-of-date swapchain: {}x{} (render {}x{}, scale {:.2})",
+                        info.width, info.height, extent.width, extent.height, scale
                     );
                 }
             }

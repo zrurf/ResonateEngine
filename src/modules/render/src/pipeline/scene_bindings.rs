@@ -263,7 +263,9 @@ impl FrameViewLayout {
             write_vec4(&mut bytes, offset, [column.x, column.y, column.z, column.w]);
         }
         let (light_direction, light_color) = directional_light(view);
-        let ambient = [0.16, 0.18, 0.22, 0.0];
+        // Neutral ambient color plus the procedural environment intensity that
+        // drives the preview shader's sky fallback.
+        let ambient = [0.16, 0.18, 0.22, 1.0];
         let cluster_grid = [
             grid.grid_x as f32,
             grid.grid_y as f32,

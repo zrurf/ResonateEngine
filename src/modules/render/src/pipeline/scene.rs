@@ -57,6 +57,19 @@ pub const FORWARD_SCENE_FRAME_VIEW_SLOTS: usize = 3;
 pub const PRESENT_BLIT_TEXTURE_BINDING: &str = "presentSource";
 pub const PRESENT_BLIT_SAMPLER_BINDING: &str = "presentSampler";
 const PRESENT_BLIT_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
+/// Reflected fragment binding names used by the tonemap shader.
+pub const TONEMAP_TEXTURE_BINDING: &str = "tonemapSource";
+pub const TONEMAP_SAMPLER_BINDING: &str = "tonemapSampler";
+/// Byte size of the tonemap push constant block: exposure plus reserved space.
+pub const TONEMAP_PUSH_BYTES: u32 = 16;
+/// Reflected fragment binding names used by the FXAA shader.
+pub const FXAA_TEXTURE_BINDING: &str = "fxaaSource";
+pub const FXAA_SAMPLER_BINDING: &str = "fxaaSampler";
+/// Byte size of the FXAA push constant block: source texel size plus reserved
+/// space.
+pub const FXAA_PUSH_BYTES: u32 = 16;
+const TONEMAP_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
+const FXAA_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
 
 /// Errors from constructing or updating the forward scene renderer.
 #[derive(Debug, Error)]
@@ -81,6 +94,10 @@ pub enum SceneRendererError {
     DirectionalShadow(String),
     #[error("present blit error: {0}")]
     PresentBlit(String),
+    #[error("tonemap error: {0}")]
+    Tonemap(String),
+    #[error("fxaa error: {0}")]
+    Fxaa(String),
 }
 
 /// Uploaded GPU vertex and index buffers for one mesh asset.
@@ -248,7 +265,9 @@ struct BlitBindingSlot {
     bound_view: Option<TextureViewHandle>,
 }
 
-struct PresentBlitShaderState {
+/// Fullscreen sampled-pass shader state: one sampled source texture, one
+/// sampler and a reflection-resolved push-constant block.
+struct FullscreenShaderState {
     vertex_module: ShaderModuleHandle,
     fragment_module: ShaderModuleHandle,
     pipeline_layout: PipelineLayoutHandle,
@@ -257,29 +276,118 @@ struct PresentBlitShaderState {
     sampler_group: u32,
     sampler_binding: u32,
     sampler: SamplerHandle,
+    push_stages: ShaderStageFlags,
+    push_bytes: u32,
     slots: Vec<BlitBindingSlot>,
 }
 
-impl PresentBlitShaderState {
+impl FullscreenShaderState {
     fn destroy(self, device: &Device) -> Result<(), RhiError> {
-        let mut first_error = None;
-        for slot in self.slots {
-            if let Err(error) = device.destroy_binding_set(slot.set)
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
-        }
-        if let Err(error) = device.destroy_sampler(self.sampler)
+        destroy_blit_slots(device, &self.slots, Some(self.sampler))
+    }
+}
+
+/// Reflection contract for a fullscreen sampled pass.
+struct FullscreenPassSpec {
+    label: &'static str,
+    texture_binding: &'static str,
+    sampler_binding: &'static str,
+    /// Minimum push-constant bytes the shader must declare; `None` rejects any
+    /// push constants.
+    push_bytes: Option<u32>,
+    error: fn(String) -> SceneRendererError,
+}
+
+fn destroy_blit_slots(
+    device: &Device,
+    slots: &[BlitBindingSlot],
+    sampler: Option<SamplerHandle>,
+) -> Result<(), RhiError> {
+    let mut first_error = None;
+    for slot in slots {
+        if let Err(error) = device.destroy_binding_set(slot.set)
             && first_error.is_none()
         {
             first_error = Some(error);
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
     }
+    if let Some(sampler) = sampler
+        && let Err(error) = device.destroy_sampler(sampler)
+        && first_error.is_none()
+    {
+        first_error = Some(error);
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Point every rotated binding set of a fullscreen pass at `texture` and drop
+/// the previously sampled view. `None` leaves the current binding untouched.
+fn set_fullscreen_source(
+    device: &Device,
+    shader: &mut Option<FullscreenShaderState>,
+    bound_texture: &mut Option<TextureHandle>,
+    bound_view: &mut Option<TextureViewHandle>,
+    texture: Option<TextureHandle>,
+    label: &str,
+    error: fn(String) -> SceneRendererError,
+) -> Result<(), SceneRendererError> {
+    let Some(texture) = texture else {
+        return Ok(());
+    };
+    if *bound_texture == Some(texture) && bound_view.is_some() {
+        return Ok(());
+    }
+    let texture_desc = device.texture_desc(texture)?;
+    if texture_desc.dimension != resonate_rhi::TextureDimension::D2 {
+        return Err(error(format!("{label} source must be a 2D texture")));
+    }
+    if texture_desc.format.is_depth_stencil() {
+        return Err(error(format!("{label} source must be a color texture")));
+    }
+    let new_view = device.create_texture_view(resonate_rhi::TextureViewDesc {
+        texture,
+        view_type: resonate_rhi::TextureViewType::D2,
+        format: None,
+        aspect: resonate_rhi::TextureAspect::Color,
+        base_mip_level: 0,
+        mip_level_count: 1,
+        base_array_layer: 0,
+        array_layer_count: 1,
+    })?;
+    let Some(state) = shader.as_mut() else {
+        let _ = device.destroy_texture_view(new_view);
+        return Err(error(format!("{label} source requires a {label} shader")));
+    };
+    let writes = [
+        BindingSetWrite::new(
+            state.texture_group,
+            state.texture_binding,
+            0,
+            BindingResource::TextureView(new_view),
+        ),
+        BindingSetWrite::new(
+            state.sampler_group,
+            state.sampler_binding,
+            0,
+            BindingResource::Sampler(state.sampler),
+        ),
+    ];
+    for slot in &mut state.slots {
+        if let Err(cause) = device.update_binding_set(slot.set, &writes) {
+            let _ = device.destroy_texture_view(new_view);
+            return Err(cause.into());
+        }
+        slot.bound_view = Some(new_view);
+    }
+    let old_view = bound_view.replace(new_view);
+    *bound_texture = Some(texture);
+    if let Some(old_view) = old_view {
+        device.destroy_texture_view(old_view)?;
+    }
+    Ok(())
 }
 
 /// Persistent draw state for the default forward pass.
@@ -304,11 +412,22 @@ pub struct ForwardSceneRenderer {
     visibility_cull_pass: Option<PassId>,
     shadow_shader: Option<ShadowShaderState>,
     shadow_pass: Option<PassId>,
-    present_blit_shader: Option<PresentBlitShaderState>,
+    present_blit_shader: Option<FullscreenShaderState>,
     present_blit_pass: Option<PassId>,
     present_blit_texture: Option<TextureHandle>,
     present_blit_view: Option<TextureViewHandle>,
     present_blit_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    tonemap_shader: Option<FullscreenShaderState>,
+    tonemap_pass: Option<PassId>,
+    tonemap_texture: Option<TextureHandle>,
+    tonemap_view: Option<TextureViewHandle>,
+    tonemap_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    tonemap_exposure: f32,
+    fxaa_shader: Option<FullscreenShaderState>,
+    fxaa_pass: Option<PassId>,
+    fxaa_texture: Option<TextureHandle>,
+    fxaa_view: Option<TextureViewHandle>,
+    fxaa_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
     scene_viewport: Option<ViewportExtent>,
     push_stages: ShaderStageFlags,
     pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
@@ -462,6 +581,17 @@ impl ForwardSceneRenderer {
             present_blit_texture: None,
             present_blit_view: None,
             present_blit_pipeline: None,
+            tonemap_shader: None,
+            tonemap_pass: None,
+            tonemap_texture: None,
+            tonemap_view: None,
+            tonemap_pipeline: None,
+            tonemap_exposure: 1.0,
+            fxaa_shader: None,
+            fxaa_pass: None,
+            fxaa_texture: None,
+            fxaa_view: None,
+            fxaa_pipeline: None,
             scene_viewport: None,
             push_stages,
             pipeline: None,
@@ -718,103 +848,24 @@ impl ForwardSceneRenderer {
         vertex: CookedShader,
         fragment: CookedShader,
     ) -> Result<(), SceneRendererError> {
-        if vertex.stage != ShaderStageKind::Vertex || fragment.stage != ShaderStageKind::Fragment {
-            return Err(SceneRendererError::PresentBlit(
-                "present blit shader pair must contain vertex and fragment stages".to_string(),
-            ));
-        }
-        let merged = ShaderLayoutArtifact::merge(&[&vertex.layout, &fragment.layout])?;
-        if !merged.push_constants.is_empty() {
-            return Err(SceneRendererError::PresentBlit(
-                "present blit shader must not declare push constants".to_string(),
-            ));
-        }
-        if merged.bindings.len() != 2 {
-            return Err(SceneRendererError::PresentBlit(format!(
-                "present blit shader must declare exactly two bindings, found {}",
-                merged.bindings.len()
-            )));
-        }
-        let texture = merged
-            .bindings
-            .iter()
-            .find(|binding| binding.name == PRESENT_BLIT_TEXTURE_BINDING)
-            .ok_or_else(|| {
-                SceneRendererError::PresentBlit(format!(
-                    "present blit shader is missing texture binding '{PRESENT_BLIT_TEXTURE_BINDING}'"
-                ))
-            })?;
-        let sampler = merged
-            .bindings
-            .iter()
-            .find(|binding| binding.name == PRESENT_BLIT_SAMPLER_BINDING)
-            .ok_or_else(|| {
-                SceneRendererError::PresentBlit(format!(
-                    "present blit shader is missing sampler binding '{PRESENT_BLIT_SAMPLER_BINDING}'"
-                ))
-            })?;
-        if texture.kind != BindingKindArtifact::SampledTexture
-            || texture.count != 1
-            || texture.dynamic_offset
-        {
-            return Err(SceneRendererError::PresentBlit(format!(
-                "present blit texture binding '{}' must be a single sampled texture",
-                texture.name
-            )));
-        }
-        if sampler.kind != BindingKindArtifact::Sampler
-            || sampler.count != 1
-            || sampler.dynamic_offset
-        {
-            return Err(SceneRendererError::PresentBlit(format!(
-                "present blit sampler binding '{}' must be a single sampler",
-                sampler.name
-            )));
-        }
-        if let Some(previous) = self.present_blit_shader.take() {
+        let spec = FullscreenPassSpec {
+            label: "present blit",
+            texture_binding: PRESENT_BLIT_TEXTURE_BINDING,
+            sampler_binding: PRESENT_BLIT_SAMPLER_BINDING,
+            push_bytes: None,
+            error: SceneRendererError::PresentBlit,
+        };
+        let state = self.create_fullscreen_shader_state(
+            device,
+            vertex,
+            fragment,
+            &spec,
+            PRESENT_BLIT_SLOTS,
+        )?;
+        if let Some(previous) = self.present_blit_shader.replace(state) {
             previous.destroy(device)?;
         }
         self.present_blit_pipeline = None;
-        let binding_layout = self
-            .pipeline_cache
-            .binding_layout(device, merged.to_rhi_binding_layout())?;
-        let pipeline_layout = self
-            .pipeline_cache
-            .pipeline_layout(device, merged.to_rhi_pipeline_layout(binding_layout))?;
-        let vertex_module = self
-            .pipeline_cache
-            .shader_module(device, vertex.to_rhi_shader_module_desc()?)?;
-        let fragment_module = self
-            .pipeline_cache
-            .shader_module(device, fragment.to_rhi_shader_module_desc()?)?;
-        let sampler_handle = device.create_sampler(SamplerDesc::default())?;
-        let mut slots = Vec::with_capacity(PRESENT_BLIT_SLOTS);
-        for _ in 0..PRESENT_BLIT_SLOTS {
-            match device.create_binding_set(binding_layout) {
-                Ok(set) => slots.push(BlitBindingSlot {
-                    set,
-                    bound_view: None,
-                }),
-                Err(error) => {
-                    for slot in slots {
-                        let _ = device.destroy_binding_set(slot.set);
-                    }
-                    let _ = device.destroy_sampler(sampler_handle);
-                    return Err(error.into());
-                }
-            }
-        }
-        self.present_blit_shader = Some(PresentBlitShaderState {
-            vertex_module,
-            fragment_module,
-            pipeline_layout,
-            texture_group: texture.group,
-            texture_binding: texture.binding,
-            sampler_group: sampler.group,
-            sampler_binding: sampler.binding,
-            sampler: sampler_handle,
-            slots,
-        });
         Ok(())
     }
 
@@ -830,67 +881,271 @@ impl ForwardSceneRenderer {
         &mut self,
         device: &Device,
         texture: Option<TextureHandle>,
-    ) -> Result<(), RhiError> {
-        let Some(texture) = texture else {
-            return Ok(());
-        };
-        if self.present_blit_texture == Some(texture) && self.present_blit_view.is_some() {
-            return Ok(());
-        }
-        let texture_desc = device.texture_desc(texture)?;
-        if texture_desc.dimension != resonate_rhi::TextureDimension::D2 {
-            return Err(RhiError::InvalidArgument(
-                "present blit target must be a 2D texture".to_string(),
-            ));
-        }
-        if texture_desc.format.is_depth_stencil() {
-            return Err(RhiError::InvalidArgument(
-                "present blit target must be a color texture".to_string(),
-            ));
-        }
-        let new_view = device.create_texture_view(resonate_rhi::TextureViewDesc {
+    ) -> Result<(), SceneRendererError> {
+        set_fullscreen_source(
+            device,
+            &mut self.present_blit_shader,
+            &mut self.present_blit_texture,
+            &mut self.present_blit_view,
             texture,
-            view_type: resonate_rhi::TextureViewType::D2,
-            format: None,
-            aspect: resonate_rhi::TextureAspect::Color,
-            base_mip_level: 0,
-            mip_level_count: 1,
-            base_array_layer: 0,
-            array_layer_count: 1,
-        })?;
-        let Some(state) = self.present_blit_shader.as_mut() else {
-            let _ = device.destroy_texture_view(new_view);
-            return Err(RhiError::InvalidArgument(
-                "present blit target requires a blit shader".to_string(),
-            ));
+            "present blit",
+            SceneRendererError::PresentBlit,
+        )
+    }
+
+    /// Configure the fullscreen exposure/tonemap shader. The shader must
+    /// declare exactly one sampled HDR texture (`tonemapSource`), one sampler
+    /// (`tonemapSampler`) and a push-constant block covering
+    /// [`TONEMAP_PUSH_BYTES`] bytes for the exposure parameter.
+    pub fn set_tonemap_shader(
+        &mut self,
+        device: &Device,
+        vertex: CookedShader,
+        fragment: CookedShader,
+    ) -> Result<(), SceneRendererError> {
+        let spec = FullscreenPassSpec {
+            label: "tonemap",
+            texture_binding: TONEMAP_TEXTURE_BINDING,
+            sampler_binding: TONEMAP_SAMPLER_BINDING,
+            push_bytes: Some(TONEMAP_PUSH_BYTES),
+            error: SceneRendererError::Tonemap,
         };
-        let writes = [
-            BindingSetWrite::new(
-                state.texture_group,
-                state.texture_binding,
-                0,
-                BindingResource::TextureView(new_view),
-            ),
-            BindingSetWrite::new(
-                state.sampler_group,
-                state.sampler_binding,
-                0,
-                BindingResource::Sampler(state.sampler),
-            ),
-        ];
-        for slot in &mut state.slots {
-            if let Err(error) = device.update_binding_set(slot.set, &writes) {
-                let _ = device.destroy_texture_view(new_view);
-                return Err(error);
-            }
-            slot.bound_view = Some(new_view);
+        let state =
+            self.create_fullscreen_shader_state(device, vertex, fragment, &spec, TONEMAP_SLOTS)?;
+        if let Some(previous) = self.tonemap_shader.replace(state) {
+            previous.destroy(device)?;
         }
-        let old_view = self.present_blit_view.replace(new_view);
-        self.present_blit_texture = Some(texture);
-        if let Some(old_view) = old_view {
-            device.destroy_texture_view(old_view)?;
-        }
+        self.tonemap_pipeline = None;
         Ok(())
+    }
+
+    /// Configure the fullscreen LDR antialiasing shader. The shader must
+    /// declare exactly one sampled texture (`fxaaSource`), one sampler
+    /// (`fxaaSampler`) and a push-constant block covering [`FXAA_PUSH_BYTES`]
+    /// bytes for the source texel size.
+    pub fn set_fxaa_shader(
+        &mut self,
+        device: &Device,
+        vertex: CookedShader,
+        fragment: CookedShader,
+    ) -> Result<(), SceneRendererError> {
+        let spec = FullscreenPassSpec {
+            label: "fxaa",
+            texture_binding: FXAA_TEXTURE_BINDING,
+            sampler_binding: FXAA_SAMPLER_BINDING,
+            push_bytes: Some(FXAA_PUSH_BYTES),
+            error: SceneRendererError::Fxaa,
+        };
+        let state =
+            self.create_fullscreen_shader_state(device, vertex, fragment, &spec, FXAA_SLOTS)?;
+        if let Some(previous) = self.fxaa_shader.replace(state) {
+            previous.destroy(device)?;
+        }
+        self.fxaa_pipeline = None;
+        Ok(())
+    }
+
+    fn create_fullscreen_shader_state(
+        &mut self,
+        device: &Device,
+        vertex: CookedShader,
+        fragment: CookedShader,
+        spec: &FullscreenPassSpec,
+        slot_count: usize,
+    ) -> Result<FullscreenShaderState, SceneRendererError> {
+        let error = spec.error;
+        let label = spec.label;
+        if vertex.stage != ShaderStageKind::Vertex || fragment.stage != ShaderStageKind::Fragment {
+            return Err(error(format!(
+                "{label} shader pair must contain vertex and fragment stages"
+            )));
+        }
+        let merged = ShaderLayoutArtifact::merge(&[&vertex.layout, &fragment.layout])?;
+        let (push_stages, push_bytes) = match spec.push_bytes {
+            None => {
+                if !merged.push_constants.is_empty() {
+                    return Err(error(format!(
+                        "{label} shader must not declare push constants"
+                    )));
+                }
+                (ShaderStageFlags::NONE, 0)
+            }
+            Some(required) => {
+                let stages = merged.push_constant_stages(0, required);
+                if stages.is_empty() {
+                    return Err(error(format!(
+                        "{label} shader push constants must cover {required} bytes"
+                    )));
+                }
+                let bytes = merged
+                    .push_constants
+                    .iter()
+                    .filter(|range| range.offset == 0)
+                    .map(|range| range.size)
+                    .max()
+                    .unwrap_or(required)
+                    .max(required);
+                (stages, bytes)
+            }
+        };
+        if merged.bindings.len() != 2 {
+            return Err(error(format!(
+                "{label} shader must declare exactly two bindings, found {}",
+                merged.bindings.len()
+            )));
+        }
+        let texture = merged
+            .bindings
+            .iter()
+            .find(|binding| binding.name == spec.texture_binding)
+            .ok_or_else(|| {
+                error(format!(
+                    "{label} shader is missing texture binding '{}'",
+                    spec.texture_binding
+                ))
+            })?;
+        let sampler = merged
+            .bindings
+            .iter()
+            .find(|binding| binding.name == spec.sampler_binding)
+            .ok_or_else(|| {
+                error(format!(
+                    "{label} shader is missing sampler binding '{}'",
+                    spec.sampler_binding
+                ))
+            })?;
+        if texture.kind != BindingKindArtifact::SampledTexture
+            || texture.count != 1
+            || texture.dynamic_offset
+        {
+            return Err(error(format!(
+                "{label} texture binding '{}' must be a single sampled texture",
+                texture.name
+            )));
+        }
+        if sampler.kind != BindingKindArtifact::Sampler
+            || sampler.count != 1
+            || sampler.dynamic_offset
+        {
+            return Err(error(format!(
+                "{label} sampler binding '{}' must be a single sampler",
+                sampler.name
+            )));
+        }
+        let binding_layout = self
+            .pipeline_cache
+            .binding_layout(device, merged.to_rhi_binding_layout())?;
+        let pipeline_layout = self
+            .pipeline_cache
+            .pipeline_layout(device, merged.to_rhi_pipeline_layout(binding_layout))?;
+        let vertex_module = self
+            .pipeline_cache
+            .shader_module(device, vertex.to_rhi_shader_module_desc()?)?;
+        let fragment_module = self
+            .pipeline_cache
+            .shader_module(device, fragment.to_rhi_shader_module_desc()?)?;
+        // The source is sampled with a clamped linear sampler so the fullscreen
+        // triangle maps it without bleeding at the target edges.
+        let sampler_handle = device.create_sampler(SamplerDesc {
+            mag_filter: resonate_rhi::FilterMode::Linear,
+            min_filter: resonate_rhi::FilterMode::Linear,
+            mipmap_filter: resonate_rhi::FilterMode::Nearest,
+            address_u: resonate_rhi::AddressMode::ClampToEdge,
+            address_v: resonate_rhi::AddressMode::ClampToEdge,
+            address_w: resonate_rhi::AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
+        })?;
+        let mut slots = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
+            match device.create_binding_set(binding_layout) {
+                Ok(set) => slots.push(BlitBindingSlot {
+                    set,
+                    bound_view: None,
+                }),
+                Err(error) => {
+                    for slot in slots {
+                        let _ = device.destroy_binding_set(slot.set);
+                    }
+                    let _ = device.destroy_sampler(sampler_handle);
+                    return Err(error.into());
+                }
+            }
+        }
+        Ok(FullscreenShaderState {
+            vertex_module,
+            fragment_module,
+            pipeline_layout,
+            texture_group: texture.group,
+            texture_binding: texture.binding,
+            sampler_group: sampler.group,
+            sampler_binding: sampler.binding,
+            sampler: sampler_handle,
+            push_stages,
+            push_bytes,
+            slots,
+        })
+    }
+
+    /// Configure the optional exposure/tonemap pass.
+    pub fn set_tonemap_pass(&mut self, pass: Option<PassId>) {
+        self.tonemap_pass = pass;
+    }
+
+    /// Configure the optional LDR antialiasing pass.
+    pub fn set_fxaa_pass(&mut self, pass: Option<PassId>) {
+        self.fxaa_pass = pass;
+    }
+
+    /// Set the linear exposure multiplier applied before the tonemap curve.
+    pub fn set_tonemap_exposure(&mut self, exposure: f32) {
+        self.tonemap_exposure = if exposure.is_finite() {
+            exposure.max(0.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Current linear exposure multiplier applied to HDR scene color.
+    pub fn tonemap_exposure(&self) -> f32 {
+        self.tonemap_exposure
+    }
+
+    /// Set the caller-owned HDR scene-color texture sampled by the tonemap
+    /// pass. The renderer creates and owns the sampled view; the texture must
+    /// stay alive until the renderer replaces or releases it.
+    pub fn set_tonemap_source(
+        &mut self,
+        device: &Device,
+        texture: Option<TextureHandle>,
+    ) -> Result<(), SceneRendererError> {
+        set_fullscreen_source(
+            device,
+            &mut self.tonemap_shader,
+            &mut self.tonemap_texture,
+            &mut self.tonemap_view,
+            texture,
+            "tonemap",
+            SceneRendererError::Tonemap,
+        )
+    }
+
+    /// Set the caller-owned LDR scene-color texture sampled by the FXAA pass.
+    /// The renderer creates and owns the sampled view; the texture must stay
+    /// alive until the renderer replaces or releases it.
+    pub fn set_fxaa_source(
+        &mut self,
+        device: &Device,
+        texture: Option<TextureHandle>,
+    ) -> Result<(), SceneRendererError> {
+        set_fullscreen_source(
+            device,
+            &mut self.fxaa_shader,
+            &mut self.fxaa_texture,
+            &mut self.fxaa_view,
+            texture,
+            "fxaa",
+            SceneRendererError::Fxaa,
+        )
     }
 
     /// Texture handle of the shadow atlas selected for the current frame.
@@ -1018,6 +1273,19 @@ impl ForwardSceneRenderer {
         self.pipeline_cache.pipeline_cache_data(device)
     }
 
+    /// Drop every cached graphics pipeline and the shared pipeline cache after
+    /// a render pass object changed. Pipelines are bound to concrete render
+    /// passes, so all of them must be recreated together.
+    fn invalidate_graphics_pipelines(&mut self, device: &Device) -> Result<(), RhiError> {
+        self.pipeline = None;
+        self.depth_pipeline = None;
+        self.shadow_pipeline = None;
+        self.present_blit_pipeline = None;
+        self.tonemap_pipeline = None;
+        self.fxaa_pipeline = None;
+        self.pipeline_cache.clear_graphics_pipelines(device)
+    }
+
     fn ensure_pipeline(
         &mut self,
         device: &Device,
@@ -1029,11 +1297,7 @@ impl ForwardSceneRenderer {
             return Ok(pipeline);
         }
         if self.pipeline.is_some() {
-            self.pipeline = None;
-            self.depth_pipeline = None;
-            self.shadow_pipeline = None;
-            self.present_blit_pipeline = None;
-            self.pipeline_cache.clear_graphics_pipelines(device)?;
+            self.invalidate_graphics_pipelines(device)?;
         }
         let depth_compare_override = self
             .depth_prepass_pass
@@ -1065,11 +1329,7 @@ impl ForwardSceneRenderer {
             return Ok(pipeline);
         }
         if self.depth_pipeline.is_some() {
-            self.pipeline = None;
-            self.depth_pipeline = None;
-            self.shadow_pipeline = None;
-            self.present_blit_pipeline = None;
-            self.pipeline_cache.clear_graphics_pipelines(device)?;
+            self.invalidate_graphics_pipelines(device)?;
         }
         let layout = self.pipeline_cache.pipeline_layout(
             device,
@@ -1115,11 +1375,7 @@ impl ForwardSceneRenderer {
             ));
         }
         if self.shadow_pipeline.is_some() {
-            self.pipeline = None;
-            self.depth_pipeline = None;
-            self.shadow_pipeline = None;
-            self.present_blit_pipeline = None;
-            self.pipeline_cache.clear_graphics_pipelines(device)?;
+            self.invalidate_graphics_pipelines(device)?;
         }
         let state = self
             .shadow_shader
@@ -1454,11 +1710,7 @@ impl ForwardSceneRenderer {
             return Ok(pipeline);
         }
         if self.present_blit_pipeline.is_some() {
-            self.pipeline = None;
-            self.depth_pipeline = None;
-            self.shadow_pipeline = None;
-            self.present_blit_pipeline = None;
-            self.pipeline_cache.clear_graphics_pipelines(device)?;
+            self.invalidate_graphics_pipelines(device)?;
         }
         let state = self.present_blit_shader.as_ref().ok_or_else(|| {
             RhiError::InvalidArgument(
@@ -1518,11 +1770,155 @@ impl ForwardSceneRenderer {
         context.encoder.draw(3, 1, 0, 0)
     }
 
+    fn ensure_tonemap_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.tonemap_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        if self.tonemap_pipeline.is_some() {
+            self.invalidate_graphics_pipelines(device)?;
+        }
+        let state = self.tonemap_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "tonemap pass is configured without a tonemap shader".to_string(),
+            )
+        })?;
+        let render_pass_desc = device.render_pass_desc(render_pass)?;
+        let mut desc =
+            GraphicsPipelineDesc::new(state.pipeline_layout, state.vertex_module, render_pass);
+        desc.fragment_shader = Some(state.fragment_module);
+        desc.color_targets = render_pass_desc
+            .color_attachments
+            .iter()
+            .map(|attachment| ColorTargetState::new(attachment.format))
+            .collect();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.tonemap_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    fn record_tonemap(&mut self, context: &RenderPassRecordContext<'_>) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        if self.tonemap_view.is_none() {
+            return Err(RhiError::InvalidArgument(
+                "tonemap pass requires set_tonemap_source".to_string(),
+            ));
+        }
+        let pipeline = self
+            .tonemap_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| {
+                RhiError::InvalidArgument("tonemap pipeline is not initialized".into())
+            })?;
+        let slot_index = self.frame_slot.unwrap_or(0) % TONEMAP_SLOTS;
+        let exposure = self.tonemap_exposure;
+        let state = self.tonemap_shader.as_mut().ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "tonemap pass is configured without a tonemap shader".to_string(),
+            )
+        })?;
+        let texture_group = state.texture_group;
+        let sampler_group = state.sampler_group;
+        let push_stages = state.push_stages;
+        let set = state.slots[slot_index].set;
+        let mut push = vec![0u8; state.push_bytes as usize];
+        push[..4].copy_from_slice(&exposure.to_le_bytes());
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        context.encoder.bind_binding_set(texture_group, set, &[])?;
+        if sampler_group != texture_group {
+            context.encoder.bind_binding_set(sampler_group, set, &[])?;
+        }
+        context.encoder.push_constants(push_stages, 0, &push)?;
+        set_scene_viewport(context.encoder, area)?;
+        context.encoder.draw(3, 1, 0, 0)
+    }
+
+    fn ensure_fxaa_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.fxaa_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        if self.fxaa_pipeline.is_some() {
+            self.invalidate_graphics_pipelines(device)?;
+        }
+        let state = self.fxaa_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument("fxaa pass is configured without an fxaa shader".to_string())
+        })?;
+        let render_pass_desc = device.render_pass_desc(render_pass)?;
+        let mut desc =
+            GraphicsPipelineDesc::new(state.pipeline_layout, state.vertex_module, render_pass);
+        desc.fragment_shader = Some(state.fragment_module);
+        desc.color_targets = render_pass_desc
+            .color_attachments
+            .iter()
+            .map(|attachment| ColorTargetState::new(attachment.format))
+            .collect();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.fxaa_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    fn record_fxaa(&mut self, context: &RenderPassRecordContext<'_>) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        if self.fxaa_view.is_none() {
+            return Err(RhiError::InvalidArgument(
+                "fxaa pass requires set_fxaa_source".to_string(),
+            ));
+        }
+        let pipeline = self
+            .fxaa_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| RhiError::InvalidArgument("fxaa pipeline is not initialized".into()))?;
+        let slot_index = self.frame_slot.unwrap_or(0) % FXAA_SLOTS;
+        let state = self.fxaa_shader.as_mut().ok_or_else(|| {
+            RhiError::InvalidArgument("fxaa pass is configured without an fxaa shader".to_string())
+        })?;
+        let texture_group = state.texture_group;
+        let sampler_group = state.sampler_group;
+        let push_stages = state.push_stages;
+        let set = state.slots[slot_index].set;
+        let mut push = vec![0u8; state.push_bytes as usize];
+        // FXAA runs at render resolution, so the destination render area is
+        // also the source texel grid.
+        push[..4].copy_from_slice(&(1.0 / area.width.max(1) as f32).to_le_bytes());
+        push[4..8].copy_from_slice(&(1.0 / area.height.max(1) as f32).to_le_bytes());
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        context.encoder.bind_binding_set(texture_group, set, &[])?;
+        if sampler_group != texture_group {
+            context.encoder.bind_binding_set(sampler_group, set, &[])?;
+        }
+        context.encoder.push_constants(push_stages, 0, &push)?;
+        set_scene_viewport(context.encoder, area)?;
+        context.encoder.draw(3, 1, 0, 0)
+    }
+
     pub fn destroy(mut self, device: &Device) -> Result<(), RhiError> {
         self.pipeline = None;
         self.depth_pipeline = None;
         self.shadow_pipeline = None;
         self.present_blit_pipeline = None;
+        self.tonemap_pipeline = None;
+        self.fxaa_pipeline = None;
         let mut first_error = None;
         for mesh in self.meshes.values() {
             record_error(&mut first_error, mesh.destroy(device));
@@ -1541,6 +1937,18 @@ impl ForwardSceneRenderer {
         if let Some(view) = self.present_blit_view.take() {
             record_error(&mut first_error, device.destroy_texture_view(view));
         }
+        if let Some(tonemap) = self.tonemap_shader.take() {
+            record_error(&mut first_error, tonemap.destroy(device));
+        }
+        if let Some(view) = self.tonemap_view.take() {
+            record_error(&mut first_error, device.destroy_texture_view(view));
+        }
+        if let Some(fxaa) = self.fxaa_shader.take() {
+            record_error(&mut first_error, fxaa.destroy(device));
+        }
+        if let Some(view) = self.fxaa_view.take() {
+            record_error(&mut first_error, device.destroy_texture_view(view));
+        }
         record_error(&mut first_error, self.pipeline_cache.destroy(device));
         match first_error {
             Some(error) => Err(error),
@@ -1551,11 +1959,7 @@ impl ForwardSceneRenderer {
 
 impl PassRecorder for ForwardSceneRenderer {
     fn release_graphics_pipelines(&mut self, device: &Device) -> Result<(), RhiError> {
-        self.pipeline = None;
-        self.depth_pipeline = None;
-        self.shadow_pipeline = None;
-        self.present_blit_pipeline = None;
-        self.pipeline_cache.clear_graphics_pipelines(device)
+        self.invalidate_graphics_pipelines(device)
     }
 
     fn record_compute(&mut self, context: &ComputeRecordContext<'_>) -> Result<(), RhiError> {
@@ -1693,6 +2097,14 @@ impl PassRecorder for ForwardSceneRenderer {
         if Some(context.pass) == self.present_blit_pass {
             self.ensure_present_blit_pipeline(context.device, context.render_pass)?;
             return self.record_present_blit(context);
+        }
+        if Some(context.pass) == self.tonemap_pass {
+            self.ensure_tonemap_pipeline(context.device, context.render_pass)?;
+            return self.record_tonemap(context);
+        }
+        if Some(context.pass) == self.fxaa_pass {
+            self.ensure_fxaa_pipeline(context.device, context.render_pass)?;
+            return self.record_fxaa(context);
         }
         if context.pass != self.forward_pass {
             return Ok(());

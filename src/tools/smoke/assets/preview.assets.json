@@ -47,6 +47,42 @@
       "output": "preview_blit_fs.rasset"
     },
     {
+      "id": "preview_tonemap_vs",
+      "type": "shader",
+      "source": "src/tools/smoke/assets/preview_tonemap.slang",
+      "module": "preview_tonemap",
+      "entry": "vsTonemap",
+      "stage": "vertex",
+      "output": "preview_tonemap_vs.rasset"
+    },
+    {
+      "id": "preview_tonemap_fs",
+      "type": "shader",
+      "source": "src/tools/smoke/assets/preview_tonemap.slang",
+      "module": "preview_tonemap",
+      "entry": "fsTonemap",
+      "stage": "fragment",
+      "output": "preview_tonemap_fs.rasset"
+    },
+    {
+      "id": "preview_fxaa_vs",
+      "type": "shader",
+      "source": "src/tools/smoke/assets/preview_fxaa.slang",
+      "module": "preview_fxaa",
+      "entry": "vsFxaa",
+      "stage": "vertex",
+      "output": "preview_fxaa_vs.rasset"
+    },
+    {
+      "id": "preview_fxaa_fs",
+      "type": "shader",
+      "source": "src/tools/smoke/assets/preview_fxaa.slang",
+      "module": "preview_fxaa",
+      "entry": "fsFxaa",
+      "stage": "fragment",
+      "output": "preview_fxaa_fs.rasset"
+    },
+    {
       "id": "preview_cluster_cs",
       "type": "shader",
       "source": "src/tools/smoke/assets/preview_cluster_build.slang",

@@ -271,6 +271,17 @@ window options:
     --render-scale <scale>
                         internal render scale in [0.25, 1.0] (default 1.0);
                         values below 1.0 render offscreen and blit fullscreen
+    --exposure <value>  linear exposure applied before tone mapping
+                        (default 1.0, range [0.0, 16.0])
+    --aa <mode>         output antialiasing: none or fxaa (default fxaa)
+    --dynamic-resolution
+                        adapt the internal render scale to the measured frame
+                        time; --render-scale then sets the initial scale
+    --target-fps <fps>  target frame rate for dynamic resolution
+                        (default 60, range [15, 240])
+    --min-render-scale <scale>
+                        lowest scale dynamic resolution may pick
+                        (default 0.5, range [0.25, 1.0])
     --help, -h          show this help"
     );
 }

@@ -1,7 +1,9 @@
 <material name="preview_textured" version="1">
-  <shader model="surface_unlit" module="preview_forward"/>
+  <shader model="surface_pbr" module="preview_forward"/>
   <parameters>
     <parameter name="baseColor" type="color" value="0.95 0.62 0.42 1"/>
+    <parameter name="metallic" type="scalar" value="0"/>
+    <parameter name="roughness" type="scalar" value="0.6"/>
     <parameter name="albedo" type="texture" value="texture:2"/>
     <parameter name="albedoSampler" type="sampler">
       <sampler

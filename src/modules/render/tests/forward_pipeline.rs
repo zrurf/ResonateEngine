@@ -396,6 +396,207 @@ fn forward_pipeline_present_blit_upsamples_scene_color_into_present_target() {
 }
 
 #[test]
+fn forward_pipeline_hdr_tonemap_resolves_ldr_after_forward_color() {
+    for path in [ForwardPath::SinglePass, ForwardPath::DepthPrepass] {
+        for present_blit in [false, true] {
+            let config =
+                ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+                    .with_path(path)
+                    .with_present_blit(present_blit)
+                    .with_hdr_tonemap(true);
+            let pipeline = ForwardPipeline::build(config).unwrap();
+            let hdr_scene_color = pipeline
+                .hdr_scene_color_resource()
+                .expect("HDR variant must expose a half-float scene-color resource");
+            let tonemap_pass = pipeline
+                .tonemap_pass()
+                .expect("HDR variant must include the tonemap pass");
+            let graph = pipeline.graph();
+            let forward = graph.pass(pipeline.forward_pass()).unwrap();
+            assert!(
+                forward.writes.contains(&hdr_scene_color),
+                "forward color must write the HDR scene color"
+            );
+            assert!(
+                !forward.writes.contains(&pipeline.present_resource()),
+                "forward color must not write the present target directly"
+            );
+            let tonemap = graph.pass(tonemap_pass).unwrap();
+            assert_eq!(tonemap.name, "forward.tonemap");
+            assert_eq!(tonemap.kind, PassKind::Graphics);
+            assert!(tonemap.reads.contains(&hdr_scene_color));
+            let ldr_target = if present_blit {
+                let scene_color = pipeline
+                    .scene_color_resource()
+                    .expect("present blit must sample the LDR resolve target");
+                assert_ne!(scene_color, hdr_scene_color);
+                let blit = graph
+                    .pass(pipeline.present_blit_pass().unwrap())
+                    .expect("present blit pass must exist");
+                assert!(blit.reads.contains(&scene_color));
+                assert!(blit.writes.contains(&pipeline.present_resource()));
+                scene_color
+            } else {
+                pipeline.present_resource()
+            };
+            assert!(tonemap.writes.contains(&ldr_target));
+
+            let viewport = ViewportExtent {
+                width: 32,
+                height: 18,
+            };
+            let (plan, resolution) = pipeline.compile(viewport, &DeviceCaps::null()).unwrap();
+            assert_eq!(
+                resolution.resource_format(hdr_scene_color),
+                Some(TextureFormat::Rgba16Float)
+            );
+            if present_blit {
+                assert_eq!(
+                    resolution.resource_format(ldr_target),
+                    Some(TextureFormat::Bgra8Unorm)
+                );
+            }
+            let order: Vec<_> = plan
+                .passes()
+                .iter()
+                .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+                .collect();
+            let color = order
+                .iter()
+                .position(|name| *name == "forward.color")
+                .unwrap();
+            let tonemap_pos = order
+                .iter()
+                .position(|name| *name == "forward.tonemap")
+                .unwrap();
+            let present_pos = order
+                .iter()
+                .position(|name| *name == "forward.present-transition")
+                .unwrap();
+            assert!(color < tonemap_pos && tonemap_pos < present_pos);
+            if present_blit {
+                let blit_pos = order
+                    .iter()
+                    .position(|name| *name == "forward.present-blit")
+                    .unwrap();
+                assert!(tonemap_pos < blit_pos && blit_pos < present_pos);
+            }
+        }
+    }
+}
+
+#[test]
+fn forward_pipeline_fxaa_runs_on_ldr_scene_color_before_present() {
+    for path in [ForwardPath::SinglePass, ForwardPath::DepthPrepass] {
+        for hdr_tonemap in [false, true] {
+            for present_blit in [false, true] {
+                let config =
+                    ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+                        .with_path(path)
+                        .with_hdr_tonemap(hdr_tonemap)
+                        .with_present_blit(present_blit)
+                        .with_fxaa(true);
+                let pipeline = ForwardPipeline::build(config).unwrap();
+                let graph = pipeline.graph();
+                let fxaa_pass = pipeline
+                    .fxaa_pass()
+                    .expect("fxaa variant must include the fxaa pass");
+                let ldr_scene_color = pipeline
+                    .scene_color_resource()
+                    .expect("fxaa must read an internal LDR scene color");
+                let fxaa_target = if present_blit {
+                    let target = pipeline
+                        .fxaa_color_resource()
+                        .expect("fxaa with present blit must expose its own target");
+                    let blit = graph.pass(pipeline.present_blit_pass().unwrap()).unwrap();
+                    assert!(blit.reads.contains(&target));
+                    assert!(blit.writes.contains(&pipeline.present_resource()));
+                    target
+                } else {
+                    assert!(pipeline.fxaa_color_resource().is_none());
+                    pipeline.present_resource()
+                };
+                let fxaa = graph.pass(fxaa_pass).unwrap();
+                assert_eq!(fxaa.name, "forward.fxaa");
+                assert_eq!(fxaa.kind, PassKind::Graphics);
+                assert!(fxaa.reads.contains(&ldr_scene_color));
+                assert!(fxaa.writes.contains(&fxaa_target));
+                if hdr_tonemap {
+                    let tonemap = graph.pass(pipeline.tonemap_pass().unwrap()).unwrap();
+                    assert!(tonemap.writes.contains(&ldr_scene_color));
+                } else {
+                    let forward = graph.pass(pipeline.forward_pass()).unwrap();
+                    assert!(forward.writes.contains(&ldr_scene_color));
+                }
+
+                let viewport = ViewportExtent {
+                    width: 32,
+                    height: 18,
+                };
+                let (plan, resolution) = pipeline.compile(viewport, &DeviceCaps::null()).unwrap();
+                assert_eq!(
+                    resolution.resource_format(ldr_scene_color),
+                    Some(TextureFormat::Bgra8Unorm)
+                );
+                match resolution.resource_size(ldr_scene_color) {
+                    Some(ResourceSize::TextureExtent(extent)) => {
+                        assert_eq!((extent.width, extent.height), (32, 18));
+                    }
+                    other => panic!("unexpected LDR scene-color size: {other:?}"),
+                }
+                let order: Vec<_> = plan
+                    .passes()
+                    .iter()
+                    .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+                    .collect();
+                let color = order
+                    .iter()
+                    .position(|name| *name == "forward.color")
+                    .unwrap();
+                let fxaa_pos = order
+                    .iter()
+                    .position(|name| *name == "forward.fxaa")
+                    .unwrap();
+                let present = order
+                    .iter()
+                    .position(|name| *name == "forward.present-transition")
+                    .unwrap();
+                assert!(color < fxaa_pos && fxaa_pos < present);
+                if hdr_tonemap {
+                    let tonemap = order
+                        .iter()
+                        .position(|name| *name == "forward.tonemap")
+                        .unwrap();
+                    assert!(color < tonemap && tonemap < fxaa_pos);
+                }
+                if present_blit {
+                    let blit = order
+                        .iter()
+                        .position(|name| *name == "forward.present-blit")
+                        .unwrap();
+                    assert!(fxaa_pos < blit && blit < present);
+                }
+            }
+        }
+        let without_fxaa =
+            ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+                .with_path(path);
+        let pipeline = ForwardPipeline::build(without_fxaa).unwrap();
+        assert!(pipeline.fxaa_pass().is_none());
+        assert!(pipeline.fxaa_color_resource().is_none());
+        assert!(pipeline.scene_color_resource().is_none());
+        assert_eq!(
+            pipeline.graph().pass_count(),
+            if path == ForwardPath::SinglePass {
+                2
+            } else {
+                3
+            }
+        );
+    }
+}
+
+#[test]
 fn forward_pipeline_rejects_invalid_format_contracts() {
     let bad_color = ForwardPipelineConfig::new(TextureFormat::D32Float, TextureFormat::D32Float);
     assert!(ForwardPipeline::build(bad_color).is_err());

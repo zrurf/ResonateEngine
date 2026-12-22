@@ -1,7 +1,19 @@
 #include "resonate_core.slang"
 
+// Default preview forward surface shader.
+//
+// Lighting is energy-conserving metallic/roughness PBR: Cook-Torrance GGX
+// specular plus Lambert diffuse for the directional light and clustered point
+// lights, and a procedural hemisphere environment fallback for the ambient /
+// image-based term (no probe or cubemap assets are required). The fragment
+// shader writes linear scene color without clamping or gamma encoding so the
+// HDR tonemap pass (or the sRGB swapchain format) performs the output
+// transform.
+
 struct MaterialParams {
     float4 baseColor;
+    float metallic;
+    float roughness;
     Texture2D albedo;
     SamplerState albedoSampler;
 };
@@ -13,7 +25,7 @@ struct FrameViewData {
     float4 viewProj3;
     float4 lightDir;
     float4 lightColor;
-    float4 ambient;
+    float4 ambient; // rgb neutral ambient color, w environment intensity
     float4 clusterGrid;
     float4 viewport;
     float4 tint;
@@ -51,6 +63,13 @@ RESONATE_PASS_STORAGE_3 StructuredBuffer<InstanceData> sceneInstances;
 RESONATE_PASS_STORAGE_5 StructuredBuffer<float4> shadowData;
 RESONATE_PASS_TEXTURE_0 Texture2D<float> shadowMap;
 RESONATE_PASS_SAMPLER_0 SamplerComparisonState shadowSampler;
+
+static const float PI = 3.14159265359;
+// Roughness floor keeps the GGX denominator and the specular lobe away from
+// the singularity at roughness zero.
+static const float MIN_ROUGHNESS = 0.045;
+// Dielectric reflectance at normal incidence.
+static const float3 DIELECTRIC_F0 = float3(0.04, 0.04, 0.04);
 
 struct VSInput {
     float3 position : POSITION;
@@ -146,50 +165,178 @@ struct FSInput {
     float4 shadowCoord : TEXCOORD2;
 };
 
+float3 fresnelSchlick(float cosTheta, float3 f0)
+{
+    return f0 + (float3(1.0, 1.0, 1.0) - f0) * pow(saturate(1.0 - cosTheta), 5.0);
+}
+
+// Trowbridge-Reitz (GGX) normal distribution.
+float distributionGGX(float ndh, float roughness)
+{
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float d = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 1.0e-7);
+}
+
+// Height-correlated Smith visibility term, already divided by 4*NdotL*NdotV so
+// the specular lobe is `D * vis * F` without a grazing-angle division.
+float geometrySmithVisibility(float ndv, float ndl, float roughness)
+{
+    float a = roughness;
+    float a2 = a * a;
+    float lambdaV = ndl * sqrt(ndv * ndv * (1.0 - a2) + a2);
+    float lambdaL = ndv * sqrt(ndl * ndl * (1.0 - a2) + a2);
+    return 0.5 / max(lambdaV + lambdaL, 1.0e-5);
+}
+
+// Cook-Torrance BRDF for one light sample. `diffuseColor` is already scaled by
+// (1 - metallic), so metals keep only their specular response.
+float3 evaluateBrdf(
+    float3 n,
+    float3 v,
+    float3 l,
+    float3 diffuseColor,
+    float3 f0,
+    float roughness)
+{
+    float ndl = saturate(dot(n, l));
+    if (ndl <= 0.0) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float ndv = max(saturate(dot(n, v)), 1.0e-4);
+    float3 h = normalize(v + l);
+    float ndh = saturate(dot(n, h));
+    float vdh = saturate(dot(v, h));
+    float3 f = fresnelSchlick(vdh, f0);
+    float d = distributionGGX(ndh, roughness);
+    float vis = geometrySmithVisibility(ndv, ndl, roughness);
+    float3 specular = d * vis * f;
+    return (diffuseColor / PI + specular) * ndl;
+}
+
+// Procedural sky bands used as the environment fallback: ground, horizon and
+// zenith colors derived from the neutral ambient color.
+float3 skyBands(float3 dir, float3 zenith, float3 horizon, float3 ground)
+{
+    float up = saturate(dir.y * 0.5 + 0.5);
+    float3 lower = lerp(ground, horizon, saturate(up * 2.0));
+    return lerp(lower, zenith, saturate(up * 2.0 - 1.0));
+}
+
+// Sky radiance including a broad glow and a tight solar lobe. The directional
+// light already carries the sun's direct contribution, so these lobes only
+// shape environment reflections (metals stay plausible without a probe).
+float3 skyRadiance(float3 dir, float3 sunDir, float3 sunColor, float3 zenith, float3 horizon, float3 ground)
+{
+    float3 bands = skyBands(dir, zenith, horizon, ground);
+    float sun = saturate(dot(dir, sunDir));
+    return bands + sunColor * (pow(sun, 128.0) * 0.35 + pow(sun, 8.0) * 0.02);
+}
+
+// Hemisphere-averaged sky band radiance around `n`, approximating the diffuse
+// irradiance integral without a prefiltered probe.
+float3 hemisphereRadiance(float3 n, float3 zenith, float3 horizon, float3 ground)
+{
+    float3 up = skyBands(float3(0.0, 1.0, 0.0), zenith, horizon, ground);
+    float3 down = skyBands(float3(0.0, -1.0, 0.0), zenith, horizon, ground);
+    float2 side = float2(n.x, n.z);
+    float sideLength = length(side);
+    float3 sideDir = sideLength > 1.0e-4
+        ? float3(side.x / sideLength, 0.0, side.y / sideLength)
+        : float3(1.0, 0.0, 0.0);
+    float3 around = skyBands(sideDir, zenith, horizon, ground);
+    float t = saturate(n.y * 0.5 + 0.5);
+    float3 low = lerp(down, around, saturate(t * 2.0));
+    return lerp(low, up, saturate(t * 2.0 - 1.0));
+}
+
+// Karis' analytic split-sum approximation for the environment BRDF.
+float3 environmentBrdf(float3 f0, float roughness, float ndv)
+{
+    const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
+    const float4 c1 = float4(1.0, 0.0425, 1.04, -0.04);
+    float4 r = roughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * ndv)) * r.x + r.y;
+    float2 ab = float2(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + float3(ab.y, ab.y, ab.y);
+}
+
+float3 sanitizeColor(float3 color)
+{
+    if (isnan(color.x) || isnan(color.y) || isnan(color.z) ||
+        isinf(color.x) || isinf(color.y) || isinf(color.z)) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    return max(color, float3(0.0, 0.0, 0.0));
+}
+
+bool isFiniteVector(float3 value)
+{
+    return !(isnan(value.x) || isnan(value.y) || isnan(value.z) ||
+        isinf(value.x) || isinf(value.y) || isinf(value.z));
+}
+
+float sampleDirectionalShadow(float4 shadowCoord)
+{
+    if (shadowCoord.w <= 0.5) {
+        return 1.0;
+    }
+    float4 params = shadowData[10];
+    float mapSize = max(params.y, 1.0);
+    float atlasWidth = max(params.z, 1.0);
+    float2 texel = float2(1.0 / atlasWidth, 1.0 / mapSize);
+    float cascadeWidth = mapSize / atlasWidth;
+    float slice = floor(shadowCoord.x / cascadeWidth);
+    float uMin = slice * cascadeWidth + 0.5 * texel.x;
+    float uMax = (slice + 1.0) * cascadeWidth - 0.5 * texel.x;
+    float vMin = 0.5 * texel.y;
+    float vMax = 1.0 - 0.5 * texel.y;
+    float2 uv = float2(clamp(shadowCoord.x, uMin, uMax), clamp(shadowCoord.y, vMin, vMax));
+    float compareDepth = shadowCoord.z + (shadowCoord.w - 1.0);
+    // Hardware-filtered comparison sampling performs bilinear PCF per tap.
+    // Five taps spread across +/-1 texel produce a continuous ~3x3-texel
+    // penumbra without discrete PCF shade bands.
+    float sum = shadowMap.SampleCmpLevelZero(shadowSampler, uv, compareDepth);
+    const float2 offsets[4] = {
+        float2(1.0, 1.0),
+        float2(-1.0, 1.0),
+        float2(1.0, -1.0),
+        float2(-1.0, -1.0),
+    };
+    for (int i = 0; i < 4; ++i)
+    {
+        float2 tapUv = float2(
+            clamp(uv.x + offsets[i].x * texel.x, uMin, uMax),
+            clamp(uv.y + offsets[i].y * texel.y, vMin, vMax));
+        sum += shadowMap.SampleCmpLevelZero(shadowSampler, tapUv, compareDepth);
+    }
+    return sum / 5.0;
+}
+
 [shader("fragment")]
 float4 fsMain(FSInput input) : SV_Target
 {
-    float3 normal = normalize(input.normal);
-    float3 lightDir = normalize(frameView.lightDir.xyz);
-    float ndl = saturate(dot(normal, lightDir) * 0.5 + 0.5);
-    float3 albedo = materialParams.albedo.Sample(materialParams.albedoSampler, input.uv).rgb;
-    float3 base = materialParams.baseColor.rgb * albedo;
-    float shadow = 1.0;
-    if (input.shadowCoord.w > 0.5) {
-        float4 params = shadowData[10];
-        float mapSize = max(params.y, 1.0);
-        float atlasWidth = max(params.z, 1.0);
-        float2 texel = float2(1.0 / atlasWidth, 1.0 / mapSize);
-        float cascadeWidth = mapSize / atlasWidth;
-        float slice = floor(input.shadowCoord.x / cascadeWidth);
-        float uMin = slice * cascadeWidth + 0.5 * texel.x;
-        float uMax = (slice + 1.0) * cascadeWidth - 0.5 * texel.x;
-        float vMin = 0.5 * texel.y;
-        float vMax = 1.0 - 0.5 * texel.y;
-        float2 uv = float2(clamp(input.shadowCoord.x, uMin, uMax), clamp(input.shadowCoord.y, vMin, vMax));
-        float compareDepth = input.shadowCoord.z + (input.shadowCoord.w - 1.0);
-        // Hardware-filtered comparison sampling performs bilinear PCF per tap.
-        // Five taps spread across +/-1 texel produce a continuous ~3x3-texel
-        // penumbra without discrete PCF shade bands.
-        float sum = shadowMap.SampleCmpLevelZero(shadowSampler, uv, compareDepth);
-        const float2 offsets[4] = {
-            float2(1.0, 1.0),
-            float2(-1.0, 1.0),
-            float2(1.0, -1.0),
-            float2(-1.0, -1.0),
-        };
-        for (int i = 0; i < 4; ++i)
-        {
-            float2 tapUv = float2(
-                clamp(uv.x + offsets[i].x * texel.x, uMin, uMax),
-                clamp(uv.y + offsets[i].y * texel.y, vMin, vMax));
-            sum += shadowMap.SampleCmpLevelZero(shadowSampler, tapUv, compareDepth);
-        }
-        shadow = sum / 5.0;
+    float3 n = normalize(input.normal);
+    if (!isFiniteVector(n) || dot(n, n) < 1.0e-8) {
+        n = float3(0.0, 0.0, 1.0);
     }
-    float3 color =
-        base * frameView.lightColor.rgb * (0.35 + 0.65 * ndl) * shadow +
-        frameView.ambient.rgb * base;
+    float3 v = normalize(shadowData[8].xyz - input.worldPos);
+    if (!isFiniteVector(v) || dot(v, v) < 1.0e-8) {
+        v = n;
+    }
+
+    float4 albedo = materialParams.albedo.Sample(materialParams.albedoSampler, input.uv);
+    float3 base = materialParams.baseColor.rgb * albedo.rgb;
+    float metallic = saturate(materialParams.metallic);
+    float roughness = clamp(materialParams.roughness, MIN_ROUGHNESS, 1.0);
+    float3 diffuseColor = base * (1.0 - metallic);
+    float3 f0 = lerp(DIELECTRIC_F0, base, metallic);
+
+    float shadow = sampleDirectionalShadow(input.shadowCoord);
+    float3 sunDir = normalize(frameView.lightDir.xyz);
+    float3 sunRadiance = frameView.lightColor.rgb * shadow;
+    float3 color = evaluateBrdf(n, v, sunDir, diffuseColor, f0, roughness) * sunRadiance;
 
     uint gridX = max(uint(frameView.clusterGrid.x), 1u);
     uint gridY = max(uint(frameView.clusterGrid.y), 1u);
@@ -208,8 +355,26 @@ float4 fsMain(FSInput input) : SV_Target
         float dist = length(toLight);
         float radius = max(light.positionRadius.w, 0.001);
         float atten = saturate(1.0 - dist / radius);
-        float pointNdl = saturate(dot(normal, toLight / max(dist, 0.001)));
-        color += base * light.colorIntensity.rgb * (pointNdl * atten * atten);
+        float3 l = toLight / max(dist, 0.001);
+        float3 radiance = light.colorIntensity.rgb * (atten * atten);
+        color += evaluateBrdf(n, v, l, diffuseColor, f0, roughness) * radiance;
     }
-    return float4(color + frameView.tint.rgb, 1.0);
+
+    // Procedural hemisphere environment: no probe assets are required, and the
+    // surrounding sky color is driven by the neutral ambient color plus the
+    // directional light so metals still receive a plausible reflection.
+    float3 zenith = frameView.ambient.rgb * 1.35;
+    float3 horizon = frameView.ambient.rgb * 0.85;
+    float3 ground = frameView.ambient.rgb * 0.32;
+    float environmentIntensity = max(frameView.ambient.w, 0.0);
+    float3 irradiance = hemisphereRadiance(n, zenith, horizon, ground);
+    float3 reflected = reflect(-v, n);
+    reflected = normalize(lerp(reflected, n, roughness * roughness));
+    float3 radiance = skyRadiance(reflected, sunDir, frameView.lightColor.rgb, zenith, horizon, ground);
+    float ndv = max(saturate(dot(n, v)), 1.0e-4);
+    float3 environment = (irradiance * diffuseColor + radiance * environmentBrdf(f0, roughness, ndv))
+        * environmentIntensity;
+
+    color = sanitizeColor(color + environment + frameView.tint.rgb);
+    return float4(color, 1.0);
 }

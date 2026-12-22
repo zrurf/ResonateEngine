@@ -19,8 +19,10 @@ pub use lighting::{
     FORWARD_SHADOW_PUSH_BYTES, FORWARD_VISIBILITY_CULL_PUSH_BYTES,
 };
 pub use scene::{
-    FORWARD_SCENE_FRAME_VIEW_SLOTS, FORWARD_SCENE_PUSH_BYTES, ForwardSceneRenderer, GpuMesh,
+    FORWARD_SCENE_FRAME_VIEW_SLOTS, FORWARD_SCENE_PUSH_BYTES, FXAA_PUSH_BYTES,
+    FXAA_SAMPLER_BINDING, FXAA_TEXTURE_BINDING, ForwardSceneRenderer, GpuMesh,
     PRESENT_BLIT_SAMPLER_BINDING, PRESENT_BLIT_TEXTURE_BINDING, SceneRendererError,
+    TONEMAP_PUSH_BYTES, TONEMAP_SAMPLER_BINDING, TONEMAP_TEXTURE_BINDING,
 };
 pub use scene_bindings::{
     ClusterBuildBindings, FrameViewFieldOffsets, FrameViewLayout,
@@ -81,7 +83,12 @@ pub struct ForwardPipelineConfig {
     pub visibility_cull: bool,
     pub directional_shadow: bool,
     pub present_blit: bool,
+    pub hdr_tonemap: bool,
+    pub fxaa: bool,
 }
+
+/// Scene-color format used by the HDR forward variant.
+pub const FORWARD_HDR_SCENE_COLOR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
 impl ForwardPipelineConfig {
     pub const fn new(color_format: TextureFormat, depth_format: TextureFormat) -> Self {
@@ -94,6 +101,8 @@ impl ForwardPipelineConfig {
             visibility_cull: false,
             directional_shadow: false,
             present_blit: false,
+            hdr_tonemap: false,
+            fxaa: false,
         }
     }
 
@@ -111,6 +120,8 @@ impl ForwardPipelineConfig {
             visibility_cull: false,
             directional_shadow: false,
             present_blit: false,
+            hdr_tonemap: false,
+            fxaa: false,
         }
     }
 
@@ -146,6 +157,21 @@ impl ForwardPipelineConfig {
         self
     }
 
+    /// Render lighting into a half-float HDR scene color and resolve it with a
+    /// fullscreen exposure/tonemap pass into the LDR output chain.
+    pub const fn with_hdr_tonemap(mut self, enabled: bool) -> Self {
+        self.hdr_tonemap = enabled;
+        self
+    }
+
+    /// Insert the LDR post-process FXAA pass between the LDR scene color and
+    /// the present (or present blit) pass. FXAA runs at render resolution, so
+    /// a scaled render target is antialiased before it is upsampled.
+    pub const fn with_fxaa(mut self, enabled: bool) -> Self {
+        self.fxaa = enabled;
+        self
+    }
+
     /// Pick a supported depth format from `caps`, preferring D32Float.
     pub fn preferred_depth_format(caps: &DeviceCaps) -> Option<TextureFormat> {
         [TextureFormat::D32Float, TextureFormat::D24UnormS8Uint]
@@ -166,7 +192,11 @@ pub struct ForwardPipeline {
     visibility_cull_pass: Option<PassId>,
     shadow_pass: Option<PassId>,
     shadow_map_resource: Option<ResourceId>,
+    hdr_scene_color_resource: Option<ResourceId>,
     scene_color_resource: Option<ResourceId>,
+    tonemap_pass: Option<PassId>,
+    fxaa_pass: Option<PassId>,
+    fxaa_color_resource: Option<ResourceId>,
     present_blit_pass: Option<PassId>,
     path: ForwardPath,
     config: ForwardPipelineConfig,
@@ -204,11 +234,34 @@ impl ForwardPipeline {
             .with_formats([config.color_format])
             .with_initial_state(ResourceState::Present),
         )?;
-        let scene_color_resource = if config.present_blit {
+        let hdr_scene_color_resource = if config.hdr_tonemap {
             Some(
                 graph.create_resource(
                     ResourceDesc::new(
                         "forward.scene-color",
+                        ResourceKind::Texture2D,
+                        ResourceLifetime::External,
+                    )
+                    .with_size(SizeExpr::ViewportScale {
+                        numerator: 1,
+                        denominator: 1,
+                    })
+                    .with_formats([FORWARD_HDR_SCENE_COLOR_FORMAT]),
+                )?,
+            )
+        } else {
+            None
+        };
+        let ldr_intermediate = config.present_blit || config.fxaa;
+        let scene_color_resource = if ldr_intermediate {
+            Some(
+                graph.create_resource(
+                    ResourceDesc::new(
+                        if config.hdr_tonemap {
+                            "forward.ldr-scene-color"
+                        } else {
+                            "forward.scene-color"
+                        },
                         ResourceKind::Texture2D,
                         ResourceLifetime::External,
                     )
@@ -222,7 +275,30 @@ impl ForwardPipeline {
         } else {
             None
         };
-        let color_target = scene_color_resource.unwrap_or(present_resource);
+        // The present blit samples the FXAA result instead of the LDR scene
+        // color, so FXAA needs its own antialiased target at render resolution.
+        let fxaa_color_resource = if config.fxaa && config.present_blit {
+            Some(
+                graph.create_resource(
+                    ResourceDesc::new(
+                        "forward.fxaa-color",
+                        ResourceKind::Texture2D,
+                        ResourceLifetime::External,
+                    )
+                    .with_size(SizeExpr::ViewportScale {
+                        numerator: 1,
+                        denominator: 1,
+                    })
+                    .with_formats([config.color_format]),
+                )?,
+            )
+        } else {
+            None
+        };
+        let fxaa_target = fxaa_color_resource.unwrap_or(present_resource);
+        let color_target = hdr_scene_color_resource
+            .or(scene_color_resource)
+            .unwrap_or(present_resource);
         let depth_resource = graph.create_resource(
             ResourceDesc::new(
                 "forward.depth",
@@ -366,13 +442,13 @@ impl ForwardPipeline {
                 (forward_pass, Some(depth_prepass_pass))
             }
         };
-        let present_blit_pass = if let Some(scene_color) = scene_color_resource {
+        let tonemap_pass = if let Some(hdr_scene_color) = hdr_scene_color_resource {
             Some(
                 graph.add_pass(
-                    PassDesc::new("forward.present-blit", PassKind::Graphics)
-                        .read_with(scene_color, ResourceAccess::SampledRead)
+                    PassDesc::new("forward.tonemap", PassKind::Graphics)
+                        .read_with(hdr_scene_color, ResourceAccess::SampledRead)
                         .write_with(
-                            present_resource,
+                            scene_color_resource.unwrap_or(present_resource),
                             ResourceAccess::ColorAttachmentWrite {
                                 load: AttachmentLoadOp::Clear,
                                 store: AttachmentStoreOp::Store,
@@ -385,6 +461,51 @@ impl ForwardPipeline {
         } else {
             None
         };
+        let fxaa_pass = if let Some(ldr_scene_color) = scene_color_resource.filter(|_| config.fxaa)
+        {
+            Some(
+                graph.add_pass(
+                    PassDesc::new("forward.fxaa", PassKind::Graphics)
+                        .read_with(ldr_scene_color, ResourceAccess::SampledRead)
+                        .write_with(
+                            fxaa_target,
+                            ResourceAccess::ColorAttachmentWrite {
+                                load: AttachmentLoadOp::Clear,
+                                store: AttachmentStoreOp::Store,
+                            },
+                        )
+                        .never_merge()
+                        .side_effect(),
+                )?,
+            )
+        } else {
+            None
+        };
+        let present_blit_pass =
+            if let Some(scene_color) = scene_color_resource.filter(|_| config.present_blit) {
+                let blit_source = if config.fxaa {
+                    fxaa_target
+                } else {
+                    scene_color
+                };
+                Some(
+                    graph.add_pass(
+                        PassDesc::new("forward.present-blit", PassKind::Graphics)
+                            .read_with(blit_source, ResourceAccess::SampledRead)
+                            .write_with(
+                                present_resource,
+                                ResourceAccess::ColorAttachmentWrite {
+                                    load: AttachmentLoadOp::Clear,
+                                    store: AttachmentStoreOp::Store,
+                                },
+                            )
+                            .never_merge()
+                            .side_effect(),
+                    )?,
+                )
+            } else {
+                None
+            };
         Self::finish(
             graph,
             config,
@@ -396,7 +517,11 @@ impl ForwardPipeline {
             visibility_cull_pass,
             shadow_pass,
             shadow_map_resource,
+            hdr_scene_color_resource,
             scene_color_resource,
+            tonemap_pass,
+            fxaa_pass,
+            fxaa_color_resource,
             present_blit_pass,
         )
     }
@@ -413,7 +538,11 @@ impl ForwardPipeline {
         visibility_cull_pass: Option<PassId>,
         shadow_pass: Option<PassId>,
         shadow_map_resource: Option<ResourceId>,
+        hdr_scene_color_resource: Option<ResourceId>,
         scene_color_resource: Option<ResourceId>,
+        tonemap_pass: Option<PassId>,
+        fxaa_pass: Option<PassId>,
+        fxaa_color_resource: Option<ResourceId>,
         present_blit_pass: Option<PassId>,
     ) -> Result<Self, GraphError> {
         let mut graph = graph;
@@ -432,7 +561,11 @@ impl ForwardPipeline {
             visibility_cull_pass,
             shadow_pass,
             shadow_map_resource,
+            hdr_scene_color_resource,
             scene_color_resource,
+            tonemap_pass,
+            fxaa_pass,
+            fxaa_color_resource,
             present_blit_pass,
             path: config.path,
             config,
@@ -489,9 +622,32 @@ impl ForwardPipeline {
         self.shadow_map_resource
     }
 
-    /// Internal viewport-sized scene-color target used when present blit is on.
+    /// Internal viewport-sized LDR scene-color target sampled by FXAA or by
+    /// the present blit. In the HDR variant this is the tonemap output.
     pub fn scene_color_resource(&self) -> Option<ResourceId> {
         self.scene_color_resource
+    }
+
+    /// Optional external viewport-sized LDR target written by FXAA and sampled
+    /// by the present blit; absent when FXAA writes the present target directly.
+    pub fn fxaa_color_resource(&self) -> Option<ResourceId> {
+        self.fxaa_color_resource
+    }
+
+    /// External half-float scene-color target written by the forward pass and
+    /// sampled by the tonemap pass; present only in the HDR variant.
+    pub fn hdr_scene_color_resource(&self) -> Option<ResourceId> {
+        self.hdr_scene_color_resource
+    }
+
+    /// Optional fullscreen exposure/tonemap pass from HDR scene color to LDR.
+    pub fn tonemap_pass(&self) -> Option<PassId> {
+        self.tonemap_pass
+    }
+
+    /// Optional fullscreen LDR antialiasing pass.
+    pub fn fxaa_pass(&self) -> Option<PassId> {
+        self.fxaa_pass
     }
 
     /// Optional fullscreen upscale/present blit pass.
