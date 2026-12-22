@@ -41,6 +41,19 @@ internal sealed record DepsCommandLine(
     bool Json,
     bool Events);
 
+internal sealed record AssetCookCommandLine(
+    string Project,
+    string Manifest,
+    string? OutputDirectory,
+    string? CacheDirectory,
+    string? ContentDirectory,
+    string? CatalogPath,
+    bool NoCache,
+    string? Worker,
+    string? Timeout,
+    bool Json,
+    bool Events);
+
 /// <summary>
 /// System.CommandLine command tree for the Builder CLI. Help, version,
 /// option aliases, recursive common options, required options, and parse
@@ -62,6 +75,15 @@ internal sealed class BuilderCommandLine
     private readonly BundleStageOptionSet _bundleStageOptions;
     private readonly Option<string> _depsProject;
     private readonly Option<bool> _depsForce;
+    private readonly Option<string> _assetCookProject;
+    private readonly Option<string> _assetCookManifest;
+    private readonly Option<string?> _assetCookOutput;
+    private readonly Option<string?> _assetCookCache;
+    private readonly Option<string?> _assetCookContent;
+    private readonly Option<string?> _assetCookCatalog;
+    private readonly Option<bool> _assetCookNoCache;
+    private readonly Option<string?> _assetCookWorker;
+    private readonly Option<string?> _assetCookTimeout;
 
     public BuilderCommandLine()
     {
@@ -141,6 +163,54 @@ internal sealed class BuilderCommandLine
         deps.Subcommands.Add(fetch);
         _root.Subcommands.Add(deps);
 
+        Command assets = new("assets", "Cook project assets into .rasset artifacts");
+        Command cook = new("cook", "Cook asset manifest jobs with the unified asset cook worker");
+        _assetCookProject = CreateProjectOption();
+        _assetCookManifest = new("--manifest")
+        {
+            Description = "Asset cook manifest JSON path relative to the project root",
+            Required = true,
+        };
+        _assetCookOutput = new("--out")
+        {
+            Description = "Cooked output directory (default: .build/cooked)",
+        };
+        _assetCookCache = new("--cache-dir")
+        {
+            Description = "Cooked asset cache directory",
+        };
+        _assetCookContent = new("--content-dir")
+        {
+            Description = "Content root directory containing blobs/ (default: <out>/content)",
+        };
+        _assetCookCatalog = new("--catalog")
+        {
+            Description = "Explicit catalog output path (default: <content-dir>/<manifest-stem>.rscat)",
+        };
+        _assetCookNoCache = new("--no-cache")
+        {
+            Description = "Disable cooked asset cache reads and writes",
+        };
+        _assetCookWorker = new("--worker")
+        {
+            Description = "resonate-cook worker executable path",
+        };
+        _assetCookTimeout = new("--timeout")
+        {
+            Description = "Worker command timeout in seconds",
+        };
+        cook.Options.Add(_assetCookProject);
+        cook.Options.Add(_assetCookManifest);
+        cook.Options.Add(_assetCookOutput);
+        cook.Options.Add(_assetCookCache);
+        cook.Options.Add(_assetCookContent);
+        cook.Options.Add(_assetCookCatalog);
+        cook.Options.Add(_assetCookNoCache);
+        cook.Options.Add(_assetCookWorker);
+        cook.Options.Add(_assetCookTimeout);
+        assets.Subcommands.Add(cook);
+        _root.Subcommands.Add(assets);
+
         Command versionCommand = new("version", "Show Builder version");
         versionCommand.SetAction((Func<ParseResult, int>)(parseResult =>
         {
@@ -189,6 +259,22 @@ internal sealed class BuilderCommandLine
             action,
             parseResult.GetValue(_depsProject) ?? ".",
             parseResult.GetValue(_depsForce),
+            JsonEnabled(parseResult),
+            EventsEnabled(parseResult));
+    }
+
+    public AssetCookCommandLine GetAssetCookCommand(ParseResult parseResult)
+    {
+        return new AssetCookCommandLine(
+            parseResult.GetValue(_assetCookProject) ?? ".",
+            parseResult.GetValue(_assetCookManifest) ?? string.Empty,
+            parseResult.GetValue(_assetCookOutput),
+            parseResult.GetValue(_assetCookCache),
+            parseResult.GetValue(_assetCookContent),
+            parseResult.GetValue(_assetCookCatalog),
+            parseResult.GetValue(_assetCookNoCache),
+            parseResult.GetValue(_assetCookWorker),
+            parseResult.GetValue(_assetCookTimeout),
             JsonEnabled(parseResult),
             EventsEnabled(parseResult));
     }

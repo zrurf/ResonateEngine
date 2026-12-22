@@ -1,0 +1,4 @@
+module CResonateEmbedding {
+    header "include/resonate_embedding.h"
+    export *
+}

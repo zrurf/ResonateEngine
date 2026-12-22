@@ -2145,6 +2145,10 @@ impl RenderGraph {
         Ok(())
     }
 
+    pub fn pass_count(&self) -> usize {
+        self.passes.len()
+    }
+
     pub fn pass(&self, id: PassId) -> Option<&PassDesc> {
         self.passes.get(id.0 as usize)
     }

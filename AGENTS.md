@@ -5,10 +5,10 @@
 `src/` has five top-level directories:
 
 - `src/common/`: foundational Rust crates shared by core, modules, sdk, and tools (`diagnostics/`, `math/`, `memory/`, `platform/`, `task/`).
-- `src/core/`: engine core Rust crates and contracts (`abi/`, `assets/`, `clr/`, `ecs/`, `events/`, `input/`, `rhi/`, `rhi-vulkan/`, `runtime/`, `scene/`, `schemas/`).
+- `src/core/`: engine core Rust crates and contracts (`abi/`, `assets/`, `clr/`, `ecs/`, `events/`, `input/`, `rhi/`, `rhi-vulkan/`, `runtime/`, `scene/`, `schemas/`, `vma-sys/`).
 - `src/modules/`: composable engine feature modules (`render/`; future feature modules such as `audio/`, `physics/`, and `ui/` belong here).
-- `src/sdk/`: C# runtime contracts (`contracts/`) and sample projects (`samples/`).
-- `src/tools/`: CLI and build tools (`builder/`, `schemac/`, `smoke/`).
+- `src/sdk/`: stable embedding host (`embedding/`), C# runtime contracts (`contracts/`), platform wrappers (`wrapper/android/`, `wrapper/windows/`, `wrapper/ios/`), and sample projects (`samples/`).
+- `src/tools/`: CLI and build tools (`builder/`, `cook/`, `schemac/`, `shaderc/`, `smoke/`).
 
 Rules:
 
@@ -20,6 +20,7 @@ Rules:
 - Sample projects under `src/sdk/samples/<name>/` build independently and are not members of the Rust workspace.
 - Dependency direction must be acyclic: `common/*` must not depend on `core/*`, `modules/*`, `sdk/*`, or `tools/*`; `core/*` may depend on `common/*` and other `core/*`; `modules/*` may depend on `common/*`, `core/*`, and other `modules/*`; `tools/*` may depend on `common/*`, `core/*`, and `modules/*`. `core/*` and `common/*` must not depend on `modules/*`, and Rust code must not depend on C#. C# accesses Rust only through the stable native ABI and `Resonate.Contracts`.
 - Place stable engine contracts and shared services in `src/core/` (including the RHI contract and native graphics backends); place composable gameplay/engine feature layers in `src/modules/` so core never depends on them.
+- Platform wrappers live under `src/sdk/wrapper/<platform>`; cross-language host boundaries use the stable C ABI in `src/sdk/embedding/`.
 - Before adding a top-level or second-level directory, confirm where the responsibility belongs; do not put unrelated content into an existing directory.
 
 ## Cargo Workspace Conventions
@@ -51,3 +52,5 @@ Rules:
 - Rust uses the pinned toolchain in `rust-toolchain.toml`; run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` before finishing a change. Also run `cargo test --workspace --release` for changes that affect release behavior.
 - C# uses the pinned SDK in `global.json`. Run the Contracts and Builder test projects after C# changes.
 - Keep documentation aligned with the code and manifests that are present in the repository.
+- Keep unpublished format/ABI/protocol versions at `1`; only bump after an explicit release makes an incompatible change (see the versioning convention). Internal iterations must not silently increment versions.
+- For rendering performance work, preserve the frame-timing, dynamic-resolution, and offscreen present-blit hooks; prefer measured, targeted changes over premature micro-optimization. Record known performance gaps and follow-up directions in the implementation notes.

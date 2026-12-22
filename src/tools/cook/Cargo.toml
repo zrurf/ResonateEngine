@@ -1,0 +1,24 @@
+[package]
+name = "resonate-cook"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "resonate-cook"
+path = "src/main.rs"
+
+[dependencies]
+resonate-assets.workspace = true
+resonate-render.workspace = true
+
+blake3.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

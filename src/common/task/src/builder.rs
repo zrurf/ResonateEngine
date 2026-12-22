@@ -14,19 +14,19 @@ use crate::priority::Priority;
 use crate::runtime::{RuntimeInner, TaskNode};
 
 /// Execution context passed to a task closure.
-pub struct TaskContext {
-    inner: Arc<RuntimeInner>,
+pub struct TaskContext<'a> {
+    inner: &'a Arc<RuntimeInner>,
     name: &'static str,
-    group: Option<TaskGroup>,
-    accumulate: Counter,
+    group: Option<&'a TaskGroup>,
+    accumulate: &'a Counter,
 }
 
-impl TaskContext {
+impl<'a> TaskContext<'a> {
     pub(crate) fn new(
-        inner: Arc<RuntimeInner>,
+        inner: &'a Arc<RuntimeInner>,
         name: &'static str,
-        group: Option<TaskGroup>,
-        accumulate: Counter,
+        group: Option<&'a TaskGroup>,
+        accumulate: &'a Counter,
     ) -> Self {
         Self {
             inner,
@@ -43,26 +43,26 @@ impl TaskContext {
 
     /// Group owning the task, if any.
     pub fn group(&self) -> Option<TaskGroup> {
-        self.group.clone()
+        self.group.cloned()
     }
 
     /// Whether the task's group has been cancelled.
     pub fn is_cancelled(&self) -> bool {
-        self.group.as_ref().is_some_and(TaskGroup::is_cancelled)
+        self.group.is_some_and(|group| group.is_cancelled())
     }
 
     /// Create a child builder whose tasks share this task's completion counter.
     pub fn builder(&self, priority: Priority) -> JobBuilder {
         JobBuilder::with_accumulate(
-            Arc::clone(&self.inner),
+            Arc::clone(self.inner),
             priority,
-            self.group.clone(),
+            self.group.cloned(),
             self.accumulate.clone(),
         )
     }
 }
 
-impl fmt::Debug for TaskContext {
+impl fmt::Debug for TaskContext<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TaskContext")
             .field("name", &self.name)
@@ -132,10 +132,10 @@ impl JobBuilder {
     /// Dispatch a task into the current stage.
     pub fn dispatch<F>(&mut self, name: &'static str, f: F)
     where
-        F: FnOnce(TaskContext) + Send + 'static,
+        F: for<'a> FnOnce(TaskContext<'a>) + Send + 'static,
     {
         self.accumulate.increment(1);
-        let node = Arc::new(TaskNode::new(
+        let node = Box::new(TaskNode::new(
             name,
             self.priority,
             self.group.clone(),

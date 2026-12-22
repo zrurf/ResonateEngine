@@ -26,6 +26,13 @@ mod windows;
 #[cfg(windows)]
 pub use windows::{WindowDesc, WindowsPlatform};
 
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+pub use android::{
+    ANDROID_LOG_ERROR, ANDROID_LOG_INFO, AndroidPlatform, android_jstring_to_string, android_log,
+};
+
 /// Monotonic platform timestamp in nanoseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct MonoTime(pub u64);

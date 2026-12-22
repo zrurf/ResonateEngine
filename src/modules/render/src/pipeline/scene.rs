@@ -1,0 +1,1830 @@
+//! Forward scene draw recorder and GPU mesh/texture caches.
+//!
+//! Consumes a [`RenderFramePacket`] produced by RenderExtract, uploads
+//! [`RawMesh`] payloads into vertex/index buffers, and records indexed draws
+//! for the default forward pass. Scene-wide data is encoded into the shader's
+//! reflected Group 1 frame-view block at reflected field offsets, while pass
+//! storage buffers and material resources are bound through reflection-derived
+//! semantic bindings resolved by [`SceneBindingLayout`].
+
+use std::collections::BTreeMap;
+
+use resonate_rhi::{
+    AccessFlags, BindingLayoutHandle, BindingResource, BindingSetHandle, BindingSetWrite,
+    BufferDesc, BufferHandle, BufferState, BufferUsage, ColorTargetState, CompareOp,
+    ComputePipelineDesc, ComputePipelineHandle, CullMode, DepthStencilState, Device, DynamicState,
+    GraphicsPipelineDesc, GraphicsPipelineHandle, IndexFormat, MemoryKind, PipelineLayoutHandle,
+    PipelineStage, Rect2D, RenderPassEncoder, RenderPassHandle, RhiError, SamplerDesc,
+    SamplerHandle, ShaderModuleHandle, ShaderStageFlags, TextureHandle, TextureViewHandle,
+    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode, Viewport,
+};
+use thiserror::Error;
+
+use crate::execution::{ComputeRecordContext, PassRecorder, RenderPassRecordContext};
+use crate::extract::{MESH_INSTANCE_CAST_SHADOW, RenderFramePacket};
+use crate::graph::{PassId, ViewportExtent};
+use crate::material::{
+    GpuMaterial, MaterialError, MaterialGpuError, MaterialInstance, MaterialShaderPair,
+    PackedMaterialParameters, create_material_graphics_pipeline_with_depth_compare,
+    validate_material_contract,
+};
+use crate::mesh::{RawMesh, RawVertex};
+use crate::pipeline_cache::RenderPipelineCache;
+use crate::shader::{
+    BindingKindArtifact, CookedShader, ParameterBlockArtifact, ShaderArtifactError,
+    ShaderLayoutArtifact, ShaderStageKind,
+};
+use crate::texture::GpuTextureCache;
+
+use super::lighting::{
+    ClusterGrid, FORWARD_CLUSTER_BUILD_PUSH_BYTES, FORWARD_INDIRECT_COMMAND_BYTES,
+    FORWARD_MAX_SCENE_INSTANCES, FORWARD_SHADOW_ATLAS_WIDTH, FORWARD_SHADOW_MAP_SIZE,
+    FORWARD_SHADOW_PUSH_BYTES, FORWARD_VISIBILITY_CULL_PUSH_BYTES, ScenePassResources,
+    build_shadow_cascades, encode_cluster_build_push, encode_shadow_push,
+    encode_visibility_cull_push,
+};
+use super::scene_bindings::{
+    ClusterBuildBindings, FrameViewLayout, SceneBindingError, SceneBindingLayout,
+    SceneBindingNames, VisibilityCullBindings, resolve_scene_material_binding,
+};
+
+/// Byte size of the forward scene push constant block: one scene-instance
+/// index into the Group 2 instance storage buffer.
+pub const FORWARD_SCENE_PUSH_BYTES: u32 = 4;
+/// Number of frame-view uniform slots cycled across recorded frames.
+pub const FORWARD_SCENE_FRAME_VIEW_SLOTS: usize = 3;
+/// Reflected fragment binding names used by the present blit shader.
+pub const PRESENT_BLIT_TEXTURE_BINDING: &str = "presentSource";
+pub const PRESENT_BLIT_SAMPLER_BINDING: &str = "presentSampler";
+const PRESENT_BLIT_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
+
+/// Errors from constructing or updating the forward scene renderer.
+#[derive(Debug, Error)]
+pub enum SceneRendererError {
+    #[error(transparent)]
+    Material(#[from] MaterialError),
+    #[error(transparent)]
+    MaterialGpu(#[from] MaterialGpuError),
+    #[error(transparent)]
+    Bindings(#[from] SceneBindingError),
+    #[error(transparent)]
+    Shader(#[from] ShaderArtifactError),
+    #[error(transparent)]
+    Rhi(#[from] RhiError),
+    #[error("scene renderer error: {0}")]
+    Scene(String),
+    #[error("cluster build compute shader error: {0}")]
+    ClusterBuild(String),
+    #[error("visibility cull compute shader error: {0}")]
+    VisibilityCull(String),
+    #[error("directional shadow error: {0}")]
+    DirectionalShadow(String),
+    #[error("present blit error: {0}")]
+    PresentBlit(String),
+}
+
+/// Uploaded GPU vertex and index buffers for one mesh asset.
+#[derive(Debug, Clone, Copy)]
+pub struct GpuMesh {
+    pub vertex_buffer: BufferHandle,
+    pub index_buffer: BufferHandle,
+    pub vertex_count: u32,
+    pub index_count: u32,
+}
+
+impl GpuMesh {
+    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+        let mut first_error = None;
+        if let Err(error) = device.destroy_buffer(self.index_buffer)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        if let Err(error) = device.destroy_buffer(self.vertex_buffer)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+struct FrameViewResources {
+    slots: [GpuMaterial; FORWARD_SCENE_FRAME_VIEW_SLOTS],
+    layout: FrameViewLayout,
+    cursor: usize,
+}
+
+impl FrameViewResources {
+    fn create(
+        device: &Device,
+        binding_layout: BindingLayoutHandle,
+        shader_layout: &ShaderLayoutArtifact,
+        block: &ParameterBlockArtifact,
+        layout: FrameViewLayout,
+    ) -> Result<Self, SceneRendererError> {
+        let empty = PackedMaterialParameters {
+            data: vec![0u8; block.size_bytes as usize],
+            resources: Vec::new(),
+        };
+        let mut slots: Vec<GpuMaterial> = Vec::with_capacity(FORWARD_SCENE_FRAME_VIEW_SLOTS);
+        for _ in 0..FORWARD_SCENE_FRAME_VIEW_SLOTS {
+            match GpuMaterial::create(
+                device,
+                binding_layout,
+                shader_layout,
+                block,
+                &empty,
+                |binding| {
+                    Err(MaterialError::Gpu {
+                        code: "scene.frame-view-resource".to_string(),
+                        message: format!(
+                            "frameView block '{}' must not declare resource field '{}'",
+                            block.name, binding.name
+                        ),
+                    })
+                },
+            ) {
+                Ok(slot) => slots.push(slot),
+                Err(error) => {
+                    for slot in slots {
+                        let _ = slot.destroy(device);
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+        let slots: [GpuMaterial; FORWARD_SCENE_FRAME_VIEW_SLOTS] = slots
+            .try_into()
+            .expect("created exactly FORWARD_SCENE_FRAME_VIEW_SLOTS slots");
+        Ok(Self {
+            slots,
+            layout,
+            cursor: 0,
+        })
+    }
+
+    fn prepare_next(
+        &mut self,
+        device: &Device,
+        view: &crate::extract::RenderView,
+        grid: ClusterGrid,
+        viewport: ViewportExtent,
+        tint: [f32; 4],
+    ) -> Result<usize, RhiError> {
+        let slot = self.cursor;
+        self.cursor = (self.cursor + 1) % self.slots.len();
+        let packed = PackedMaterialParameters {
+            data: self.layout.encode(view, grid, viewport, tint),
+            resources: Vec::new(),
+        };
+        self.slots[slot]
+            .write_parameters(device, &packed)
+            .map_err(|error| match error {
+                MaterialGpuError::Rhi(error) => error,
+                other => RhiError::InvalidArgument(other.to_string()),
+            })?;
+        Ok(slot)
+    }
+
+    fn bind_slot(&self, encoder: &RenderPassEncoder<'_>, slot: usize) -> Result<(), RhiError> {
+        self.slots[slot].bind(encoder)
+    }
+
+    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+        let mut first_error = None;
+        for slot in self.slots {
+            record_error(&mut first_error, slot.destroy(device));
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PreparedFrame {
+    frame_view_slot: usize,
+    pass_buffers_slot: usize,
+    indirect_draws: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PreparedComputeFrame {
+    frame_number: u64,
+    slot: usize,
+    viewport: ViewportExtent,
+    point_light_count: u32,
+    instance_count: u32,
+}
+
+struct SceneMaterial {
+    gpu_material: GpuMaterial,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClusterComputePipeline {
+    pipeline: ComputePipelineHandle,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VisibilityCullPipeline {
+    pipeline: ComputePipelineHandle,
+}
+
+struct ShadowShaderState {
+    module: ShaderModuleHandle,
+    pipeline_layout: PipelineLayoutHandle,
+    push_stages: ShaderStageFlags,
+}
+
+#[derive(Debug)]
+struct BlitBindingSlot {
+    set: BindingSetHandle,
+    bound_view: Option<TextureViewHandle>,
+}
+
+struct PresentBlitShaderState {
+    vertex_module: ShaderModuleHandle,
+    fragment_module: ShaderModuleHandle,
+    pipeline_layout: PipelineLayoutHandle,
+    texture_group: u32,
+    texture_binding: u32,
+    sampler_group: u32,
+    sampler_binding: u32,
+    sampler: SamplerHandle,
+    slots: Vec<BlitBindingSlot>,
+}
+
+impl PresentBlitShaderState {
+    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+        let mut first_error = None;
+        for slot in self.slots {
+            if let Err(error) = device.destroy_binding_set(slot.set)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        if let Err(error) = device.destroy_sampler(self.sampler)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Persistent draw state for the default forward pass.
+pub struct ForwardSceneRenderer {
+    pipeline_cache: RenderPipelineCache,
+    shaders: MaterialShaderPair,
+    material: MaterialInstance,
+    material_block: ParameterBlockArtifact,
+    binding_layout: BindingLayoutHandle,
+    binding_names: SceneBindingNames,
+    scene_bindings: SceneBindingLayout,
+    gpu_material: GpuMaterial,
+    materials: BTreeMap<u64, SceneMaterial>,
+    frame_view: FrameViewResources,
+    pass_buffers: ScenePassResources,
+    textures: GpuTextureCache,
+    forward_pass: PassId,
+    depth_prepass_pass: Option<PassId>,
+    cluster_compute: Option<ClusterComputePipeline>,
+    cluster_build_pass: Option<PassId>,
+    visibility_cull: Option<VisibilityCullPipeline>,
+    visibility_cull_pass: Option<PassId>,
+    shadow_shader: Option<ShadowShaderState>,
+    shadow_pass: Option<PassId>,
+    present_blit_shader: Option<PresentBlitShaderState>,
+    present_blit_pass: Option<PassId>,
+    present_blit_texture: Option<TextureHandle>,
+    present_blit_view: Option<TextureViewHandle>,
+    present_blit_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    scene_viewport: Option<ViewportExtent>,
+    push_stages: ShaderStageFlags,
+    pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    depth_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    shadow_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    prepared_frame: Option<PreparedFrame>,
+    prepared_pass_slot: Option<(usize, ViewportExtent)>,
+    prepared_compute: Option<PreparedComputeFrame>,
+    frame_slot: Option<usize>,
+    cull_dispatched: bool,
+    scratch_index_counts: Vec<u32>,
+    meshes: BTreeMap<u64, GpuMesh>,
+    packet: Option<RenderFramePacket>,
+    tint: [f32; 4],
+}
+
+impl std::fmt::Debug for ForwardSceneRenderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForwardSceneRenderer")
+            .field("forward_pass", &self.forward_pass)
+            .field("mesh_count", &self.meshes.len())
+            .field("texture_count", &self.textures.len())
+            .field("has_packet", &self.packet.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ForwardSceneRenderer {
+    /// Build the renderer with the default scene shader binding names.
+    pub fn new(
+        device: &Device,
+        shaders: MaterialShaderPair,
+        material: MaterialInstance,
+        textures: GpuTextureCache,
+        pipeline_cache_data: Vec<u8>,
+        forward_pass: PassId,
+    ) -> Result<Self, SceneRendererError> {
+        Self::new_with_binding_names(
+            device,
+            shaders,
+            material,
+            textures,
+            pipeline_cache_data,
+            forward_pass,
+            SceneBindingNames::default(),
+        )
+    }
+
+    /// Build the renderer with custom semantic binding names.
+    pub fn new_with_binding_names(
+        device: &Device,
+        shaders: MaterialShaderPair,
+        material: MaterialInstance,
+        mut textures: GpuTextureCache,
+        pipeline_cache_data: Vec<u8>,
+        forward_pass: PassId,
+        binding_names: SceneBindingNames,
+    ) -> Result<Self, SceneRendererError> {
+        let mut pipeline_cache =
+            RenderPipelineCache::with_pipeline_cache(device, pipeline_cache_data)?;
+        macro_rules! cleanup_on_error {
+            ($expr:expr) => {
+                match $expr {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let _ = textures.destroy(device);
+                        let _ = pipeline_cache.destroy(device);
+                        return Err(error.into());
+                    }
+                }
+            };
+        }
+        let block = cleanup_on_error!(validate_material_contract(
+            material.definition(),
+            &shaders.layout
+        ));
+        let material_block = block.clone();
+        let scene_bindings =
+            cleanup_on_error!(SceneBindingLayout::resolve(&shaders.layout, binding_names));
+        let push_stages = shaders
+            .layout
+            .push_constant_stages(0, FORWARD_SCENE_PUSH_BYTES);
+        if push_stages.is_empty() {
+            let _ = textures.destroy(device);
+            let _ = pipeline_cache.destroy(device);
+            return Err(SceneRendererError::Scene(format!(
+                "scene shader layout has no push constant range covering the {FORWARD_SCENE_PUSH_BYTES}-byte instance index"
+            )));
+        }
+        let packed = cleanup_on_error!(material.pack(block));
+        let binding_layout = cleanup_on_error!(
+            pipeline_cache.binding_layout(device, shaders.layout.to_rhi_binding_layout())
+        );
+        let gpu_material = cleanup_on_error!(GpuMaterial::create(
+            device,
+            binding_layout,
+            &shaders.layout,
+            block,
+            &packed,
+            |binding| resolve_scene_material_binding(binding, device, &mut textures),
+        ));
+        let frame_view = match FrameViewResources::create(
+            device,
+            binding_layout,
+            &shaders.layout,
+            &scene_bindings.frame_view,
+            scene_bindings.frame_view_layout.clone(),
+        ) {
+            Ok(frame_view) => frame_view,
+            Err(error) => {
+                let _ = gpu_material.destroy(device);
+                let _ = textures.destroy(device);
+                let _ = pipeline_cache.destroy(device);
+                return Err(error);
+            }
+        };
+        let pass_buffers = match ScenePassResources::create(device, binding_layout, &scene_bindings)
+        {
+            Ok(pass_buffers) => pass_buffers,
+            Err(error) => {
+                let _ = gpu_material.destroy(device);
+                let _ = frame_view.destroy(device);
+                let _ = textures.destroy(device);
+                let _ = pipeline_cache.destroy(device);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            pipeline_cache,
+            shaders,
+            material,
+            material_block,
+            binding_layout,
+            binding_names,
+            scene_bindings,
+            gpu_material,
+            materials: BTreeMap::new(),
+            frame_view,
+            pass_buffers,
+            textures,
+            forward_pass,
+            depth_prepass_pass: None,
+            cluster_compute: None,
+            cluster_build_pass: None,
+            visibility_cull: None,
+            visibility_cull_pass: None,
+            shadow_shader: None,
+            shadow_pass: None,
+            present_blit_shader: None,
+            present_blit_pass: None,
+            present_blit_texture: None,
+            present_blit_view: None,
+            present_blit_pipeline: None,
+            scene_viewport: None,
+            push_stages,
+            pipeline: None,
+            depth_pipeline: None,
+            shadow_pipeline: None,
+            prepared_frame: None,
+            prepared_pass_slot: None,
+            prepared_compute: None,
+            frame_slot: None,
+            cull_dispatched: false,
+            scratch_index_counts: Vec::with_capacity(FORWARD_MAX_SCENE_INSTANCES),
+            meshes: BTreeMap::new(),
+            packet: None,
+            tint: [0.0; 4],
+        })
+    }
+
+    /// Register a material variant that shares the renderer's shader pair and
+    /// fixed-function render state. Items whose `material_asset_id` matches
+    /// `asset_id` bind this material instead of the primary material.
+    pub fn set_material(
+        &mut self,
+        device: &Device,
+        asset_id: u64,
+        material: MaterialInstance,
+    ) -> Result<(), SceneRendererError> {
+        let block = validate_material_contract(material.definition(), &self.shaders.layout)?;
+        if material.definition().render_state != self.material.definition().render_state {
+            return Err(SceneRendererError::Scene(format!(
+                "material '{asset_id}' render state differs from the primary material; pipeline variants for different render states are not supported yet"
+            )));
+        }
+        let packed = material.pack(block)?;
+        let gpu_material = {
+            let shaders = &self.shaders;
+            let block = &self.material_block;
+            let binding_layout = self.binding_layout;
+            let textures = &mut self.textures;
+            GpuMaterial::create(
+                device,
+                binding_layout,
+                &shaders.layout,
+                block,
+                &packed,
+                |binding| resolve_scene_material_binding(binding, device, textures),
+            )?
+        };
+        if let Some(previous) = self
+            .materials
+            .insert(asset_id, SceneMaterial { gpu_material })
+        {
+            previous.gpu_material.destroy(device)?;
+        }
+        Ok(())
+    }
+
+    /// Remove a registered material variant and destroy its GPU resources.
+    pub fn remove_material(&mut self, device: &Device, asset_id: u64) -> Result<bool, RhiError> {
+        if let Some(material) = self.materials.remove(&asset_id) {
+            material.gpu_material.destroy(device)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Number of materials available to this renderer (primary + variants).
+    pub fn material_count(&self) -> usize {
+        1 + self.materials.len()
+    }
+
+    /// Install the compute shader used by the optional cluster-build pass.
+    pub fn set_cluster_compute_shader(
+        &mut self,
+        device: &Device,
+        shader: CookedShader,
+    ) -> Result<(), SceneRendererError> {
+        if shader.stage != ShaderStageKind::Compute {
+            return Err(SceneRendererError::ClusterBuild(format!(
+                "expected a compute shader, found {:?}",
+                shader.stage
+            )));
+        }
+        shader.validate()?;
+        ClusterBuildBindings::resolve(&shader.layout, &self.scene_bindings, self.binding_names)?;
+        let push_stages = shader
+            .layout
+            .push_constant_stages(0, FORWARD_CLUSTER_BUILD_PUSH_BYTES);
+        if !push_stages.contains(ShaderStageFlags::COMPUTE) {
+            return Err(SceneRendererError::ClusterBuild(format!(
+                "cluster build shader push constants must cover {} bytes for the compute stage",
+                FORWARD_CLUSTER_BUILD_PUSH_BYTES
+            )));
+        }
+        let compute_binding_layout = self
+            .pipeline_cache
+            .binding_layout(device, shader.layout.to_rhi_binding_layout())?;
+        let compute_pipeline_layout = self.pipeline_cache.pipeline_layout(
+            device,
+            shader.layout.to_rhi_pipeline_layout(compute_binding_layout),
+        )?;
+        let module = self
+            .pipeline_cache
+            .shader_module(device, shader.to_rhi_shader_module_desc()?)?;
+        let pipeline = self.pipeline_cache.compute_pipeline(
+            device,
+            ComputePipelineDesc::new(compute_pipeline_layout, module),
+        )?;
+        self.pass_buffers.ensure_compute_binding_sets(
+            device,
+            compute_binding_layout,
+            &self.scene_bindings,
+        )?;
+        self.cluster_compute = Some(ClusterComputePipeline { pipeline });
+        Ok(())
+    }
+
+    /// Configure the optional compute pass that builds cluster light lists.
+    pub fn set_cluster_build_pass(&mut self, pass: Option<PassId>) {
+        self.cluster_build_pass = pass;
+    }
+
+    /// Install the compute shader used by the optional visibility-cull pass.
+    pub fn set_visibility_cull_shader(
+        &mut self,
+        device: &Device,
+        shader: CookedShader,
+    ) -> Result<(), SceneRendererError> {
+        if shader.stage != ShaderStageKind::Compute {
+            return Err(SceneRendererError::VisibilityCull(format!(
+                "expected a compute shader, found {:?}",
+                shader.stage
+            )));
+        }
+        shader.validate()?;
+        let bindings = VisibilityCullBindings::resolve(
+            &shader.layout,
+            &self.scene_bindings,
+            self.binding_names,
+        )?;
+        let push_stages = shader
+            .layout
+            .push_constant_stages(0, FORWARD_VISIBILITY_CULL_PUSH_BYTES);
+        if !push_stages.contains(ShaderStageFlags::COMPUTE) {
+            return Err(SceneRendererError::VisibilityCull(format!(
+                "visibility cull shader push constants must cover {} bytes for the compute stage",
+                FORWARD_VISIBILITY_CULL_PUSH_BYTES
+            )));
+        }
+        let compute_binding_layout = self
+            .pipeline_cache
+            .binding_layout(device, shader.layout.to_rhi_binding_layout())?;
+        let compute_pipeline_layout = self.pipeline_cache.pipeline_layout(
+            device,
+            shader.layout.to_rhi_pipeline_layout(compute_binding_layout),
+        )?;
+        let module = self
+            .pipeline_cache
+            .shader_module(device, shader.to_rhi_shader_module_desc()?)?;
+        let pipeline = self.pipeline_cache.compute_pipeline(
+            device,
+            ComputePipelineDesc::new(compute_pipeline_layout, module),
+        )?;
+        self.pass_buffers
+            .ensure_cull_binding_sets(device, compute_binding_layout, &bindings)?;
+        self.visibility_cull = Some(VisibilityCullPipeline { pipeline });
+        Ok(())
+    }
+
+    /// Configure the optional compute pass that culls scene instances and
+    /// writes indirect draw arguments.
+    pub fn set_visibility_cull_pass(&mut self, pass: Option<PassId>) {
+        self.visibility_cull_pass = pass;
+    }
+
+    /// Install the vertex shader used by the optional directional shadow map
+    /// depth pass. It consumes the scene-instance storage buffer.
+    pub fn set_shadow_shader(
+        &mut self,
+        device: &Device,
+        shader: CookedShader,
+    ) -> Result<(), SceneRendererError> {
+        if shader.stage != ShaderStageKind::Vertex {
+            return Err(SceneRendererError::DirectionalShadow(format!(
+                "expected a vertex shader, found {:?}",
+                shader.stage
+            )));
+        }
+        shader.validate()?;
+        if shader.layout.bindings.len() != 1 {
+            return Err(SceneRendererError::DirectionalShadow(format!(
+                "shadow shader must bind exactly one scene storage buffer, found {}",
+                shader.layout.bindings.len()
+            )));
+        }
+        let binding = &shader.layout.bindings[0];
+        let scene_binding = self.scene_bindings.scene_instances;
+        if binding.name != self.binding_names.scene_instances
+            || binding.kind != crate::shader::BindingKindArtifact::StorageBuffer
+            || binding.group != scene_binding.group
+            || binding.binding != scene_binding.binding
+            || binding.count != 1
+            || binding.dynamic_offset
+        {
+            return Err(SceneRendererError::DirectionalShadow(format!(
+                "shadow shader binding '{}' must match the graphics sceneInstances slot ({}, {})",
+                binding.name, scene_binding.group, scene_binding.binding
+            )));
+        }
+        let push_stages = shader
+            .layout
+            .push_constant_stages(0, FORWARD_SHADOW_PUSH_BYTES);
+        if !push_stages.contains(ShaderStageFlags::VERTEX) {
+            return Err(SceneRendererError::DirectionalShadow(format!(
+                "shadow shader push constants must cover {} bytes for the vertex stage",
+                FORWARD_SHADOW_PUSH_BYTES
+            )));
+        }
+        let shadow_binding_layout = self
+            .pipeline_cache
+            .binding_layout(device, shader.layout.to_rhi_binding_layout())?;
+        let pipeline_layout = self.pipeline_cache.pipeline_layout(
+            device,
+            shader.layout.to_rhi_pipeline_layout(shadow_binding_layout),
+        )?;
+        let module = self
+            .pipeline_cache
+            .shader_module(device, shader.to_rhi_shader_module_desc()?)?;
+        self.pass_buffers.ensure_shadow_binding_sets(
+            device,
+            shadow_binding_layout,
+            scene_binding,
+        )?;
+        self.shadow_shader = Some(ShadowShaderState {
+            module,
+            pipeline_layout,
+            push_stages,
+        });
+        self.shadow_pipeline = None;
+        Ok(())
+    }
+
+    /// Configure the optional directional shadow depth pass.
+    pub fn set_shadow_pass(&mut self, pass: Option<PassId>) {
+        self.shadow_pass = pass;
+    }
+
+    /// Configure the fullscreen present blit shader. The shader must declare
+    /// exactly one sampled texture (`presentSource`) and one sampler
+    /// (`presentSampler`) at reflected pass-scope bindings.
+    pub fn set_present_blit_shader(
+        &mut self,
+        device: &Device,
+        vertex: CookedShader,
+        fragment: CookedShader,
+    ) -> Result<(), SceneRendererError> {
+        if vertex.stage != ShaderStageKind::Vertex || fragment.stage != ShaderStageKind::Fragment {
+            return Err(SceneRendererError::PresentBlit(
+                "present blit shader pair must contain vertex and fragment stages".to_string(),
+            ));
+        }
+        let merged = ShaderLayoutArtifact::merge(&[&vertex.layout, &fragment.layout])?;
+        if !merged.push_constants.is_empty() {
+            return Err(SceneRendererError::PresentBlit(
+                "present blit shader must not declare push constants".to_string(),
+            ));
+        }
+        if merged.bindings.len() != 2 {
+            return Err(SceneRendererError::PresentBlit(format!(
+                "present blit shader must declare exactly two bindings, found {}",
+                merged.bindings.len()
+            )));
+        }
+        let texture = merged
+            .bindings
+            .iter()
+            .find(|binding| binding.name == PRESENT_BLIT_TEXTURE_BINDING)
+            .ok_or_else(|| {
+                SceneRendererError::PresentBlit(format!(
+                    "present blit shader is missing texture binding '{PRESENT_BLIT_TEXTURE_BINDING}'"
+                ))
+            })?;
+        let sampler = merged
+            .bindings
+            .iter()
+            .find(|binding| binding.name == PRESENT_BLIT_SAMPLER_BINDING)
+            .ok_or_else(|| {
+                SceneRendererError::PresentBlit(format!(
+                    "present blit shader is missing sampler binding '{PRESENT_BLIT_SAMPLER_BINDING}'"
+                ))
+            })?;
+        if texture.kind != BindingKindArtifact::SampledTexture
+            || texture.count != 1
+            || texture.dynamic_offset
+        {
+            return Err(SceneRendererError::PresentBlit(format!(
+                "present blit texture binding '{}' must be a single sampled texture",
+                texture.name
+            )));
+        }
+        if sampler.kind != BindingKindArtifact::Sampler
+            || sampler.count != 1
+            || sampler.dynamic_offset
+        {
+            return Err(SceneRendererError::PresentBlit(format!(
+                "present blit sampler binding '{}' must be a single sampler",
+                sampler.name
+            )));
+        }
+        if let Some(previous) = self.present_blit_shader.take() {
+            previous.destroy(device)?;
+        }
+        self.present_blit_pipeline = None;
+        let binding_layout = self
+            .pipeline_cache
+            .binding_layout(device, merged.to_rhi_binding_layout())?;
+        let pipeline_layout = self
+            .pipeline_cache
+            .pipeline_layout(device, merged.to_rhi_pipeline_layout(binding_layout))?;
+        let vertex_module = self
+            .pipeline_cache
+            .shader_module(device, vertex.to_rhi_shader_module_desc()?)?;
+        let fragment_module = self
+            .pipeline_cache
+            .shader_module(device, fragment.to_rhi_shader_module_desc()?)?;
+        let sampler_handle = device.create_sampler(SamplerDesc::default())?;
+        let mut slots = Vec::with_capacity(PRESENT_BLIT_SLOTS);
+        for _ in 0..PRESENT_BLIT_SLOTS {
+            match device.create_binding_set(binding_layout) {
+                Ok(set) => slots.push(BlitBindingSlot {
+                    set,
+                    bound_view: None,
+                }),
+                Err(error) => {
+                    for slot in slots {
+                        let _ = device.destroy_binding_set(slot.set);
+                    }
+                    let _ = device.destroy_sampler(sampler_handle);
+                    return Err(error.into());
+                }
+            }
+        }
+        self.present_blit_shader = Some(PresentBlitShaderState {
+            vertex_module,
+            fragment_module,
+            pipeline_layout,
+            texture_group: texture.group,
+            texture_binding: texture.binding,
+            sampler_group: sampler.group,
+            sampler_binding: sampler.binding,
+            sampler: sampler_handle,
+            slots,
+        });
+        Ok(())
+    }
+
+    /// Configure the optional present blit pass.
+    pub fn set_present_blit_pass(&mut self, pass: Option<PassId>) {
+        self.present_blit_pass = pass;
+    }
+
+    /// Set the caller-owned scene-color texture sampled by the present blit.
+    /// The renderer creates and owns the sampled view; the texture must stay
+    /// alive until the renderer replaces or releases it.
+    pub fn set_present_blit_target(
+        &mut self,
+        device: &Device,
+        texture: Option<TextureHandle>,
+    ) -> Result<(), RhiError> {
+        let Some(texture) = texture else {
+            return Ok(());
+        };
+        if self.present_blit_texture == Some(texture) && self.present_blit_view.is_some() {
+            return Ok(());
+        }
+        let texture_desc = device.texture_desc(texture)?;
+        if texture_desc.dimension != resonate_rhi::TextureDimension::D2 {
+            return Err(RhiError::InvalidArgument(
+                "present blit target must be a 2D texture".to_string(),
+            ));
+        }
+        if texture_desc.format.is_depth_stencil() {
+            return Err(RhiError::InvalidArgument(
+                "present blit target must be a color texture".to_string(),
+            ));
+        }
+        let new_view = device.create_texture_view(resonate_rhi::TextureViewDesc {
+            texture,
+            view_type: resonate_rhi::TextureViewType::D2,
+            format: None,
+            aspect: resonate_rhi::TextureAspect::Color,
+            base_mip_level: 0,
+            mip_level_count: 1,
+            base_array_layer: 0,
+            array_layer_count: 1,
+        })?;
+        let Some(state) = self.present_blit_shader.as_mut() else {
+            let _ = device.destroy_texture_view(new_view);
+            return Err(RhiError::InvalidArgument(
+                "present blit target requires a blit shader".to_string(),
+            ));
+        };
+        let writes = [
+            BindingSetWrite::new(
+                state.texture_group,
+                state.texture_binding,
+                0,
+                BindingResource::TextureView(new_view),
+            ),
+            BindingSetWrite::new(
+                state.sampler_group,
+                state.sampler_binding,
+                0,
+                BindingResource::Sampler(state.sampler),
+            ),
+        ];
+        for slot in &mut state.slots {
+            if let Err(error) = device.update_binding_set(slot.set, &writes) {
+                let _ = device.destroy_texture_view(new_view);
+                return Err(error);
+            }
+            slot.bound_view = Some(new_view);
+        }
+        let old_view = self.present_blit_view.replace(new_view);
+        self.present_blit_texture = Some(texture);
+        if let Some(old_view) = old_view {
+            device.destroy_texture_view(old_view)?;
+        }
+        Ok(())
+    }
+
+    /// Texture handle of the shadow atlas selected for the current frame.
+    pub fn shadow_map_texture(&self) -> Option<TextureHandle> {
+        self.pass_buffers
+            .shadow_map_texture(self.frame_slot.unwrap_or(0))
+    }
+
+    /// Viewport extent used by the compute scene passes. Must match the
+    /// render area of the consuming graphics passes.
+    pub fn set_scene_viewport(&mut self, viewport: ViewportExtent) {
+        self.scene_viewport = Some(viewport);
+    }
+
+    /// Configure the optional depth-prepass pass from [`crate::pipeline::ForwardPipeline`].
+    pub fn set_depth_prepass_pass(&mut self, pass: Option<PassId>) {
+        self.depth_prepass_pass = pass;
+    }
+
+    pub fn set_frame_packet(&mut self, packet: RenderFramePacket) {
+        let slot = self.pass_buffers.allocate_frame_slot();
+        self.frame_slot = Some(slot);
+        self.packet = Some(packet);
+        self.prepared_frame = None;
+        self.prepared_pass_slot = None;
+        self.prepared_compute = None;
+        self.cull_dispatched = false;
+    }
+
+    pub fn set_tint(&mut self, tint: [f32; 4]) {
+        self.tint = tint;
+    }
+
+    pub fn mesh_count(&self) -> usize {
+        self.meshes.len()
+    }
+
+    pub fn contains_mesh(&self, asset_id: u64) -> bool {
+        self.meshes.contains_key(&asset_id)
+    }
+
+    pub fn texture_count(&self) -> usize {
+        self.textures.len()
+    }
+
+    pub fn sampler_count(&self) -> usize {
+        self.textures.sampler_count()
+    }
+
+    pub fn texture_cache(&self) -> &GpuTextureCache {
+        &self.textures
+    }
+
+    /// Upload (or replace) a raw mesh under a stable asset ID.
+    pub fn upload_mesh(
+        &mut self,
+        device: &Device,
+        asset_id: u64,
+        mesh: &RawMesh,
+    ) -> Result<(), SceneRendererError> {
+        mesh.validate()
+            .map_err(|error| SceneRendererError::Scene(error.to_string()))?;
+        let vertex_count = u32::try_from(mesh.vertex_count())
+            .map_err(|_| SceneRendererError::Scene("mesh has too many vertices".to_string()))?;
+        let index_count = u32::try_from(mesh.index_count())
+            .map_err(|_| SceneRendererError::Scene("mesh has too many indices".to_string()))?;
+        let vertex_bytes = encode_vertices(mesh);
+        let index_bytes = encode_indices(mesh);
+        let vertex_buffer = device.create_buffer(BufferDesc {
+            size: vertex_bytes.len() as u64,
+            usage: BufferUsage::VERTEX,
+            memory: MemoryKind::Upload,
+            initial_state: BufferState::new(PipelineStage::NONE, AccessFlags::NONE),
+        })?;
+        let index_buffer = match device.create_buffer(BufferDesc {
+            size: index_bytes.len() as u64,
+            usage: BufferUsage::INDEX,
+            memory: MemoryKind::Upload,
+            initial_state: BufferState::new(PipelineStage::NONE, AccessFlags::NONE),
+        }) {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                let _ = device.destroy_buffer(vertex_buffer);
+                return Err(error.into());
+            }
+        };
+        let upload = (|| -> Result<(), RhiError> {
+            {
+                let mut mapping = device.map_buffer(vertex_buffer, 0, vertex_bytes.len() as u64)?;
+                mapping.copy_from_slice(&vertex_bytes);
+                mapping.flush()?;
+            }
+            {
+                let mut mapping = device.map_buffer(index_buffer, 0, index_bytes.len() as u64)?;
+                mapping.copy_from_slice(&index_bytes);
+                mapping.flush()?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = upload {
+            let _ = device.destroy_buffer(index_buffer);
+            let _ = device.destroy_buffer(vertex_buffer);
+            return Err(error.into());
+        }
+        let gpu_mesh = GpuMesh {
+            vertex_buffer,
+            index_buffer,
+            vertex_count,
+            index_count,
+        };
+        if let Some(previous) = self.meshes.insert(asset_id, gpu_mesh) {
+            previous.destroy(device)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_mesh(&mut self, device: &Device, asset_id: u64) -> Result<(), RhiError> {
+        if let Some(mesh) = self.meshes.remove(&asset_id) {
+            mesh.destroy(device)?;
+        }
+        Ok(())
+    }
+
+    pub fn pipeline_cache_data(&self, device: &Device) -> Result<Vec<u8>, RhiError> {
+        self.pipeline_cache.pipeline_cache_data(device)
+    }
+
+    fn ensure_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        if self.pipeline.is_some() {
+            self.pipeline = None;
+            self.depth_pipeline = None;
+            self.shadow_pipeline = None;
+            self.present_blit_pipeline = None;
+            self.pipeline_cache.clear_graphics_pipelines(device)?;
+        }
+        let depth_compare_override = self
+            .depth_prepass_pass
+            .is_some()
+            .then_some(CompareOp::GreaterOrEqual);
+        let pipeline = create_material_graphics_pipeline_with_depth_compare(
+            &mut self.pipeline_cache,
+            device,
+            &self.shaders,
+            self.material.definition(),
+            render_pass,
+            vec![raw_vertex_layout()],
+            vec![DynamicState::Viewport, DynamicState::Scissor],
+            depth_compare_override,
+        )
+        .map_err(|error| RhiError::InvalidArgument(error.to_string()))?;
+        self.pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    fn ensure_depth_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.depth_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        if self.depth_pipeline.is_some() {
+            self.pipeline = None;
+            self.depth_pipeline = None;
+            self.shadow_pipeline = None;
+            self.present_blit_pipeline = None;
+            self.pipeline_cache.clear_graphics_pipelines(device)?;
+        }
+        let layout = self.pipeline_cache.pipeline_layout(
+            device,
+            self.shaders
+                .layout
+                .to_rhi_pipeline_layout(self.binding_layout),
+        )?;
+        let vertex_shader = self.pipeline_cache.shader_module(
+            device,
+            self.shaders
+                .vertex
+                .to_rhi_shader_module_desc()
+                .map_err(|error| RhiError::InvalidArgument(error.to_string()))?,
+        )?;
+        let mut desc = GraphicsPipelineDesc::new(layout, vertex_shader, render_pass);
+        desc.vertex_buffers = vec![raw_vertex_layout()];
+        desc.color_targets = Vec::new();
+        desc.rasterization.cull_mode = self.material.definition().render_state.rhi_cull_mode();
+        desc.depth_stencil = Some(DepthStencilState {
+            depth_test: true,
+            depth_write: true,
+            depth_compare: CompareOp::Greater,
+        });
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.depth_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    fn ensure_shadow_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.shadow_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        if self.shadow_shader.is_none() {
+            return Err(RhiError::InvalidArgument(
+                "shadow pass is configured without a shadow shader".into(),
+            ));
+        }
+        if self.shadow_pipeline.is_some() {
+            self.pipeline = None;
+            self.depth_pipeline = None;
+            self.shadow_pipeline = None;
+            self.present_blit_pipeline = None;
+            self.pipeline_cache.clear_graphics_pipelines(device)?;
+        }
+        let state = self
+            .shadow_shader
+            .as_ref()
+            .expect("shadow shader checked above");
+        let mut desc = GraphicsPipelineDesc::new(state.pipeline_layout, state.module, render_pass);
+        desc.vertex_buffers = vec![shadow_vertex_layout()];
+        desc.color_targets = Vec::new();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.depth_stencil = Some(DepthStencilState {
+            depth_test: true,
+            depth_write: true,
+            depth_compare: CompareOp::Greater,
+        });
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.shadow_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    fn record_shadow(&mut self, context: &RenderPassRecordContext<'_>) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        let Some(packet) = self.packet.as_ref() else {
+            return Ok(());
+        };
+        let Some(view) = packet.primary_view() else {
+            return Ok(());
+        };
+        let push_stages = self
+            .shadow_shader
+            .as_ref()
+            .ok_or_else(|| {
+                RhiError::InvalidArgument(
+                    "shadow pass is configured without a shadow shader".into(),
+                )
+            })?
+            .push_stages;
+        let pipeline = self
+            .shadow_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| {
+                RhiError::InvalidArgument("shadow pipeline is not initialized".into())
+            })?;
+        let viewport = self.scene_viewport.ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "shadow pass requires set_scene_viewport before recording".to_string(),
+            )
+        })?;
+        let grid = ClusterGrid::for_viewport(viewport);
+        let prepared = if let Some(prepared) = self.prepared_frame {
+            prepared
+        } else {
+            let indirect_draws = self.cull_dispatched;
+            let frame_slot = self.frame_slot.ok_or_else(|| {
+                RhiError::InvalidArgument("shadow pass requires a frame packet".to_string())
+            })?;
+            let prepared = prepare_frame_slots(
+                &mut self.frame_view,
+                &mut self.pass_buffers,
+                &mut self.prepared_pass_slot,
+                context.device,
+                frame_slot,
+                view,
+                viewport,
+                grid,
+                self.tint,
+                indirect_draws,
+                true,
+            )?;
+            self.prepared_frame = Some(prepared);
+            self.prepared_compute = None;
+            self.cull_dispatched = false;
+            prepared
+        };
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        self.pass_buffers
+            .bind_shadow_slot(context.encoder, prepared.pass_buffers_slot)?;
+        let cascades = build_shadow_cascades(view);
+        if !cascades.enabled {
+            return Ok(());
+        }
+        let map_size = FORWARD_SHADOW_MAP_SIZE;
+        debug_assert_eq!(area.width, FORWARD_SHADOW_ATLAS_WIDTH);
+        for (cascade, matrix) in cascades.matrices.iter().enumerate() {
+            let origin_x = cascade as u32 * map_size;
+            context.encoder.set_viewport(Viewport {
+                x: origin_x as f32,
+                y: 0.0,
+                width: map_size as f32,
+                height: map_size as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            })?;
+            context.encoder.set_scissor(Rect2D {
+                x: origin_x as i32,
+                y: 0,
+                width: map_size,
+                height: map_size,
+            })?;
+            for (item_index, item) in view
+                .items
+                .iter()
+                .enumerate()
+                .take(FORWARD_MAX_SCENE_INSTANCES)
+            {
+                if item.flags & MESH_INSTANCE_CAST_SHADOW == 0 {
+                    continue;
+                }
+                let Some(mesh) = self.meshes.get(&item.mesh_asset_id) else {
+                    continue;
+                };
+                let push = encode_shadow_push(matrix, item_index as u32);
+                context.encoder.push_constants(push_stages, 0, &push)?;
+                context
+                    .encoder
+                    .set_vertex_buffer(0, mesh.vertex_buffer, 0)?;
+                context
+                    .encoder
+                    .set_index_buffer(mesh.index_buffer, 0, IndexFormat::Uint32)?;
+                context.encoder.draw_indexed(mesh.index_count, 1, 0, 0, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_depth_prepass(
+        &mut self,
+        context: &RenderPassRecordContext<'_>,
+    ) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        let Some(packet) = self.packet.as_ref() else {
+            return Ok(());
+        };
+        let Some(view) = packet.primary_view() else {
+            return Ok(());
+        };
+        let pipeline = self
+            .depth_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| {
+                RhiError::InvalidArgument("depth prepass pipeline is not initialized".into())
+            })?;
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        let viewport = ViewportExtent {
+            width: area.width,
+            height: area.height,
+        };
+        let grid = ClusterGrid::for_viewport(viewport);
+        let prepared = if let Some(prepared) = self.prepared_frame {
+            prepared
+        } else {
+            let indirect_draws = self.cull_dispatched;
+            let shadow_enabled = self.shadow_pass.is_some() && self.shadow_shader.is_some();
+            let frame_slot = self.frame_slot.ok_or_else(|| {
+                RhiError::InvalidArgument("scene pass requires a frame packet".to_string())
+            })?;
+            let prepared = prepare_frame_slots(
+                &mut self.frame_view,
+                &mut self.pass_buffers,
+                &mut self.prepared_pass_slot,
+                context.device,
+                frame_slot,
+                view,
+                viewport,
+                grid,
+                self.tint,
+                indirect_draws,
+                shadow_enabled,
+            )?;
+            self.prepared_frame = Some(prepared);
+            self.prepared_compute = None;
+            self.cull_dispatched = false;
+            prepared
+        };
+        bind_frame_slots(
+            &self.frame_view,
+            &self.pass_buffers,
+            context.encoder,
+            prepared,
+        )?;
+        self.gpu_material.bind(context.encoder)?;
+        set_scene_viewport(context.encoder, area)?;
+        let indirect_buffer = prepared.indirect_draws.then(|| {
+            self.pass_buffers
+                .indirect_buffer(prepared.pass_buffers_slot)
+        });
+        let push_stages = self.push_stages;
+        for (item_index, item) in view.items.iter().enumerate() {
+            if item_index >= FORWARD_MAX_SCENE_INSTANCES {
+                break;
+            }
+            let Some(mesh) = self.meshes.get(&item.mesh_asset_id) else {
+                continue;
+            };
+            context.encoder.push_constants(
+                push_stages,
+                0,
+                &encode_instance_index(item_index as u32),
+            )?;
+            context
+                .encoder
+                .set_vertex_buffer(0, mesh.vertex_buffer, 0)?;
+            context
+                .encoder
+                .set_index_buffer(mesh.index_buffer, 0, IndexFormat::Uint32)?;
+            if let Some(indirect_buffer) = indirect_buffer {
+                context.encoder.draw_indexed_indirect(
+                    indirect_buffer,
+                    item_index as u64 * FORWARD_INDIRECT_COMMAND_BYTES as u64,
+                )?;
+            } else {
+                context.encoder.draw_indexed(mesh.index_count, 1, 0, 0, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_scene(&mut self, context: &RenderPassRecordContext<'_>) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        let Some(packet) = self.packet.as_ref() else {
+            return Ok(());
+        };
+        let Some(view) = packet.primary_view() else {
+            return Ok(());
+        };
+        let pipeline = self
+            .pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| RhiError::InvalidArgument("scene pipeline is not initialized".into()))?;
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        let viewport = ViewportExtent {
+            width: area.width,
+            height: area.height,
+        };
+        let grid = ClusterGrid::for_viewport(viewport);
+        let prepared = if let Some(prepared) = self.prepared_frame {
+            prepared
+        } else {
+            let indirect_draws = self.cull_dispatched;
+            let shadow_enabled = self.shadow_pass.is_some() && self.shadow_shader.is_some();
+            let frame_slot = self.frame_slot.ok_or_else(|| {
+                RhiError::InvalidArgument("scene pass requires a frame packet".to_string())
+            })?;
+            let prepared = prepare_frame_slots(
+                &mut self.frame_view,
+                &mut self.pass_buffers,
+                &mut self.prepared_pass_slot,
+                context.device,
+                frame_slot,
+                view,
+                viewport,
+                grid,
+                self.tint,
+                indirect_draws,
+                shadow_enabled,
+            )?;
+            self.prepared_frame = Some(prepared);
+            self.prepared_compute = None;
+            self.cull_dispatched = false;
+            prepared
+        };
+        bind_frame_slots(
+            &self.frame_view,
+            &self.pass_buffers,
+            context.encoder,
+            prepared,
+        )?;
+        self.gpu_material.bind(context.encoder)?;
+        set_scene_viewport(context.encoder, area)?;
+        let indirect_buffer = prepared.indirect_draws.then(|| {
+            self.pass_buffers
+                .indirect_buffer(prepared.pass_buffers_slot)
+        });
+        let push_stages = self.push_stages;
+        let mut current_material: Option<u64> = None;
+        for (item_index, item) in view.items.iter().enumerate() {
+            if item_index >= FORWARD_MAX_SCENE_INSTANCES {
+                break;
+            }
+            let Some(mesh) = self.meshes.get(&item.mesh_asset_id) else {
+                continue;
+            };
+            let desired_material = self
+                .materials
+                .contains_key(&item.material_asset_id)
+                .then_some(item.material_asset_id);
+            if desired_material != current_material {
+                match desired_material.and_then(|id| self.materials.get(&id)) {
+                    Some(material) => material.gpu_material.bind(context.encoder)?,
+                    None => self.gpu_material.bind(context.encoder)?,
+                }
+                current_material = desired_material;
+            }
+            let push_data = encode_instance_index(item_index as u32);
+            context.encoder.push_constants(push_stages, 0, &push_data)?;
+            context
+                .encoder
+                .set_vertex_buffer(0, mesh.vertex_buffer, 0)?;
+            context
+                .encoder
+                .set_index_buffer(mesh.index_buffer, 0, IndexFormat::Uint32)?;
+            if let Some(indirect_buffer) = indirect_buffer {
+                context.encoder.draw_indexed_indirect(
+                    indirect_buffer,
+                    item_index as u64 * FORWARD_INDIRECT_COMMAND_BYTES as u64,
+                )?;
+            } else {
+                context.encoder.draw_indexed(mesh.index_count, 1, 0, 0, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Release all GPU resources owned by the renderer.
+    fn ensure_present_blit_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.present_blit_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        if self.present_blit_pipeline.is_some() {
+            self.pipeline = None;
+            self.depth_pipeline = None;
+            self.shadow_pipeline = None;
+            self.present_blit_pipeline = None;
+            self.pipeline_cache.clear_graphics_pipelines(device)?;
+        }
+        let state = self.present_blit_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "present blit pass is configured without a blit shader".to_string(),
+            )
+        })?;
+        let render_pass_desc = device.render_pass_desc(render_pass)?;
+        let mut desc =
+            GraphicsPipelineDesc::new(state.pipeline_layout, state.vertex_module, render_pass);
+        desc.fragment_shader = Some(state.fragment_module);
+        desc.color_targets = render_pass_desc
+            .color_attachments
+            .iter()
+            .map(|attachment| ColorTargetState::new(attachment.format))
+            .collect();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.present_blit_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    fn record_present_blit(
+        &mut self,
+        context: &RenderPassRecordContext<'_>,
+    ) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        if self.present_blit_view.is_none() {
+            return Err(RhiError::InvalidArgument(
+                "present blit pass requires set_present_blit_target".to_string(),
+            ));
+        }
+        let pipeline = self
+            .present_blit_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| {
+                RhiError::InvalidArgument("present blit pipeline is not initialized".into())
+            })?;
+        let slot_index = self.frame_slot.unwrap_or(0) % PRESENT_BLIT_SLOTS;
+        let state = self.present_blit_shader.as_mut().ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "present blit pass is configured without a blit shader".to_string(),
+            )
+        })?;
+        let texture_group = state.texture_group;
+        let sampler_group = state.sampler_group;
+        let set = state.slots[slot_index].set;
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        context.encoder.bind_binding_set(texture_group, set, &[])?;
+        if sampler_group != texture_group {
+            context.encoder.bind_binding_set(sampler_group, set, &[])?;
+        }
+        set_scene_viewport(context.encoder, area)?;
+        context.encoder.draw(3, 1, 0, 0)
+    }
+
+    pub fn destroy(mut self, device: &Device) -> Result<(), RhiError> {
+        self.pipeline = None;
+        self.depth_pipeline = None;
+        self.shadow_pipeline = None;
+        self.present_blit_pipeline = None;
+        let mut first_error = None;
+        for mesh in self.meshes.values() {
+            record_error(&mut first_error, mesh.destroy(device));
+        }
+        self.meshes.clear();
+        for material in self.materials.into_values() {
+            record_error(&mut first_error, material.gpu_material.destroy(device));
+        }
+        record_error(&mut first_error, self.gpu_material.destroy(device));
+        record_error(&mut first_error, self.frame_view.destroy(device));
+        record_error(&mut first_error, self.pass_buffers.destroy(device));
+        record_error(&mut first_error, self.textures.destroy(device));
+        if let Some(blit) = self.present_blit_shader.take() {
+            record_error(&mut first_error, blit.destroy(device));
+        }
+        if let Some(view) = self.present_blit_view.take() {
+            record_error(&mut first_error, device.destroy_texture_view(view));
+        }
+        record_error(&mut first_error, self.pipeline_cache.destroy(device));
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl PassRecorder for ForwardSceneRenderer {
+    fn release_graphics_pipelines(&mut self, device: &Device) -> Result<(), RhiError> {
+        self.pipeline = None;
+        self.depth_pipeline = None;
+        self.shadow_pipeline = None;
+        self.present_blit_pipeline = None;
+        self.pipeline_cache.clear_graphics_pipelines(device)
+    }
+
+    fn record_compute(&mut self, context: &ComputeRecordContext<'_>) -> Result<(), RhiError> {
+        let is_cull = self.visibility_cull_pass == Some(context.pass);
+        let is_cluster = self.cluster_build_pass == Some(context.pass);
+        if !is_cull && !is_cluster {
+            return Ok(());
+        }
+        if is_cull && self.visibility_cull.is_none() {
+            return Err(RhiError::InvalidArgument(
+                "visibility cull pass is configured without a compute shader".to_string(),
+            ));
+        }
+        if is_cluster && self.cluster_compute.is_none() {
+            return Err(RhiError::InvalidArgument(
+                "cluster build pass is configured without a compute shader".to_string(),
+            ));
+        }
+        let Some(packet) = self.packet.as_ref() else {
+            return Ok(());
+        };
+        let Some(view) = packet.primary_view() else {
+            return Ok(());
+        };
+        let viewport = self.scene_viewport.ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "compute scene pass requires set_scene_viewport before recording".to_string(),
+            )
+        })?;
+        let grid = ClusterGrid::for_viewport(viewport);
+        let prepared = if let Some(prepared) = self.prepared_compute
+            && prepared.frame_number == packet.frame_number
+            && prepared.viewport == viewport
+        {
+            prepared
+        } else {
+            self.prepared_frame = None;
+            self.cull_dispatched = false;
+            self.scratch_index_counts.clear();
+            for item in view.items.iter().take(FORWARD_MAX_SCENE_INSTANCES) {
+                let index_count = self
+                    .meshes
+                    .get(&item.mesh_asset_id)
+                    .map_or(0, |mesh| mesh.index_count);
+                self.scratch_index_counts.push(index_count);
+            }
+            let gpu_cluster_build =
+                self.cluster_compute.is_some() && self.cluster_build_pass.is_some();
+            let shadow_enabled = self.shadow_pass.is_some() && self.shadow_shader.is_some();
+            let frame_slot = self.frame_slot.ok_or_else(|| {
+                RhiError::InvalidArgument("compute scene pass requires a frame packet".to_string())
+            })?;
+            let slot = self.pass_buffers.prepare_compute_slot(
+                context.device,
+                frame_slot,
+                view,
+                viewport,
+                grid,
+                gpu_cluster_build,
+                &self.scratch_index_counts,
+                shadow_enabled,
+            )?;
+            let prepared = PreparedComputeFrame {
+                frame_number: packet.frame_number,
+                slot: slot.slot,
+                viewport,
+                point_light_count: slot.point_light_count,
+                instance_count: slot.instance_count,
+            };
+            self.prepared_compute = Some(prepared);
+            self.prepared_pass_slot = Some((prepared.slot, viewport));
+            prepared
+        };
+        if is_cull {
+            let pipeline = self
+                .visibility_cull
+                .as_ref()
+                .map(|pipeline| pipeline.pipeline)
+                .expect("visibility cull pipeline checked above");
+            let push = encode_visibility_cull_push(&view.view_proj, prepared.instance_count);
+            context.encoder.set_compute_pipeline(pipeline)?;
+            self.pass_buffers
+                .bind_cull_slot(context.encoder, prepared.slot)?;
+            context
+                .encoder
+                .push_constants(ShaderStageFlags::COMPUTE, 0, &push)?;
+            if prepared.instance_count > 0 {
+                context
+                    .encoder
+                    .dispatch(prepared.instance_count.div_ceil(64), 1, 1)?;
+            }
+            self.pass_buffers
+                .barrier_after_cull(context.encoder, prepared.slot)?;
+            self.cull_dispatched = true;
+        }
+        if is_cluster {
+            let pipeline = self
+                .cluster_compute
+                .as_ref()
+                .map(|pipeline| pipeline.pipeline)
+                .expect("cluster compute pipeline checked above");
+            let push = encode_cluster_build_push(
+                &view.view_proj,
+                viewport,
+                grid,
+                prepared.point_light_count,
+            );
+            context.encoder.set_compute_pipeline(pipeline)?;
+            self.pass_buffers
+                .bind_compute_slot(context.encoder, prepared.slot)?;
+            context
+                .encoder
+                .push_constants(ShaderStageFlags::COMPUTE, 0, &push)?;
+            context
+                .encoder
+                .dispatch(grid.cluster_count() as u32, 1, 1)?;
+            self.pass_buffers
+                .barrier_after_compute(context.encoder, prepared.slot)?;
+        }
+        Ok(())
+    }
+
+    fn record_render_pass(
+        &mut self,
+        context: &RenderPassRecordContext<'_>,
+    ) -> Result<(), RhiError> {
+        if Some(context.pass) == self.shadow_pass {
+            self.ensure_shadow_pipeline(context.device, context.render_pass)?;
+            return self.record_shadow(context);
+        }
+        if Some(context.pass) == self.depth_prepass_pass {
+            self.ensure_depth_pipeline(context.device, context.render_pass)?;
+            return self.record_depth_prepass(context);
+        }
+        if Some(context.pass) == self.present_blit_pass {
+            self.ensure_present_blit_pipeline(context.device, context.render_pass)?;
+            return self.record_present_blit(context);
+        }
+        if context.pass != self.forward_pass {
+            return Ok(());
+        }
+        self.ensure_pipeline(context.device, context.render_pass)?;
+        self.record_scene(context)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_frame_slots(
+    frame_view: &mut FrameViewResources,
+    pass_buffers: &mut ScenePassResources,
+    prepared_pass_slot: &mut Option<(usize, ViewportExtent)>,
+    device: &Device,
+    slot_index: usize,
+    view: &crate::extract::RenderView,
+    viewport: ViewportExtent,
+    grid: ClusterGrid,
+    tint: [f32; 4],
+    indirect_draws: bool,
+    shadow_enabled: bool,
+) -> Result<PreparedFrame, RhiError> {
+    let frame_view_slot = frame_view.prepare_next(device, view, grid, viewport, tint)?;
+    let (pass_buffers_slot, used_prepared) = match prepared_pass_slot.take() {
+        Some((slot, prepared_viewport)) if prepared_viewport == viewport => (slot, true),
+        Some((_, prepared_viewport)) => {
+            return Err(RhiError::InvalidArgument(format!(
+                "compute scene pass viewport {}x{} does not match the render area {}x{}",
+                prepared_viewport.width, prepared_viewport.height, viewport.width, viewport.height
+            )));
+        }
+        None => (
+            pass_buffers.prepare_next(device, slot_index, view, viewport, grid, shadow_enabled)?,
+            false,
+        ),
+    };
+    Ok(PreparedFrame {
+        frame_view_slot,
+        pass_buffers_slot,
+        indirect_draws: indirect_draws && used_prepared,
+    })
+}
+
+fn bind_frame_slots(
+    frame_view: &FrameViewResources,
+    pass_buffers: &ScenePassResources,
+    encoder: &RenderPassEncoder<'_>,
+    slots: PreparedFrame,
+) -> Result<(), RhiError> {
+    frame_view.bind_slot(encoder, slots.frame_view_slot)?;
+    pass_buffers.bind_slot(encoder, slots.pass_buffers_slot)
+}
+
+fn shadow_vertex_layout() -> VertexBufferLayout {
+    VertexBufferLayout {
+        stride: RawVertex::BYTES as u32,
+        step_mode: VertexStepMode::Vertex,
+        attributes: vec![VertexAttribute {
+            location: 0,
+            format: VertexFormat::Float32x3,
+            offset: 0,
+        }],
+    }
+}
+
+fn raw_vertex_layout() -> VertexBufferLayout {
+    VertexBufferLayout {
+        stride: RawVertex::BYTES as u32,
+        step_mode: VertexStepMode::Vertex,
+        attributes: vec![
+            VertexAttribute {
+                location: 0,
+                format: VertexFormat::Float32x3,
+                offset: 0,
+            },
+            VertexAttribute {
+                location: 1,
+                format: VertexFormat::Float32x3,
+                offset: 12,
+            },
+            VertexAttribute {
+                location: 2,
+                format: VertexFormat::Float32x2,
+                offset: 24,
+            },
+        ],
+    }
+}
+
+fn set_scene_viewport(encoder: &RenderPassEncoder<'_>, area: Rect2D) -> Result<(), RhiError> {
+    encoder.set_viewport(Viewport {
+        x: area.x as f32,
+        y: area.y as f32,
+        width: area.width as f32,
+        height: area.height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    })?;
+    encoder.set_scissor(area)
+}
+
+fn encode_vertices(mesh: &RawMesh) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(mesh.vertex_count() * RawVertex::BYTES);
+    for vertex in &mesh.vertices {
+        for value in vertex.position {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in vertex.normal {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in vertex.uv {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+fn encode_indices(mesh: &RawMesh) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(mesh.index_count() * 4);
+    for index in &mesh.indices {
+        bytes.extend_from_slice(&index.to_le_bytes());
+    }
+    bytes
+}
+
+fn encode_instance_index(index: u32) -> [u8; FORWARD_SCENE_PUSH_BYTES as usize] {
+    index.to_le_bytes()
+}
+
+fn record_error(slot: &mut Option<RhiError>, result: Result<(), RhiError>) {
+    if slot.is_none() {
+        *slot = result.err();
+    }
+}

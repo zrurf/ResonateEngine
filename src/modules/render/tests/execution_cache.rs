@@ -394,18 +394,39 @@ fn frame_cache_refreshes_external_attachment_objects_without_rebuilding_owned_re
         cache.resources().get(external),
         Some(GpuResource::Texture(target_b))
     );
-    assert!(device.texture_view_desc(view_v1).is_err());
-    assert!(device.framebuffer_desc(framebuffer_v1).is_err());
+    // The previous binding set stays cached instead of being destroyed and
+    // re-created when swapchain images alternate.
+    assert!(device.texture_view_desc(view_v1).is_ok());
+    assert!(device.framebuffer_desc(framebuffer_v1).is_ok());
     assert!(device.render_pass_desc(render_pass_v1).is_ok());
     assert_eq!(cache.render_passes(), &[render_pass_v1]);
     assert_eq!(cache.framebuffers().len(), 1);
     assert_eq!(cache.texture_views().len(), 1);
+    let view_b = cache.texture_views()[0];
+    let framebuffer_b = cache.framebuffers()[0];
+    assert_ne!(view_b, view_v1);
+    assert_ne!(framebuffer_b, framebuffer_v1);
     assert_eq!(
         cache.group_begin_info(0).unwrap().framebuffer,
         cache.framebuffers()[0]
     );
     assert!(device.texture_desc(target_a).is_ok());
     assert!(device.texture_desc(target_b).is_ok());
+
+    // Switching back to the first binding set reuses its cached objects.
+    assert!(
+        cache
+            .update(&device, &graph, &plan, &resolution, &bindings_a)
+            .unwrap()
+    );
+    assert_eq!(cache.generation(), 3);
+    assert_eq!(cache.framebuffers(), &[framebuffer_v1]);
+    assert_eq!(cache.texture_views(), &[view_v1]);
+    assert_eq!(
+        cache.resources().get(external),
+        Some(GpuResource::Texture(target_a))
+    );
+    assert_eq!(cache.render_passes(), &[render_pass_v1]);
 
     let graphics_queue = device.create_queue(QueueKind::Graphics).unwrap();
     let mut recorder = NoopRecorder;
@@ -421,6 +442,10 @@ fn frame_cache_refreshes_external_attachment_objects_without_rebuilding_owned_re
     assert_eq!(commands.submissions().len(), 1);
     commands.destroy(&device).unwrap();
     cache.destroy(&device).unwrap();
+    assert!(device.texture_view_desc(view_v1).is_err());
+    assert!(device.texture_view_desc(view_b).is_err());
+    assert!(device.framebuffer_desc(framebuffer_v1).is_err());
+    assert!(device.framebuffer_desc(framebuffer_b).is_err());
     assert!(device.texture_desc(target_a).is_ok());
     assert!(device.texture_desc(target_b).is_ok());
 }

@@ -9,12 +9,27 @@ use crate::graph::{ExecutionPlan, RenderGraph, ResolutionPlan, ResourceDesc, Res
 use super::executor::{PreparedGroup, prepare_render_pass_groups};
 use super::{GpuResource, RenderExecutionError, RenderResources};
 
+const MAX_CACHED_ATTACHMENT_VARIANTS: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct AttachmentVariantKey(Vec<(ResourceId, GpuResource)>);
+
+#[derive(Debug)]
+struct PreparedVariant {
+    framebuffers: Vec<FramebufferHandle>,
+    texture_views: Vec<TextureViewHandle>,
+    prepared_groups: BTreeMap<u32, PreparedGroup>,
+}
+
 #[derive(Debug)]
 struct CacheContent {
     plan: ExecutionPlan,
     resolution: ResolutionPlan,
     descriptors: BTreeMap<ResourceId, ResourceDesc>,
     external: BTreeMap<ResourceId, GpuResource>,
+    attachment_resources: BTreeSet<ResourceId>,
+    current_key: AttachmentVariantKey,
+    variants: BTreeMap<AttachmentVariantKey, PreparedVariant>,
     resources: RenderResources,
     render_passes: Vec<RenderPassHandle>,
     framebuffers: Vec<FramebufferHandle>,
@@ -49,17 +64,32 @@ impl RetiredObjects {
 
 impl CacheContent {
     fn retire(self, resources: bool) -> RetiredObjects {
+        let CacheContent {
+            mut framebuffers,
+            mut texture_views,
+            variants,
+            render_passes,
+            resources: owned_resources,
+            ..
+        } = self;
+        for (_, variant) in variants {
+            framebuffers.extend(variant.framebuffers);
+            texture_views.extend(variant.texture_views);
+        }
         RetiredObjects {
-            framebuffers: self.framebuffers,
-            render_passes: self.render_passes,
-            texture_views: self.texture_views,
-            resources: resources.then_some(self.resources),
+            framebuffers,
+            render_passes,
+            texture_views,
+            resources: resources.then_some(owned_resources),
         }
     }
 }
 
 /// Reusable GPU resources, texture views, render passes, and framebuffers for
-/// one compiled plan, resolution, and external-binding set.
+/// one compiled plan and resolution. Render-pass objects are additionally
+/// cached per set of external attachment bindings so alternating swapchain
+/// images or triple-buffered external targets do not rebuild framebuffers every
+/// frame.
 #[derive(Debug)]
 pub struct RenderFrameCache {
     content: Option<CacheContent>,
@@ -87,7 +117,7 @@ impl RenderFrameCache {
     }
 
     /// Rebuild cached objects when the plan, resolution, resource contracts,
-    /// or external bindings changed. Returns whether a rebuild occurred. A
+    /// or external bindings changed. Returns whether cached state changed. A
     /// failed rebuild leaves the previous cache state untouched.
     pub fn update(
         &mut self,
@@ -97,111 +127,139 @@ impl RenderFrameCache {
         resolution: &ResolutionPlan,
         external: &BTreeMap<ResourceId, GpuResource>,
     ) -> Result<bool, RenderExecutionError> {
+        if self.destroyed {
+            return Ok(false);
+        }
         let Some(content) = self.content.as_ref() else {
             return Ok(false);
         };
-        if !self.destroyed {
-            let descriptors = collect_descriptors(graph, plan)?;
-            if content.plan == *plan
-                && content.resolution == *resolution
-                && content.descriptors == descriptors
-            {
-                if content.external == *external {
-                    return Ok(false);
+        let descriptors = collect_descriptors(graph, plan)?;
+        if content.plan != *plan
+            || content.resolution != *resolution
+            || content.descriptors != descriptors
+        {
+            let next = build_content(device, graph, plan, resolution, external)?;
+            if let Some(previous) = self.content.replace(next) {
+                let retired = previous.retire(true);
+                if self.defer_retirement {
+                    self.retired.push(retired);
+                } else {
+                    retired.destroy(device);
                 }
-                let attachment_resources: BTreeSet<ResourceId> = plan
-                    .render_pass_group_lowerings()
-                    .iter()
-                    .flat_map(|lowering| {
-                        lowering
-                            .attachments
-                            .iter()
-                            .map(|attachment| attachment.resource)
-                    })
-                    .collect();
-                let changed: Vec<ResourceId> = external
-                    .iter()
-                    .filter(|(resource, binding)| content.external.get(resource) != Some(*binding))
-                    .map(|(resource, _)| *resource)
-                    .collect();
-                let changed_attachments = changed
-                    .iter()
-                    .any(|resource| attachment_resources.contains(resource))
-                    || content.external.keys().any(|resource| {
-                        !external.contains_key(resource) && attachment_resources.contains(resource)
-                    });
-                let content = self
-                    .content
-                    .as_mut()
-                    .expect("content presence checked above");
-                let previous_external = content.external.clone();
-                content
-                    .resources
-                    .update_external_bindings(device, graph, plan, resolution, external)?;
-                if !changed_attachments {
-                    content.external = external.clone();
-                    self.generation = self.generation.saturating_add(1);
-                    return Ok(true);
-                }
-                let reusable_render_passes = content.render_passes.clone();
-                match prepare_render_pass_groups(
-                    device,
-                    graph,
-                    plan,
-                    &content.resources,
-                    Some(&reusable_render_passes),
-                ) {
-                    Ok(prepared_groups) => {
-                        let old_framebuffers = std::mem::replace(
+            }
+            self.generation = self.generation.saturating_add(1);
+            return Ok(true);
+        }
+        if content.external == *external {
+            return Ok(false);
+        }
+        let new_key = attachment_variant_key(external, &content.attachment_resources);
+        let previous_external = content.external.clone();
+        let mut evicted: Vec<RetiredObjects> = Vec::new();
+        {
+            let content = self
+                .content
+                .as_mut()
+                .expect("content presence checked above");
+            content
+                .resources
+                .update_external_bindings(device, graph, plan, resolution, external)?;
+            if new_key != content.current_key {
+                if let Some(next_variant) = content.variants.remove(&new_key) {
+                    let old_key = std::mem::replace(&mut content.current_key, new_key);
+                    let old_variant = PreparedVariant {
+                        framebuffers: std::mem::replace(
                             &mut content.framebuffers,
-                            prepared_groups.framebuffers,
-                        );
-                        let old_render_passes = std::mem::replace(
-                            &mut content.render_passes,
-                            prepared_groups.render_passes,
-                        );
-                        let old_views = std::mem::replace(
+                            next_variant.framebuffers,
+                        ),
+                        texture_views: std::mem::replace(
                             &mut content.texture_views,
-                            prepared_groups.texture_views,
-                        );
-                        let obsolete_render_passes = old_render_passes
-                            .into_iter()
-                            .filter(|render_pass| !content.render_passes.contains(render_pass))
-                            .collect();
-                        content.prepared_groups = prepared_groups.groups;
-                        content.external = external.clone();
-                        let retired = RetiredObjects {
-                            framebuffers: old_framebuffers,
-                            render_passes: obsolete_render_passes,
-                            texture_views: old_views,
-                            resources: None,
-                        };
-                        if self.defer_retirement {
-                            self.retired.push(retired);
-                        } else {
-                            retired.destroy(device);
+                            next_variant.texture_views,
+                        ),
+                        prepared_groups: std::mem::replace(
+                            &mut content.prepared_groups,
+                            next_variant.prepared_groups,
+                        ),
+                    };
+                    content.variants.insert(old_key, old_variant);
+                } else {
+                    let reusable_render_passes = content.render_passes.clone();
+                    match prepare_render_pass_groups(
+                        device,
+                        graph,
+                        plan,
+                        &content.resources,
+                        Some(&reusable_render_passes),
+                    ) {
+                        Ok(prepared_groups) => {
+                            let old_framebuffers = std::mem::replace(
+                                &mut content.framebuffers,
+                                prepared_groups.framebuffers,
+                            );
+                            let old_render_passes = std::mem::replace(
+                                &mut content.render_passes,
+                                prepared_groups.render_passes,
+                            );
+                            let old_views = std::mem::replace(
+                                &mut content.texture_views,
+                                prepared_groups.texture_views,
+                            );
+                            let obsolete_render_passes: Vec<RenderPassHandle> = old_render_passes
+                                .into_iter()
+                                .filter(|render_pass| !content.render_passes.contains(render_pass))
+                                .collect();
+                            let old_prepared_groups = std::mem::replace(
+                                &mut content.prepared_groups,
+                                prepared_groups.groups,
+                            );
+                            let old_key = std::mem::replace(&mut content.current_key, new_key);
+                            content.variants.insert(
+                                old_key,
+                                PreparedVariant {
+                                    framebuffers: old_framebuffers,
+                                    texture_views: old_views,
+                                    prepared_groups: old_prepared_groups,
+                                },
+                            );
+                            if !obsolete_render_passes.is_empty() {
+                                evicted.push(RetiredObjects {
+                                    framebuffers: Vec::new(),
+                                    render_passes: obsolete_render_passes,
+                                    texture_views: Vec::new(),
+                                    resources: None,
+                                });
+                            }
+                            while content.variants.len() > MAX_CACHED_ATTACHMENT_VARIANTS {
+                                let Some(first_key) = content.variants.keys().next().cloned()
+                                else {
+                                    break;
+                                };
+                                if let Some(variant) = content.variants.remove(&first_key) {
+                                    evicted.push(RetiredObjects {
+                                        framebuffers: variant.framebuffers,
+                                        render_passes: Vec::new(),
+                                        texture_views: variant.texture_views,
+                                        resources: None,
+                                    });
+                                }
+                            }
                         }
-                        self.generation = self.generation.saturating_add(1);
-                        return Ok(true);
-                    }
-                    Err(error) => {
-                        let _ = content.resources.update_external_bindings(
-                            device,
-                            graph,
-                            plan,
-                            resolution,
-                            &previous_external,
-                        );
-                        return Err(error);
+                        Err(error) => {
+                            let _ = content.resources.update_external_bindings(
+                                device,
+                                graph,
+                                plan,
+                                resolution,
+                                &previous_external,
+                            );
+                            return Err(error);
+                        }
                     }
                 }
             }
-        } else {
-            return Ok(false);
+            content.external = external.clone();
         }
-        let next = build_content(device, graph, plan, resolution, external)?;
-        if let Some(previous) = self.content.replace(next) {
-            let retired = previous.retire(true);
+        for retired in evicted {
             if self.defer_retirement {
                 self.retired.push(retired);
             } else {
@@ -269,10 +327,15 @@ impl RenderFrameCache {
         let Some(content) = self.content.as_mut() else {
             return Ok(());
         };
-        let framebuffers = std::mem::take(&mut content.framebuffers);
+        let mut framebuffers = std::mem::take(&mut content.framebuffers);
         let render_passes = std::mem::take(&mut content.render_passes);
-        let texture_views = std::mem::take(&mut content.texture_views);
+        let mut texture_views = std::mem::take(&mut content.texture_views);
         content.prepared_groups.clear();
+        content.current_key = AttachmentVariantKey(Vec::new());
+        for (_, variant) in std::mem::take(&mut content.variants) {
+            framebuffers.extend(variant.framebuffers);
+            texture_views.extend(variant.texture_views);
+        }
         for &framebuffer in framebuffers.iter().rev() {
             let _ = device.destroy_framebuffer(framebuffer);
         }
@@ -326,6 +389,20 @@ impl RenderFrameCache {
     }
 }
 
+fn attachment_variant_key(
+    external: &BTreeMap<ResourceId, GpuResource>,
+    attachment_resources: &BTreeSet<ResourceId>,
+) -> AttachmentVariantKey {
+    let mut entries = Vec::new();
+    for &resource in attachment_resources {
+        if let Some(binding) = external.get(&resource) {
+            entries.push((resource, *binding));
+        }
+    }
+    entries.sort();
+    AttachmentVariantKey(entries)
+}
+
 fn build_content(
     device: &Device,
     graph: &RenderGraph,
@@ -334,6 +411,17 @@ fn build_content(
     external: &BTreeMap<ResourceId, GpuResource>,
 ) -> Result<CacheContent, RenderExecutionError> {
     let descriptors = collect_descriptors(graph, plan)?;
+    let attachment_resources: BTreeSet<ResourceId> = plan
+        .render_pass_group_lowerings()
+        .iter()
+        .flat_map(|lowering| {
+            lowering
+                .attachments
+                .iter()
+                .map(|attachment| attachment.resource)
+        })
+        .collect();
+    let current_key = attachment_variant_key(external, &attachment_resources);
     let mut resources = RenderResources::create(graph, plan, resolution, device, external)?;
     let prepared = match prepare_render_pass_groups(device, graph, plan, &resources, None) {
         Ok(prepared) => prepared,
@@ -347,6 +435,9 @@ fn build_content(
         resolution: resolution.clone(),
         descriptors,
         external: external.clone(),
+        attachment_resources,
+        current_key,
+        variants: BTreeMap::new(),
         resources,
         render_passes: prepared.render_passes,
         framebuffers: prepared.framebuffers,

@@ -1,0 +1,413 @@
+use std::collections::BTreeMap;
+
+use resonate_render::execution::{GpuResource, RenderExecutor, RenderQueues, texture_state_for};
+use resonate_render::graph::{PassKind, ResourceSize, ViewportExtent};
+use resonate_render::pipeline::{
+    ForwardPath, ForwardPipeline, ForwardPipelineConfig, ForwardQuality,
+};
+use resonate_rhi::{
+    DeviceCaps, DeviceDesc, Instance, MemoryKind, QueueKind, TextureDesc, TextureDimension,
+    TextureFormat, TextureUsage,
+};
+
+#[test]
+fn forward_quality_selects_low_single_pass_fallback() {
+    assert_eq!(ForwardQuality::Low.path(), ForwardPath::SinglePass);
+    assert_eq!(ForwardQuality::Main.path(), ForwardPath::DepthPrepass);
+    assert_eq!(ForwardQuality::High.path(), ForwardPath::DepthPrepass);
+    let caps = DeviceCaps::null();
+    assert_eq!(
+        ForwardPipelineConfig::preferred_depth_format(&caps),
+        Some(TextureFormat::D32Float)
+    );
+}
+
+#[test]
+fn forward_pipeline_builds_compiles_and_resolves_both_paths() {
+    for (path, expected_passes, expected_prepass) in [
+        (ForwardPath::SinglePass, 2, false),
+        (ForwardPath::DepthPrepass, 3, true),
+    ] {
+        let config =
+            ForwardPipelineConfig::new(TextureFormat::Bgra8UnormSrgb, TextureFormat::D32Float)
+                .with_path(path);
+        let pipeline = ForwardPipeline::build(config).unwrap();
+        assert_eq!(pipeline.path(), path);
+        assert_eq!(pipeline.depth_prepass_pass().is_some(), expected_prepass);
+        let graph = pipeline.graph();
+        assert_eq!(graph.pass_count(), expected_passes);
+        let forward = graph.pass(pipeline.forward_pass()).unwrap();
+        assert_eq!(forward.name, "forward.color");
+        assert_eq!(forward.kind, PassKind::Graphics);
+        assert!(forward.writes.contains(&pipeline.present_resource()));
+        assert!(forward.writes.contains(&pipeline.depth_resource()));
+        if let Some(prepass) = pipeline.depth_prepass_pass() {
+            let pass = graph.pass(prepass).unwrap();
+            assert_eq!(pass.name, "forward.depth-prepass");
+            assert_eq!(pass.writes, vec![pipeline.depth_resource()]);
+            assert!(pass.reads.is_empty());
+        }
+
+        let viewport = ViewportExtent {
+            width: 128,
+            height: 72,
+        };
+        let caps = DeviceCaps::null();
+        let (plan, resolution) = pipeline.compile(viewport, &caps).unwrap();
+        assert_eq!(
+            resolution.resource_format(pipeline.present_resource()),
+            Some(TextureFormat::Bgra8UnormSrgb)
+        );
+        assert_eq!(
+            resolution.resource_format(pipeline.depth_resource()),
+            Some(TextureFormat::D32Float)
+        );
+        match resolution.resource_size(pipeline.depth_resource()) {
+            Some(ResourceSize::TextureExtent(extent)) => {
+                assert_eq!(extent.width, 128);
+                assert_eq!(extent.height, 72);
+                assert_eq!(extent.depth, 1);
+            }
+            other => panic!("unexpected depth resource size: {other:?}"),
+        }
+        // Plan includes all passes and resource formats were validated.
+        assert_eq!(plan.passes().len(), expected_passes);
+        if expected_prepass {
+            let order: Vec<_> = plan
+                .passes()
+                .iter()
+                .map(|id| graph.pass(*id).unwrap().name.as_str())
+                .collect();
+            let prepass = order
+                .iter()
+                .position(|name| *name == "forward.depth-prepass")
+                .unwrap();
+            let color = order
+                .iter()
+                .position(|name| *name == "forward.color")
+                .unwrap();
+            assert!(
+                prepass < color,
+                "depth prepass must run before forward color"
+            );
+        }
+    }
+}
+
+#[test]
+fn forward_pipeline_executes_on_null_backend_for_both_paths() {
+    let instance = Instance::new(Default::default()).unwrap();
+    let device = instance
+        .create_device(
+            0,
+            DeviceDesc {
+                enable_validation: true,
+            },
+        )
+        .unwrap();
+    let queue = device.create_queue(QueueKind::Graphics).unwrap();
+    for path in [ForwardPath::SinglePass, ForwardPath::DepthPrepass] {
+        let color_format = TextureFormat::Bgra8Unorm;
+        let pipeline = ForwardPipeline::build(
+            ForwardPipelineConfig::new(color_format, TextureFormat::D32Float).with_path(path),
+        )
+        .unwrap();
+        let viewport = ViewportExtent {
+            width: 64,
+            height: 64,
+        };
+        let (plan, resolution) = pipeline.compile(viewport, &device.caps()).unwrap();
+        let present = device
+            .create_texture(TextureDesc {
+                dimension: TextureDimension::D2,
+                width: 64,
+                height: 64,
+                depth_or_layers: 1,
+                mip_levels: 1,
+                sample_count: 1,
+                format: color_format,
+                usage: TextureUsage::COLOR_ATTACHMENT,
+                memory: MemoryKind::DeviceLocal,
+                initial_state: texture_state_for(resonate_render::graph::ResourceState::Present),
+            })
+            .unwrap();
+        let mut external = BTreeMap::new();
+        external.insert(pipeline.present_resource(), GpuResource::Texture(present));
+        let mut recorder = NoopRecorder;
+        let frame = RenderExecutor::execute(
+            &device,
+            RenderQueues::new(queue),
+            pipeline.graph(),
+            &plan,
+            &resolution,
+            &external,
+            &mut recorder,
+        )
+        .unwrap();
+        assert!(frame.resources().is_external(pipeline.present_resource()));
+        assert_eq!(
+            frame.resources().get(pipeline.present_resource()),
+            Some(GpuResource::Texture(present))
+        );
+        frame.destroy(&device).unwrap();
+        device.destroy_texture(present).unwrap();
+    }
+    device.destroy_queue(queue).unwrap();
+}
+
+struct NoopRecorder;
+
+impl resonate_render::execution::PassRecorder for NoopRecorder {}
+
+#[test]
+fn forward_pipeline_cluster_build_compute_runs_before_graphics() {
+    for path in [ForwardPath::SinglePass, ForwardPath::DepthPrepass] {
+        let config = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+            .with_path(path)
+            .with_cluster_build_compute(true);
+        let pipeline = ForwardPipeline::build(config).unwrap();
+        let cluster_pass = pipeline
+            .cluster_build_pass()
+            .expect("cluster build compute pass must exist");
+        let graph = pipeline.graph();
+        assert_eq!(
+            graph.pass_count(),
+            if path == ForwardPath::SinglePass {
+                3
+            } else {
+                4
+            }
+        );
+        let pass = graph.pass(cluster_pass).unwrap();
+        assert_eq!(pass.name, "forward.cluster-build");
+        assert_eq!(pass.kind, PassKind::Compute);
+        let viewport = ViewportExtent {
+            width: 128,
+            height: 72,
+        };
+        let (plan, _) = pipeline.compile(viewport, &DeviceCaps::null()).unwrap();
+        let order: Vec<_> = plan
+            .passes()
+            .iter()
+            .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+            .collect();
+        assert_eq!(order.first(), Some(&"forward.cluster-build"));
+        let forward = order
+            .iter()
+            .position(|name| *name == "forward.color")
+            .unwrap();
+        assert!(order.len() > forward);
+    }
+}
+
+#[test]
+fn forward_pipeline_visibility_cull_runs_before_cluster_and_graphics() {
+    for path in [ForwardPath::SinglePass, ForwardPath::DepthPrepass] {
+        let base = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+            .with_path(path)
+            .with_cluster_build_compute(true)
+            .with_visibility_cull(true);
+        let pipeline = ForwardPipeline::build(base).unwrap();
+        let cull_pass = pipeline
+            .visibility_cull_pass()
+            .expect("visibility cull compute pass must exist");
+        assert!(pipeline.cluster_build_pass().is_some());
+        let graph = pipeline.graph();
+        let cull = graph.pass(cull_pass).unwrap();
+        assert_eq!(cull.name, "forward.visibility-cull");
+        assert_eq!(cull.kind, PassKind::Compute);
+        let (plan, _) = pipeline
+            .compile(
+                ViewportExtent {
+                    width: 128,
+                    height: 72,
+                },
+                &DeviceCaps::null(),
+            )
+            .unwrap();
+        let order: Vec<_> = plan
+            .passes()
+            .iter()
+            .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+            .collect();
+        let cull_pos = order
+            .iter()
+            .position(|name| *name == "forward.visibility-cull")
+            .unwrap();
+        let cluster_pos = order
+            .iter()
+            .position(|name| *name == "forward.cluster-build")
+            .unwrap();
+        let forward_pos = order
+            .iter()
+            .position(|name| *name == "forward.color")
+            .unwrap();
+        assert!(cull_pos < cluster_pos);
+        assert!(cluster_pos < forward_pos);
+        assert_eq!(graph.pass(cull_pass).unwrap().kind, PassKind::Compute);
+
+        let cull_only = ForwardPipeline::build(
+            ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+                .with_path(path)
+                .with_visibility_cull(true),
+        )
+        .unwrap();
+        assert_eq!(
+            cull_only.graph().pass_count(),
+            if path == ForwardPath::SinglePass {
+                3
+            } else {
+                4
+            }
+        );
+        let (cull_plan, _) = cull_only
+            .compile(
+                ViewportExtent {
+                    width: 128,
+                    height: 72,
+                },
+                &DeviceCaps::null(),
+            )
+            .unwrap();
+        let first = cull_plan
+            .passes()
+            .first()
+            .map(|pass| cull_only.graph().pass(*pass).unwrap().name.as_str());
+        assert_eq!(first, Some("forward.visibility-cull"));
+    }
+}
+
+#[test]
+fn forward_pipeline_shadow_pass_writes_external_atlas_before_graphics() {
+    for path in [ForwardPath::SinglePass, ForwardPath::DepthPrepass] {
+        let config = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+            .with_path(path)
+            .with_directional_shadow(true);
+        let pipeline = ForwardPipeline::build(config).unwrap();
+        let shadow_pass = pipeline
+            .shadow_pass()
+            .expect("directional shadow pass must exist");
+        let shadow_map = pipeline
+            .shadow_map_resource()
+            .expect("external shadow map resource must exist");
+        let graph = pipeline.graph();
+        let pass = graph.pass(shadow_pass).unwrap();
+        assert_eq!(pass.name, "forward.shadow");
+        assert_eq!(pass.kind, PassKind::Graphics);
+        assert!(pass.writes.contains(&shadow_map));
+        let forward = graph.pass(pipeline.forward_pass()).unwrap();
+        assert!(forward.reads.contains(&shadow_map));
+        let viewport = ViewportExtent {
+            width: 128,
+            height: 72,
+        };
+        let (plan, resolution) = pipeline.compile(viewport, &DeviceCaps::null()).unwrap();
+        let order: Vec<_> = plan
+            .passes()
+            .iter()
+            .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+            .collect();
+        let shadow = order
+            .iter()
+            .position(|name| *name == "forward.shadow")
+            .unwrap();
+        let color = order
+            .iter()
+            .position(|name| *name == "forward.color")
+            .unwrap();
+        assert!(shadow < color, "shadow pass must run before forward color");
+        assert_eq!(
+            resolution.resource_format(shadow_map),
+            Some(TextureFormat::D32Float)
+        );
+        match resolution.resource_size(shadow_map) {
+            Some(ResourceSize::TextureExtent(extent)) => {
+                assert_eq!(
+                    extent.width,
+                    resonate_render::pipeline::FORWARD_SHADOW_ATLAS_WIDTH
+                );
+                assert_eq!(
+                    extent.height,
+                    resonate_render::pipeline::FORWARD_SHADOW_MAP_SIZE
+                );
+            }
+            other => panic!("unexpected shadow resource size: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn forward_pipeline_present_blit_upsamples_scene_color_into_present_target() {
+    for path in [ForwardPath::SinglePass, ForwardPath::DepthPrepass] {
+        let config = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+            .with_path(path)
+            .with_present_blit(true);
+        let pipeline = ForwardPipeline::build(config).unwrap();
+        let scene_color = pipeline
+            .scene_color_resource()
+            .expect("present blit must allocate an internal scene-color resource");
+        let blit_pass = pipeline
+            .present_blit_pass()
+            .expect("present blit pass must exist");
+        let graph = pipeline.graph();
+        let forward = graph.pass(pipeline.forward_pass()).unwrap();
+        assert!(forward.writes.contains(&scene_color));
+        assert!(!forward.writes.contains(&pipeline.present_resource()));
+        let blit = graph.pass(blit_pass).unwrap();
+        assert_eq!(blit.name, "forward.present-blit");
+        assert_eq!(blit.kind, PassKind::Graphics);
+        assert!(blit.reads.contains(&scene_color));
+        assert!(blit.writes.contains(&pipeline.present_resource()));
+
+        let viewport = ViewportExtent {
+            width: 32,
+            height: 18,
+        };
+        let (plan, resolution) = pipeline.compile(viewport, &DeviceCaps::null()).unwrap();
+        assert_eq!(
+            resolution.resource_size(pipeline.present_resource()),
+            Some(ResourceSize::Unspecified)
+        );
+        match resolution.resource_size(scene_color) {
+            Some(ResourceSize::TextureExtent(extent)) => {
+                assert_eq!((extent.width, extent.height), (32, 18));
+            }
+            other => panic!("unexpected scene-color resource size: {other:?}"),
+        }
+        let order: Vec<_> = plan
+            .passes()
+            .iter()
+            .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+            .collect();
+        let color = order
+            .iter()
+            .position(|name| *name == "forward.color")
+            .unwrap();
+        let blit = order
+            .iter()
+            .position(|name| *name == "forward.present-blit")
+            .unwrap();
+        let present = order
+            .iter()
+            .position(|name| *name == "forward.present-transition")
+            .unwrap();
+        assert!(color < blit && blit < present);
+    }
+}
+
+#[test]
+fn forward_pipeline_rejects_invalid_format_contracts() {
+    let bad_color = ForwardPipelineConfig::new(TextureFormat::D32Float, TextureFormat::D32Float);
+    assert!(ForwardPipeline::build(bad_color).is_err());
+    let bad_depth =
+        ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm);
+    assert!(ForwardPipeline::build(bad_depth).is_err());
+    assert!(
+        ForwardPipeline::build(ForwardPipelineConfig::for_quality(
+            TextureFormat::Bgra8Unorm,
+            TextureFormat::D32Float,
+            ForwardQuality::Low,
+        ))
+        .is_ok()
+    );
+}

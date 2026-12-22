@@ -1,12 +1,15 @@
 //! Task runtime, worker pool, scheduling, and parallel loops
 //!
 //! Workers use per-priority global FIFO queues and per-worker local LIFO lanes.
-//! Selection walks priorities from highest to lowest and compares global and
-//! local queues at the same priority before moving on, so a low-priority global
-//! task cannot starve a high-priority local task or continuation. `Latent`
-//! tasks are bounded by a concurrency quota.
+//! Ungrouped global tasks use a lock-free `crossbeam::deque::Injector`; grouped
+//! global tasks and local lanes remain scanable mutex queues so `AssistPolicy`
+//! can filter by task group. Selection walks priorities from highest to lowest
+//! and compares global and local queues at the same priority before moving on,
+//! so a low-priority global task cannot starve a high-priority local task or
+//! continuation. `Latent` tasks are bounded by a concurrency quota.
 
 use core::fmt;
+use crossbeam::deque::{Injector, Steal};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::any::Any;
 use std::cell::Cell;
@@ -21,7 +24,7 @@ use thiserror::Error;
 
 use crate::builder::{JobBuilder, TaskContext};
 use crate::config::TaskRuntimeConfig;
-use crate::counter::{CompletionToken, Counter};
+use crate::counter::Counter;
 use crate::group::TaskGroup;
 use crate::priority::{Priority, PrioritySet};
 
@@ -30,13 +33,13 @@ thread_local! {
 }
 
 /// Boxed task body.
-pub(crate) type TaskClosure = Box<dyn FnOnce(TaskContext) + Send + 'static>;
+pub(crate) type TaskClosure = Box<dyn for<'a> FnOnce(TaskContext<'a>) + Send + 'static>;
 
 pub(crate) struct TaskNode {
     pub(crate) name: &'static str,
     pub(crate) priority: Priority,
     pub(crate) group: Option<TaskGroup>,
-    pub(crate) closure: Mutex<Option<TaskClosure>>,
+    pub(crate) closure: Option<TaskClosure>,
     pub(crate) accumulate: Counter,
 }
 
@@ -52,19 +55,25 @@ impl TaskNode {
             name,
             priority,
             group,
-            closure: Mutex::new(Some(closure)),
+            closure: Some(closure),
             accumulate,
         }
     }
 }
 
+#[repr(align(64))]
 #[derive(Debug, Default)]
-struct Stats {
+struct StatShard {
     spawned: AtomicU64,
     finished: AtomicU64,
     panicked: AtomicU64,
     cancelled: AtomicU64,
     steals: AtomicU64,
+}
+
+#[derive(Debug)]
+struct Stats {
+    shards: Box<[StatShard]>,
 }
 
 /// Snapshot of runtime statistics.
@@ -78,19 +87,35 @@ pub struct TaskRuntimeStats {
 }
 
 impl Stats {
-    fn snapshot(&self) -> TaskRuntimeStats {
-        TaskRuntimeStats {
-            spawned: self.spawned.load(Ordering::Relaxed),
-            finished: self.finished.load(Ordering::Relaxed),
-            panicked: self.panicked.load(Ordering::Relaxed),
-            cancelled: self.cancelled.load(Ordering::Relaxed),
-            steals: self.steals.load(Ordering::Relaxed),
+    fn new(worker_count: usize) -> Self {
+        Self {
+            shards: (0..=worker_count).map(|_| StatShard::default()).collect(),
         }
+    }
+
+    fn shard(&self, index: usize) -> &StatShard {
+        &self.shards[index.min(self.shards.len() - 1)]
+    }
+
+    fn assist_shard(&self) -> usize {
+        self.shards.len() - 1
+    }
+
+    fn snapshot(&self) -> TaskRuntimeStats {
+        let mut snapshot = TaskRuntimeStats::default();
+        for shard in &self.shards {
+            snapshot.spawned += shard.spawned.load(Ordering::Relaxed);
+            snapshot.finished += shard.finished.load(Ordering::Relaxed);
+            snapshot.panicked += shard.panicked.load(Ordering::Relaxed);
+            snapshot.cancelled += shard.cancelled.load(Ordering::Relaxed);
+            snapshot.steals += shard.steals.load(Ordering::Relaxed);
+        }
+        snapshot
     }
 }
 
 struct WorkerQueues {
-    lanes: [Mutex<VecDeque<Arc<TaskNode>>>; 4],
+    lanes: [Mutex<VecDeque<Box<TaskNode>>>; 4],
 }
 
 impl WorkerQueues {
@@ -103,40 +128,51 @@ impl WorkerQueues {
 
 pub(crate) struct RuntimeInner {
     config: TaskRuntimeConfig,
-    global: [Mutex<VecDeque<Arc<TaskNode>>>; 4],
+    global_ungrouped: [Injector<Box<TaskNode>>; 4],
+    global_grouped: [Mutex<VecDeque<Box<TaskNode>>>; 4],
+    global_grouped_count: [AtomicUsize; 4],
     local: Vec<WorkerQueues>,
     ready_count: AtomicUsize,
     running_latent: AtomicUsize,
     shutdown: AtomicBool,
     sleep_mutex: Mutex<()>,
-    sleep_cv: Condvar,
+    worker_cv: Condvar,
+    assist_cv: Condvar,
+    worker_sleepers: AtomicUsize,
+    assist_sleepers: AtomicUsize,
     stats: Stats,
     last_panic: Mutex<Option<String>>,
 }
 
 impl RuntimeInner {
     fn new(config: TaskRuntimeConfig) -> Self {
-        let global = std::array::from_fn(|_| Mutex::new(VecDeque::new()));
+        let global_ungrouped = std::array::from_fn(|_| Injector::new());
+        let global_grouped = std::array::from_fn(|_| Mutex::new(VecDeque::new()));
         let local = (0..config.worker_count)
             .map(|_| WorkerQueues::new())
             .collect();
         Self {
             config,
-            global,
+            global_ungrouped,
+            global_grouped,
+            global_grouped_count: std::array::from_fn(|_| AtomicUsize::new(0)),
             local,
             ready_count: AtomicUsize::new(0),
             running_latent: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             sleep_mutex: Mutex::new(()),
-            sleep_cv: Condvar::new(),
-            stats: Stats::default(),
+            worker_cv: Condvar::new(),
+            assist_cv: Condvar::new(),
+            worker_sleepers: AtomicUsize::new(0),
+            assist_sleepers: AtomicUsize::new(0),
+            stats: Stats::new(config.worker_count),
             last_panic: Mutex::new(None),
         }
     }
 
     fn lock_queue(
-        queue: &Mutex<VecDeque<Arc<TaskNode>>>,
-    ) -> MutexGuard<'_, VecDeque<Arc<TaskNode>>> {
+        queue: &Mutex<VecDeque<Box<TaskNode>>>,
+    ) -> MutexGuard<'_, VecDeque<Box<TaskNode>>> {
         queue.lock()
     }
 
@@ -144,14 +180,29 @@ impl RuntimeInner {
         self.sleep_mutex.lock()
     }
 
-    fn notify_waiters(&self) {
-        {
-            let _guard = self.lock_sleep();
+    fn wake_workers(&self) {
+        if self.worker_sleepers.load(Ordering::Acquire) == 0 {
+            return;
         }
-        self.sleep_cv.notify_all();
+        let _guard = self.lock_sleep();
+        self.worker_cv.notify_one();
     }
 
-    fn enqueue(&self, node: Arc<TaskNode>) {
+    fn wake_assist(&self) {
+        if self.assist_sleepers.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let _guard = self.lock_sleep();
+        self.assist_cv.notify_all();
+    }
+
+    fn wake_all(&self) {
+        let _guard = self.lock_sleep();
+        self.worker_cv.notify_all();
+        self.assist_cv.notify_all();
+    }
+
+    fn enqueue(&self, node: Box<TaskNode>) {
         let priority = node.priority;
         let lane = priority.slot();
         self.ready_count.fetch_add(1, Ordering::SeqCst);
@@ -160,14 +211,25 @@ impl RuntimeInner {
             && index < self.local.len()
         {
             Self::lock_queue(&self.local[index].lanes[lane]).push_back(node);
+        } else if node.group.is_none() {
+            self.global_ungrouped[lane].push(node);
         } else {
-            Self::lock_queue(&self.global[lane]).push_back(node);
+            self.global_grouped_count[lane].fetch_add(1, Ordering::SeqCst);
+            Self::lock_queue(&self.global_grouped[lane]).push_back(node);
         }
-        self.notify_waiters();
+        self.wake_workers();
+        self.wake_assist();
     }
 
-    pub(crate) fn submit(inner: &Arc<Self>, wait: Option<Counter>, node: Arc<TaskNode>) {
-        inner.stats.spawned.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn submit(inner: &Arc<Self>, wait: Option<Counter>, node: Box<TaskNode>) {
+        let shard = WORKER_INDEX
+            .with(Cell::get)
+            .unwrap_or_else(|| inner.stats.assist_shard());
+        inner
+            .stats
+            .shard(shard)
+            .spawned
+            .fetch_add(1, Ordering::Relaxed);
         match wait {
             Some(wait) if !wait.is_zero() => {
                 let weak: Weak<Self> = Arc::downgrade(inner);
@@ -181,15 +243,30 @@ impl RuntimeInner {
         }
     }
 
-    fn pop_global(&self, priority: Priority) -> Option<Arc<TaskNode>> {
-        let node = Self::lock_queue(&self.global[priority.slot()]).pop_front();
+    fn pop_global(&self, priority: Priority) -> Option<Box<TaskNode>> {
+        let lane = priority.slot();
+        loop {
+            match self.global_ungrouped[lane].steal() {
+                Steal::Success(node) => {
+                    self.ready_count.fetch_sub(1, Ordering::SeqCst);
+                    return Some(node);
+                }
+                Steal::Retry => continue,
+                Steal::Empty => break,
+            }
+        }
+        if self.global_grouped_count[lane].load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let node = Self::lock_queue(&self.global_grouped[lane]).pop_front();
         if node.is_some() {
+            self.global_grouped_count[lane].fetch_sub(1, Ordering::SeqCst);
             self.ready_count.fetch_sub(1, Ordering::SeqCst);
         }
         node
     }
 
-    fn pop_local(&self, worker_index: usize, priority: Priority) -> Option<Arc<TaskNode>> {
+    fn pop_local(&self, worker_index: usize, priority: Priority) -> Option<Box<TaskNode>> {
         let worker = self.local.get(worker_index)?;
         let node = Self::lock_queue(&worker.lanes[priority.slot()]).pop_back();
         if node.is_some() {
@@ -198,7 +275,7 @@ impl RuntimeInner {
         node
     }
 
-    fn steal(&self, worker_index: usize, priority: Priority) -> Option<Arc<TaskNode>> {
+    fn steal(&self, worker_index: usize, priority: Priority) -> Option<Box<TaskNode>> {
         let count = self.local.len();
         if count <= 1 {
             return None;
@@ -208,7 +285,10 @@ impl RuntimeInner {
             let node = Self::lock_queue(&self.local[index].lanes[priority.slot()]).pop_front();
             if node.is_some() {
                 self.ready_count.fetch_sub(1, Ordering::SeqCst);
-                self.stats.steals.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .shard(worker_index)
+                    .steals
+                    .fetch_add(1, Ordering::Relaxed);
                 return node;
             }
         }
@@ -216,6 +296,9 @@ impl RuntimeInner {
     }
 
     fn has_runnable(&self, worker_index: usize) -> bool {
+        if self.ready_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let quota = self.config.latent_quota.max(1);
         let running_latent = self.running_latent.load(Ordering::SeqCst);
         for priority in Priority::HIGH_TO_LOW {
@@ -223,7 +306,9 @@ impl RuntimeInner {
                 continue;
             }
             let lane = priority.slot();
-            if !Self::lock_queue(&self.global[lane]).is_empty() {
+            if !self.global_ungrouped[lane].is_empty()
+                || self.global_grouped_count[lane].load(Ordering::Acquire) > 0
+            {
                 return true;
             }
             if !Self::lock_queue(&self.local[worker_index].lanes[lane]).is_empty() {
@@ -238,7 +323,10 @@ impl RuntimeInner {
         false
     }
 
-    fn pop_for_worker(&self, worker_index: usize) -> Option<(Arc<TaskNode>, bool)> {
+    fn pop_for_worker(&self, worker_index: usize) -> Option<(Box<TaskNode>, bool)> {
+        if self.ready_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         for priority in Priority::HIGH_TO_LOW {
             let latent = priority == Priority::Latent;
             if latent && !self.try_acquire_latent() {
@@ -292,15 +380,18 @@ impl RuntimeInner {
     }
 
     fn remove_policy_matching(
-        queue: &Mutex<VecDeque<Arc<TaskNode>>>,
+        queue: &Mutex<VecDeque<Box<TaskNode>>>,
         policy: &AssistPolicy,
-    ) -> Option<Arc<TaskNode>> {
+    ) -> Option<Box<TaskNode>> {
         let mut guard = Self::lock_queue(queue);
         let position = guard.iter().position(|node| policy.matches(node))?;
         guard.remove(position)
     }
 
-    fn try_pop_assist(&self, policy: &AssistPolicy) -> Option<(Arc<TaskNode>, bool)> {
+    fn try_pop_assist(&self, policy: &AssistPolicy) -> Option<(Box<TaskNode>, bool)> {
+        if self.ready_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         for priority in Priority::HIGH_TO_LOW {
             if !policy.priorities.contains(priority) {
                 continue;
@@ -310,7 +401,23 @@ impl RuntimeInner {
                 continue;
             }
             let lane = priority.slot();
-            if let Some(node) = Self::remove_policy_matching(&self.global[lane], policy) {
+            if policy.matches_ungrouped() {
+                loop {
+                    match self.global_ungrouped[lane].steal() {
+                        Steal::Success(node) => {
+                            self.ready_count.fetch_sub(1, Ordering::SeqCst);
+                            return Some((node, latent));
+                        }
+                        Steal::Retry => continue,
+                        Steal::Empty => break,
+                    }
+                }
+            }
+            if policy.matches_grouped()
+                && self.global_grouped_count[lane].load(Ordering::Acquire) > 0
+                && let Some(node) = Self::remove_policy_matching(&self.global_grouped[lane], policy)
+            {
+                self.global_grouped_count[lane].fetch_sub(1, Ordering::SeqCst);
                 self.ready_count.fetch_sub(1, Ordering::SeqCst);
                 return Some((node, latent));
             }
@@ -327,37 +434,35 @@ impl RuntimeInner {
         None
     }
 
-    fn execute_node(inner: &Arc<Self>, node: Arc<TaskNode>, latent_acquired: bool) {
-        let token: CompletionToken = node.accumulate.completion_token();
+    fn execute_node(
+        inner: &Arc<Self>,
+        mut node: TaskNode,
+        latent_acquired: bool,
+        shard_index: usize,
+    ) {
+        let _completion = node.accumulate.completion_guard();
         let cancelled = node.group.as_ref().is_some_and(TaskGroup::is_cancelled);
         if cancelled {
-            inner.stats.cancelled.fetch_add(1, Ordering::Relaxed);
-        } else {
-            let closure = {
-                let mut slot = node.closure.lock();
-                slot.take()
-            };
-            if let Some(closure) = closure {
-                let context = TaskContext::new(
-                    Arc::clone(inner),
-                    node.name,
-                    node.group.clone(),
-                    node.accumulate.clone(),
-                );
-                let result = catch_unwind(AssertUnwindSafe(move || closure(context)));
-                inner.stats.finished.fetch_add(1, Ordering::Relaxed);
-                if let Err(payload) = result {
-                    inner.stats.panicked.fetch_add(1, Ordering::Relaxed);
-                    let message = panic_message(payload.as_ref());
-                    *inner.last_panic.lock() = Some(message);
-                }
+            inner
+                .stats
+                .shard(shard_index)
+                .cancelled
+                .fetch_add(1, Ordering::Relaxed);
+        } else if let Some(closure) = node.closure.take() {
+            let context = TaskContext::new(inner, node.name, node.group.as_ref(), &node.accumulate);
+            let result = catch_unwind(AssertUnwindSafe(move || closure(context)));
+            let shard = inner.stats.shard(shard_index);
+            shard.finished.fetch_add(1, Ordering::Relaxed);
+            if let Err(payload) = result {
+                shard.panicked.fetch_add(1, Ordering::Relaxed);
+                let message = panic_message(payload.as_ref());
+                *inner.last_panic.lock() = Some(message);
             }
         }
         if latent_acquired {
             inner.release_latent();
         }
-        drop(token);
-        inner.notify_waiters();
+        inner.wake_assist();
     }
 
     fn worker_main(self: Arc<Self>, index: usize) {
@@ -368,7 +473,7 @@ impl RuntimeInner {
                 break;
             }
             if let Some((node, latent)) = self.pop_for_worker(index) {
-                Self::execute_node(&self, node, latent);
+                Self::execute_node(&self, *node, latent, index);
                 continue;
             }
             if self.has_runnable(index) {
@@ -397,8 +502,16 @@ impl RuntimeInner {
                 drop(guard);
                 continue;
             }
-            self.sleep_cv
+            self.worker_sleepers.fetch_add(1, Ordering::SeqCst);
+            if self.shutdown.load(Ordering::SeqCst) || self.has_runnable(index) {
+                self.worker_sleepers.fetch_sub(1, Ordering::SeqCst);
+                drop(guard);
+                continue;
+            }
+            self.worker_cv
                 .wait_for(&mut guard, Duration::from_millis(100));
+            self.worker_sleepers.fetch_sub(1, Ordering::SeqCst);
+            drop(guard);
         }
         WORKER_INDEX.with(|slot| slot.set(None));
     }
@@ -408,18 +521,26 @@ impl RuntimeInner {
             if counter.is_zero() {
                 break;
             }
+            if let Some((node, latent)) = inner.try_pop_assist(policy) {
+                Self::execute_node(inner, *node, latent, inner.stats.assist_shard());
+                continue;
+            }
             let mut guard = inner.lock_sleep();
+            inner.assist_sleepers.fetch_add(1, Ordering::SeqCst);
             if counter.is_zero() {
+                inner.assist_sleepers.fetch_sub(1, Ordering::SeqCst);
                 break;
             }
             if let Some((node, latent)) = inner.try_pop_assist(policy) {
+                inner.assist_sleepers.fetch_sub(1, Ordering::SeqCst);
                 drop(guard);
-                Self::execute_node(inner, node, latent);
+                Self::execute_node(inner, *node, latent, inner.stats.assist_shard());
                 continue;
             }
             inner
-                .sleep_cv
+                .assist_cv
                 .wait_for(&mut guard, Duration::from_millis(100));
+            inner.assist_sleepers.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -478,6 +599,14 @@ impl AssistPolicy {
         } else {
             RuntimeInner::matches_group(node, self.group.as_ref())
         }
+    }
+
+    fn matches_ungrouped(&self) -> bool {
+        self.group.is_none()
+    }
+
+    fn matches_grouped(&self) -> bool {
+        !self.exact_group || self.group.is_some()
     }
 }
 
@@ -633,10 +762,10 @@ impl TaskRuntime {
         f: F,
     ) -> Counter
     where
-        F: FnOnce(TaskContext) + Send + 'static,
+        F: for<'a> FnOnce(TaskContext<'a>) + Send + 'static,
     {
         let done = Counter::new(1);
-        let node = Arc::new(TaskNode::new(
+        let node = Box::new(TaskNode::new(
             name,
             priority,
             group,
@@ -665,7 +794,7 @@ impl TaskRuntime {
     /// Execute at most one eligible task on the calling thread.
     pub fn assist_one(&self, policy: AssistPolicy) -> bool {
         if let Some((node, latent)) = self.inner.try_pop_assist(&policy) {
-            RuntimeInner::execute_node(&self.inner, node, latent);
+            RuntimeInner::execute_node(&self.inner, *node, latent, self.inner.stats.assist_shard());
             true
         } else {
             false
@@ -823,7 +952,7 @@ impl TaskRuntime {
 impl Drop for TaskRuntime {
     fn drop(&mut self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
-        self.inner.notify_waiters();
+        self.inner.wake_all();
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
@@ -844,8 +973,8 @@ mod tests {
         }
     }
 
-    fn dummy_node(name: &'static str, priority: Priority) -> Arc<TaskNode> {
-        Arc::new(TaskNode::new(
+    fn dummy_node(name: &'static str, priority: Priority) -> Box<TaskNode> {
+        Box::new(TaskNode::new(
             name,
             priority,
             None,
@@ -858,7 +987,7 @@ mod tests {
     fn local_high_priority_beats_global_low_priority() {
         let inner = RuntimeInner::new(test_config(1, 1));
         let global_latent = dummy_node("global-latent", Priority::Latent);
-        RuntimeInner::lock_queue(&inner.global[Priority::Latent.slot()]).push_back(global_latent);
+        inner.global_ungrouped[Priority::Latent.slot()].push(global_latent);
         inner.ready_count.fetch_add(1, Ordering::SeqCst);
         let local_render = dummy_node("local-render", Priority::RenderPath);
         RuntimeInner::lock_queue(&inner.local[0].lanes[Priority::RenderPath.slot()])

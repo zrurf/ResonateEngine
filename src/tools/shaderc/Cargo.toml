@@ -1,0 +1,19 @@
+[package]
+name = "resonate-shaderc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "resonate-shaderc"
+path = "src/main.rs"
+
+[dependencies]
+resonate-render.workspace = true
+
+clap.workspace = true
+serde_json.workspace = true

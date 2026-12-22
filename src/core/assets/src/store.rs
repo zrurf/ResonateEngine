@@ -12,8 +12,9 @@ use crate::loading::{
 };
 use crate::scope::{AssetScope, AssetScopeId};
 use crate::{
-    AssetCatalog, AssetDependencyKind, AssetError, AssetHandleTable, AssetId, AssetKindRegistry,
-    AssetRecord, CatalogCompatibility, ContentVolume,
+    AssetCatalog, AssetDependencyKind, AssetError, AssetFormatRegistry, AssetHandleTable, AssetId,
+    AssetKindRegistry, AssetRecord, CatalogCompatibility, ContentVolume, DecodedAsset,
+    PayloadContainer,
 };
 
 /// Identifier of a mounted content layer.
@@ -35,6 +36,60 @@ pub struct LoadedAsset {
     pub bytes: Vec<u8>,
     pub mount_id: MountId,
     pub catalog_generation: u64,
+}
+
+impl LoadedAsset {
+    /// Validate the `.rasset` shell, check record metadata, and decode its payload format.
+    pub fn decode_rasset(
+        &self,
+        kinds: &AssetKindRegistry,
+        formats: &AssetFormatRegistry,
+    ) -> Result<DecodedAsset, AssetError> {
+        kinds.validate_record(&self.record)?;
+        formats.validate_record(&self.record)?;
+        let view = crate::decode_rasset(&self.bytes)?;
+        if self.record.format != view.format_id {
+            return Err(AssetError::AssetRecordMismatch(format!(
+                "record format '{}' does not match container format '{}'",
+                self.record.format, view.format_id
+            )));
+        }
+        if self.record.format_version != view.format_version {
+            return Err(AssetError::AssetRecordMismatch(format!(
+                "record format version {} does not match container format version {}",
+                self.record.format_version, view.format_version
+            )));
+        }
+        let decoded = formats.decode_view(&view)?;
+        Ok(AssetFormatRegistry::with_kind(decoded, &self.record.kind))
+    }
+
+    /// Decode according to the format's declared container strategy.
+    pub fn decode(
+        &self,
+        kinds: &AssetKindRegistry,
+        formats: &AssetFormatRegistry,
+    ) -> Result<DecodedAsset, AssetError> {
+        kinds.validate_record(&self.record)?;
+        let descriptor = formats
+            .get(&self.record.format)
+            .ok_or_else(|| AssetError::UnknownFormat(self.record.format.clone()))?;
+        formats.validate_record(&self.record)?;
+        let decoded = match descriptor.container() {
+            PayloadContainer::Rasset => return self.decode_rasset(kinds, formats),
+            PayloadContainer::SelfDescribing => formats.decode_self_describing(
+                &self.record.format,
+                self.record.format_version,
+                &self.bytes,
+            )?,
+            PayloadContainer::Opaque => formats.decode_opaque(
+                &self.record.format,
+                self.record.format_version,
+                &self.bytes,
+            )?,
+        };
+        Ok(AssetFormatRegistry::with_kind(decoded, &self.record.kind))
+    }
 }
 
 struct Mount {
@@ -63,6 +118,7 @@ pub struct ContentStore {
     next_scope_id: u64,
     in_flight: Mutex<BTreeMap<LoadKey, Arc<LoadShared>>>,
     kinds: AssetKindRegistry,
+    formats: AssetFormatRegistry,
     compatibility: CatalogCompatibility,
 }
 
@@ -93,6 +149,19 @@ impl ContentStore {
         &self.kinds
     }
 
+    pub fn with_format_registry(mut self, registry: AssetFormatRegistry) -> Self {
+        self.formats = registry;
+        self
+    }
+
+    pub fn set_format_registry(&mut self, registry: AssetFormatRegistry) {
+        self.formats = registry;
+    }
+
+    pub fn format_registry(&self) -> &AssetFormatRegistry {
+        &self.formats
+    }
+
     pub fn with_compatibility(mut self, compatibility: CatalogCompatibility) -> Self {
         self.compatibility = compatibility;
         self
@@ -112,6 +181,9 @@ impl ContentStore {
             .validate_against(&self.compatibility)?;
         if !self.kinds.is_empty() {
             self.kinds.validate_catalog(catalog)?;
+        }
+        if !self.formats.is_empty() {
+            self.formats.validate_catalog(catalog)?;
         }
         Ok(())
     }
@@ -234,6 +306,9 @@ impl ContentStore {
         if !self.kinds.is_empty() {
             self.kinds.validate_record(&record)?;
         }
+        if !self.formats.is_empty() {
+            self.formats.validate_record(&record)?;
+        }
         Ok(Some(ResolvedRecord {
             record,
             mount_id,
@@ -260,6 +335,17 @@ impl ContentStore {
             mount_id: resolved.mount_id,
             catalog_generation: resolved.catalog_generation,
         })
+    }
+
+    /// Decode a previously loaded asset through this store's kind registry and container policy.
+    pub fn decode_loaded_asset(&self, loaded: &LoadedAsset) -> Result<DecodedAsset, AssetError> {
+        loaded.decode(&self.kinds, &self.formats)
+    }
+
+    /// Synchronously load and decode an asset through the mounted catalog and kind registry.
+    pub fn load_decoded_asset(&self, asset_id: AssetId) -> Result<DecodedAsset, AssetError> {
+        let loaded = self.load_asset(asset_id)?;
+        self.decode_loaded_asset(&loaded)
     }
 
     /// Synchronously load an asset through a bounded shared cache.

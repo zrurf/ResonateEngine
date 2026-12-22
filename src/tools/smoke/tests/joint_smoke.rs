@@ -115,7 +115,8 @@ fn joint_smoke_assets_scene_ecs_events_diagnostics_managed_clr() {
     let mut catalog = AssetCatalog::new(1);
     catalog.insert(AssetRecord {
         id: AssetId(1),
-        kind: 1,
+        kind: "scene.document".to_string(),
+        format: "scene.document".to_string(),
         format_version: 1,
         chunks: vec![hash],
         size_hint: scene_xml.len() as u64,

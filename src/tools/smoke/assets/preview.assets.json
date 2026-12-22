@@ -1,0 +1,90 @@
+{
+  "schema": 1,
+  "jobs": [
+    {
+      "id": "preview_vs",
+      "type": "shader",
+      "source": "src/tools/smoke/assets/preview_forward.slang",
+      "module": "preview_forward",
+      "entry": "vsMain",
+      "stage": "vertex",
+      "output": "preview_vs.rasset"
+    },
+    {
+      "id": "preview_fs",
+      "type": "shader",
+      "source": "src/tools/smoke/assets/preview_forward.slang",
+      "module": "preview_forward",
+      "entry": "fsMain",
+      "stage": "fragment",
+      "output": "preview_fs.rasset"
+    },
+    {
+      "id": "preview_shadow_vs",
+      "type": "shader",
+      "source": "src/tools/smoke/assets/preview_shadow.slang",
+      "module": "preview_shadow",
+      "entry": "vsShadow",
+      "stage": "vertex",
+      "output": "preview_shadow_vs.rasset"
+    },
+    {
+      "id": "preview_blit_vs",
+      "type": "shader",
+      "source": "src/tools/smoke/assets/preview_blit.slang",
+      "module": "preview_blit",
+      "entry": "vsBlit",
+      "stage": "vertex",
+      "output": "preview_blit_vs.rasset"
+    },
+    {
+      "id": "preview_blit_fs",
+      "type": "shader",
+      "source": "src/tools/smoke/assets/preview_blit.slang",
+      "module": "preview_blit",
+      "entry": "fsBlit",
+      "stage": "fragment",
+      "output": "preview_blit_fs.rasset"
+    },
+    {
+      "id": "preview_cluster_cs",
+      "type": "shader",
+      "source": "src/tools/smoke/assets/preview_cluster_build.slang",
+      "module": "preview_cluster_build",
+      "entry": "csBuildClusters",
+      "stage": "compute",
+      "output": "preview_cluster_cs.rasset"
+    },
+    {
+      "id": "preview_visibility_cull_cs",
+      "type": "shader",
+      "source": "src/tools/smoke/assets/preview_visibility_cull.slang",
+      "module": "preview_visibility_cull",
+      "entry": "csCullInstances",
+      "stage": "compute",
+      "output": "preview_visibility_cull_cs.rasset"
+    },
+    {
+      "id": "preview_material",
+      "type": "material",
+      "source": "src/tools/smoke/assets/preview_forward.rmat",
+      "output": "preview_material.rasset",
+      "dependencies": [
+        "preview_vs",
+        "preview_fs"
+      ]
+    },
+    {
+      "id": "preview_mesh",
+      "type": "mesh",
+      "source": "src/tools/smoke/assets/preview_mesh.mesh.json",
+      "output": "preview_mesh.rasset"
+    },
+    {
+      "id": "preview_texture",
+      "type": "texture",
+      "source": "src/tools/smoke/assets/preview_checkerboard.texture.json",
+      "output": "preview_texture.rasset"
+    }
+  ]
+}

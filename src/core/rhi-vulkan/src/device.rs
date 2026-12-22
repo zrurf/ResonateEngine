@@ -51,16 +51,17 @@ use crate::ffi::{
     PFN_vkGetBufferMemoryRequirements, PFN_vkGetDeviceQueue, PFN_vkGetFenceStatus,
     PFN_vkGetImageMemoryRequirements, PFN_vkGetPhysicalDeviceMemoryProperties2,
     PFN_vkGetSemaphoreCounterValue, PFN_vkQueueSubmit, PFN_vkResetCommandPool, PFN_vkResetFences,
-    PFN_vkWaitForFences, PFN_vkWaitSemaphores, VK_API_VERSION_1_2, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-    VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE,
-    VK_ATTACHMENT_UNUSED, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT,
-    VK_COMMAND_LEVEL_PRIMARY, VK_COMPARE_OP_ALWAYS, VK_COMPONENT_SWIZZLE_IDENTITY,
-    VK_DEPENDENCY_BY_REGION_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT,
-    VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
-    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    PFN_vkWaitForFences, PFN_vkWaitSemaphores, VK_API_VERSION_1_1, VK_API_VERSION_1_2,
+    VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+    VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_UNUSED, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT, VK_COMMAND_LEVEL_PRIMARY, VK_COMPARE_OP_ALWAYS,
+    VK_COMPONENT_SWIZZLE_IDENTITY, VK_DEPENDENCY_BY_REGION_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
+    VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+    VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
     VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
     VK_NOT_READY, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -78,6 +79,7 @@ use crate::ffi::{
     VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, VK_STRUCTURE_TYPE_MEMORY_BARRIER,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
     VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
     VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2, VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -95,11 +97,12 @@ use crate::ffi::{
     VkImageMemoryBarrier, VkImageSubresourceRange, VkImageView, VkImageViewCreateInfo,
     VkMemoryBarrier, VkMemoryRequirements, VkOffset2D, VkPhysicalDeviceMemoryBudgetPropertiesEXT,
     VkPhysicalDeviceMemoryProperties, VkPhysicalDeviceMemoryProperties2,
-    VkPhysicalDeviceVulkan12Features, VkQueue, VkRect2D, VkRenderPass, VkRenderPassBeginInfo,
-    VkRenderPassCreateInfo, VkRenderPassCreateInfo2, VkSampler, VkSamplerCreateInfo, VkSemaphore,
-    VkSemaphoreCreateInfo, VkSemaphoreTypeCreateInfo, VkSemaphoreWaitInfo, VkSubmitInfo,
-    VkSubpassDependency, VkSubpassDependency2, VkSubpassDescription, VkSubpassDescription2,
-    VkSubpassDescriptionDepthStencilResolve, VkTimelineSemaphoreSubmitInfo, handle_to_ptr,
+    VkPhysicalDeviceVulkan11Features, VkPhysicalDeviceVulkan12Features, VkQueue, VkRect2D,
+    VkRenderPass, VkRenderPassBeginInfo, VkRenderPassCreateInfo, VkRenderPassCreateInfo2,
+    VkSampler, VkSamplerCreateInfo, VkSemaphore, VkSemaphoreCreateInfo, VkSemaphoreTypeCreateInfo,
+    VkSemaphoreWaitInfo, VkSubmitInfo, VkSubpassDependency, VkSubpassDependency2,
+    VkSubpassDescription, VkSubpassDescription2, VkSubpassDescriptionDepthStencilResolve,
+    VkTimelineSemaphoreSubmitInfo, handle_to_ptr,
 };
 #[cfg(windows)]
 use crate::ffi::{
@@ -181,6 +184,10 @@ use crate::ffi::{
     VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT, VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
     VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, VkDebugUtilsLabelEXT, VkPipelineCacheCreateInfo,
     VkQueryPool, VkQueryPoolCreateInfo,
+};
+#[cfg(target_os = "android")]
+use crate::ffi::{
+    VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, VkAndroidSurfaceCreateInfoKHR,
 };
 use crate::instance::InstanceInner;
 use resonate_rhi::{
@@ -462,8 +469,8 @@ pub struct VulkanDevice {
     get_fence_status_fn: PFN_vkGetFenceStatus,
     create_semaphore_fn: PFN_vkCreateSemaphore,
     destroy_semaphore_fn: PFN_vkDestroySemaphore,
-    get_semaphore_counter_value_fn: PFN_vkGetSemaphoreCounterValue,
-    wait_semaphores_fn: PFN_vkWaitSemaphores,
+    get_semaphore_counter_value_fn: Option<PFN_vkGetSemaphoreCounterValue>,
+    wait_semaphores_fn: Option<PFN_vkWaitSemaphores>,
     queue_submit_fn: PFN_vkQueueSubmit,
     device_wait_idle_fn: PFN_vkDeviceWaitIdle,
     cmd_pipeline_barrier_fn: PFN_vkCmdPipelineBarrier,
@@ -1388,6 +1395,12 @@ impl InstanceInner {
             queue_count: 1,
             p_queue_priorities: &priority,
         };
+        let shader_draw_parameters_enabled = self.api_version >= VK_API_VERSION_1_1
+            && self
+                .shader_draw_parameters_supported
+                .get(adapter_index)
+                .copied()
+                .unwrap_or(false);
         let timeline_semaphores = self.api_version >= VK_API_VERSION_1_2
             && self
                 .timeline_semaphore_supported
@@ -1501,13 +1514,20 @@ impl InstanceInner {
             runtime_descriptor_array: u32::from(bindless_enabled),
             ..Default::default()
         };
-        let features_chain: *const c_void =
-            if timeline_semaphores || host_query_reset || bindless_enabled {
-                features12.p_next = extension_chain;
-                (&mut features12 as *mut VkPhysicalDeviceVulkan12Features).cast()
-            } else {
-                extension_chain.cast()
-            };
+        let mut features_chain: *mut c_void = extension_chain;
+        if timeline_semaphores || host_query_reset || bindless_enabled {
+            features12.p_next = features_chain;
+            features_chain = (&mut features12 as *mut VkPhysicalDeviceVulkan12Features).cast();
+        }
+        let mut features11 = VkPhysicalDeviceVulkan11Features {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+            shader_draw_parameters: u32::from(shader_draw_parameters_enabled),
+            ..Default::default()
+        };
+        if shader_draw_parameters_enabled {
+            features11.p_next = features_chain;
+            features_chain = (&mut features11 as *mut VkPhysicalDeviceVulkan11Features).cast();
+        }
         let enabled_features = self
             .physical_features
             .get(adapter_index)
@@ -1515,7 +1535,7 @@ impl InstanceInner {
             .unwrap_or_default();
         let create_info = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            p_next: features_chain,
+            p_next: features_chain.cast_const(),
             flags: 0,
             queue_create_info_count: 1,
             p_queue_create_infos: &queue_info,
@@ -1572,8 +1592,8 @@ impl InstanceInner {
             get_fence_status: PFN_vkGetFenceStatus,
             create_semaphore: PFN_vkCreateSemaphore,
             destroy_semaphore: PFN_vkDestroySemaphore,
-            get_semaphore_counter_value: PFN_vkGetSemaphoreCounterValue,
-            wait_semaphores: PFN_vkWaitSemaphores,
+            get_semaphore_counter_value: Option<PFN_vkGetSemaphoreCounterValue>,
+            wait_semaphores: Option<PFN_vkWaitSemaphores>,
             queue_submit: PFN_vkQueueSubmit,
             device_wait_idle: PFN_vkDeviceWaitIdle,
             cmd_pipeline_barrier: PFN_vkCmdPipelineBarrier,
@@ -1771,12 +1791,14 @@ impl InstanceInner {
                     self,
                     raw_device,
                     c"vkGetSemaphoreCounterValue",
-                )?,
+                )
+                .ok(),
                 wait_semaphores: device_function::<PFN_vkWaitSemaphores>(
                     self,
                     raw_device,
                     c"vkWaitSemaphores",
-                )?,
+                )
+                .ok(),
                 queue_submit: device_function::<PFN_vkQueueSubmit>(
                     self,
                     raw_device,
@@ -4290,6 +4312,11 @@ impl BackendDevice for VulkanDevice {
                 }
             }
             NativeFence::Timeline(raw) => {
+                let Some(wait_semaphores) = self.wait_semaphores_fn else {
+                    return Err(RhiError::UnsupportedFeature {
+                        feature: "timeline semaphores",
+                    });
+                };
                 let wait_info = VkSemaphoreWaitInfo {
                     s_type: VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
                     p_next: std::ptr::null(),
@@ -4299,8 +4326,7 @@ impl BackendDevice for VulkanDevice {
                     values: &value,
                 };
                 // SAFETY: timeline semaphore belongs to this device.
-                let result =
-                    unsafe { (self.wait_semaphores_fn)(self.raw_device, &wait_info, u64::MAX) };
+                let result = unsafe { wait_semaphores(self.raw_device, &wait_info, u64::MAX) };
                 if result == VK_SUCCESS {
                     Ok(())
                 } else {
@@ -5755,7 +5781,47 @@ impl BackendDevice for VulkanDevice {
                 .insert(handle, NativeSurface { raw: raw_surface });
             Ok(())
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "android")]
+        {
+            let create_surface =
+                self.inner
+                    .create_android_surface
+                    .ok_or(RhiError::UnsupportedFeature {
+                        feature: "Vulkan surface creation",
+                    })?;
+            let window = desc.native_handle as *mut c_void;
+            if window.is_null() {
+                return Err(RhiError::InvalidArgument(
+                    "surface native handle must not be null".to_string(),
+                ));
+            }
+            let create_info = VkAndroidSurfaceCreateInfoKHR {
+                s_type: VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
+                p_next: std::ptr::null(),
+                flags: 0,
+                window,
+            };
+            let mut raw_surface: crate::ffi::VkSurfaceKHR = Default::default();
+            // SAFETY: instance is live and create info references live locals.
+            let result = unsafe {
+                create_surface(
+                    self.inner.raw,
+                    &create_info,
+                    std::ptr::null(),
+                    &mut raw_surface,
+                )
+            };
+            if result != VK_SUCCESS {
+                return Err(RhiError::BackendInitFailed(format!(
+                    "vkCreateAndroidSurfaceKHR failed with VkResult {result}"
+                )));
+            }
+            self.surfaces
+                .lock()
+                .insert(handle, NativeSurface { raw: raw_surface });
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "android")))]
         {
             let _ = (handle, desc);
             Err(RhiError::UnsupportedFeature {
@@ -7662,7 +7728,12 @@ impl BackendDevice for VulkanDevice {
         }
         let mut results = Vec::with_capacity(count_usize);
         for index in 0..count_usize {
-            let available = data[index * 2 + 1] != 0;
+            // With 64-bit results each query slot is a 64-bit result followed
+            // by a 64-bit availability value (VkBool32 0/1). When some queries
+            // are unavailable, drivers may leave non-boolean garbage in the
+            // other slots and return VK_NOT_READY, so only accept the exact
+            // available value.
+            let available = data[index * 2 + 1] == 1;
             results.push(available.then_some(data[index * 2]));
         }
         Ok(Some(results))
@@ -8347,10 +8418,14 @@ impl VulkanDevice {
     }
 
     fn semaphore_value(&self, raw: VkSemaphore) -> Result<u64, RhiError> {
+        let Some(get_semaphore_counter_value) = self.get_semaphore_counter_value_fn else {
+            return Err(RhiError::UnsupportedFeature {
+                feature: "timeline semaphores",
+            });
+        };
         let mut value = 0u64;
         // SAFETY: timeline semaphore belongs to this device.
-        let result =
-            unsafe { (self.get_semaphore_counter_value_fn)(self.raw_device, raw, &mut value) };
+        let result = unsafe { get_semaphore_counter_value(self.raw_device, raw, &mut value) };
         if result == VK_SUCCESS {
             Ok(value)
         } else {

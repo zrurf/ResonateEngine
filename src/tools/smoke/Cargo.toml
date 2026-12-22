@@ -8,16 +8,27 @@ license.workspace = true
 [lints]
 workspace = true
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 resonate-assets.workspace = true
 resonate-ecs.workspace = true
+resonate-embedding.workspace = true
 resonate-events.workspace = true
+resonate-math.workspace = true
 resonate-platform.workspace = true
 resonate-render.workspace = true
 resonate-rhi.workspace = true
 resonate-rhi-vulkan.workspace = true
 resonate-runtime.workspace = true
 resonate-schemas.workspace = true
+resonate-task.workspace = true
+
+hashbrown.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+resonate-wrapper-windows.workspace = true
 
 [dev-dependencies]
 resonate-abi.workspace = true

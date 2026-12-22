@@ -214,13 +214,27 @@ fn vulkan_pipeline_descriptors_and_draw_dispatch_recording() {
     let pipeline_layout = device
         .create_pipeline_layout(
             PipelineLayoutDesc::new(binding_layout).with_push_constant_range(PushConstantRange {
-                stages: ShaderStageFlags::ALL,
+                stages: ShaderStageFlags::VERTEX | ShaderStageFlags::FRAGMENT,
                 offset: 0,
                 size: 16,
             }),
         )
         .unwrap();
     assert!(vulkan.raw_pipeline_layout(pipeline_layout).is_some());
+    let compute_pipeline_layout = device
+        .create_pipeline_layout(
+            PipelineLayoutDesc::new(binding_layout).with_push_constant_range(PushConstantRange {
+                stages: ShaderStageFlags::COMPUTE,
+                offset: 0,
+                size: 16,
+            }),
+        )
+        .unwrap();
+    assert!(
+        vulkan
+            .raw_pipeline_layout(compute_pipeline_layout)
+            .is_some()
+    );
 
     let binding_set = device.create_binding_set(binding_layout).unwrap();
     for group in 0..4 {
@@ -337,7 +351,7 @@ fn vulkan_pipeline_descriptors_and_draw_dispatch_recording() {
 
     let compute_pipeline = device
         .create_compute_pipeline(
-            ComputePipelineDesc::new(pipeline_layout, compute_shader)
+            ComputePipelineDesc::new(compute_pipeline_layout, compute_shader)
                 .with_pipeline_cache(pipeline_cache),
         )
         .unwrap();
@@ -509,7 +523,7 @@ fn vulkan_pipeline_descriptors_and_draw_dispatch_recording() {
         .unwrap();
     let restored_pipeline = device
         .create_compute_pipeline(
-            ComputePipelineDesc::new(pipeline_layout, compute_shader)
+            ComputePipelineDesc::new(compute_pipeline_layout, compute_shader)
                 .with_pipeline_cache(restored_cache),
         )
         .unwrap();
@@ -518,6 +532,9 @@ fn vulkan_pipeline_descriptors_and_draw_dispatch_recording() {
     device.destroy_pipeline_cache(pipeline_cache).unwrap();
     assert!(vulkan.raw_pipeline_cache(pipeline_cache).is_none());
     device.destroy_binding_set(binding_set).unwrap();
+    device
+        .destroy_pipeline_layout(compute_pipeline_layout)
+        .unwrap();
     device.destroy_pipeline_layout(pipeline_layout).unwrap();
     device.destroy_binding_layout(binding_layout).unwrap();
     device.destroy_shader_module(compute_shader).unwrap();

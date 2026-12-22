@@ -9,5 +9,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+crossbeam.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true

@@ -12,6 +12,7 @@ pub struct PreviewOptions {
     pub immediate: bool,
     pub validation: bool,
     pub pipeline_cache: Option<String>,
+    pub render_scale: f32,
 }
 
 impl Default for PreviewOptions {
@@ -24,6 +25,7 @@ impl Default for PreviewOptions {
             immediate: false,
             validation: false,
             pipeline_cache: None,
+            render_scale: 1.0,
         }
     }
 }
@@ -82,6 +84,21 @@ impl PreviewOptions {
                     }
                     options.pipeline_cache = Some(value.clone());
                 }
+                "--render-scale" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--render-scale requires a value".to_string())?;
+                    let scale = value
+                        .parse::<f32>()
+                        .map_err(|_| format!("invalid --render-scale value '{value}'"))?;
+                    if !scale.is_finite() || !(0.25..=1.0).contains(&scale) {
+                        return Err(format!(
+                            "--render-scale must be in [0.25, 1.0], got {value}"
+                        ));
+                    }
+                    options.render_scale = scale;
+                }
                 other => return Err(format!("unknown preview option '{other}'")),
             }
             index += 1;
@@ -104,47 +121,86 @@ fn parse_dimension(flag: &str, value: &str) -> Result<u32, String> {
 pub fn run(options: PreviewOptions) -> Result<(), Box<dyn Error>> {
     #[cfg(windows)]
     {
-        platform::run(options)
+        renderer::run_windows(options)
     }
     #[cfg(not(windows))]
     {
         let _ = options;
-        Err("window preview is currently only implemented on Windows".into())
+        Err("window preview requires a platform entry point (Windows or Android host)".into())
     }
 }
 
-#[cfg(windows)]
-mod platform {
+pub(crate) mod renderer {
     use std::error::Error;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    use resonate_platform::{PlatformBackend, PlatformEventKind, WindowDesc, WindowsPlatform};
+    use resonate_ecs::{CommandBuffer, ComponentValue, Entity, Phase, World};
+    use resonate_math::{Mat4, Quat, Vec3, look_at_rh_zup, perspective_rh_reverse_z};
+    use resonate_platform::{PlatformBackend, PlatformEventKind};
     use resonate_render::execution::{
-        FrameDataPrepareContext, FrameDataPrepareRecorder, PassRecorder, RenderError,
-        RenderPassRecordContext, RenderQueues,
+        FrameDataPrepareContext, FrameDataPrepareRecorder, GpuResource, RenderError, RenderQueues,
+    };
+    use resonate_render::extract::{
+        CameraComponent, DirectionalLightComponent, MESH_INSTANCE_CAST_SHADOW,
+        MESH_INSTANCE_VISIBLE, MeshInstanceComponent, PointLightComponent, RenderExtractRequest,
+        RenderExtractor,
     };
     use resonate_render::frame_loop::{FrameOutcome, PlatformFrameWait, RenderFrameLoop};
-    use resonate_render::graph::{
-        AttachmentLoadOp, AttachmentStoreOp, PassDesc, PassKind, RenderGraph, ResourceAccess,
-        ResourceDesc, ResourceKind, ResourceLifetime, ResourceState, SizeExpr,
+    use resonate_render::graph::{RenderGraph, ResourceId, ViewportExtent};
+    use resonate_render::material::{
+        CookedMaterial, MaterialInstance, MaterialShaderPair, parse_material_str,
     };
-    use resonate_render::pipeline_cache::{PipelineCacheBlob, RenderPipelineCache};
+    use resonate_render::mesh::{RawMesh, parse_raw_mesh_json};
+    use resonate_render::pipeline::{
+        ForwardPipeline, ForwardPipelineConfig, ForwardQuality, ForwardSceneRenderer,
+    };
+    use resonate_render::pipeline_cache::PipelineCacheBlob;
     use resonate_render::presentation::{FramePacerConfig, PacingMode, Presenter};
+    use resonate_render::shader::{CookedShader, ShaderStageKind, SlangCompiler};
+    use resonate_render::texture::{GpuTextureCache, RawTexture, parse_raw_texture_source_parts};
     use resonate_rhi::{
-        AccessFlags, BindingLayoutDesc, BufferDesc, BufferHandle, BufferState, BufferUsage,
-        ColorSpace, ColorTargetState, CullMode, Device, DeviceDesc, DynamicState,
-        GraphicsPipelineDesc, GraphicsPipelineHandle, MemoryKind, PipelineLayoutDesc,
-        PipelineLayoutHandle, PipelineStage, PresentMode, PresentResult, QueueHandle, QueueKind,
-        RenderPassHandle, RhiError, ShaderModuleDesc, ShaderModuleHandle, ShaderStage, SurfaceDesc,
-        SurfaceHandle, SwapchainDesc, TextureFormat, VertexAttribute, VertexBufferLayout,
-        VertexFormat, VertexStepMode, Viewport,
+        AccessFlags, ColorSpace, Device, DeviceDesc, DeviceType, MemoryKind, PipelineStage,
+        PresentMode, PresentResult, QueueHandle, QueueKind, SurfaceDesc, SurfaceHandle,
+        SwapchainDesc, TextureDesc, TextureDimension, TextureFormat, TextureHandle, TextureLayout,
+        TextureState, TextureUsage,
     };
 
     use super::PreviewOptions;
 
-    const VERTEX_BYTES: u64 = 36;
-    const VERTEX_BUFFERS_IN_FLIGHT: usize = 3;
+    /// Shader/material inputs for the preview pipeline. Desktop previews
+    /// compile Slang source at development time; Android previews load cooked
+    /// `.rasset` artifacts produced offline on the host.
+    #[allow(dead_code)]
+    pub(crate) enum PreviewAssets<'a> {
+        SlangSource {
+            shader_source: &'a str,
+            cluster_shader_source: &'a str,
+            visibility_cull_shader_source: &'a str,
+            shadow_shader_source: &'a str,
+            blit_shader_source: &'a str,
+            material_xml: &'a str,
+            mesh_json: &'a str,
+            texture_json: &'a str,
+            texture_pixels: &'a [u8],
+        },
+        Cooked {
+            vertex: Box<CookedShader>,
+            fragment: Box<CookedShader>,
+            cluster_shader: Option<Box<CookedShader>>,
+            visibility_cull_shader: Option<Box<CookedShader>>,
+            shadow_shader: Option<Box<CookedShader>>,
+            blit_vertex_shader: Option<Box<CookedShader>>,
+            blit_fragment_shader: Option<Box<CookedShader>>,
+            material: Box<CookedMaterial>,
+            mesh: RawMesh,
+            texture: RawTexture,
+        },
+    }
+
+    const PREVIEW_MESH_ASSET_ID: u64 = 1;
+    const PREVIEW_MATERIAL_ASSET_ID: u64 = 1;
+    const PREVIEW_TEXTURE_ASSET_ID: u64 = 2;
     const REFRESH_INTERVAL: Duration = Duration::from_micros(16_667);
 
     struct NoopDataRecorder;
@@ -158,172 +214,292 @@ mod platform {
         }
     }
 
-    struct TriangleRecorder {
-        pipeline_cache: RenderPipelineCache,
-        pipeline_layout: PipelineLayoutHandle,
-        vertex_shader: ShaderModuleHandle,
-        fragment_shader: ShaderModuleHandle,
-        format: TextureFormat,
-        vertex_buffers: Vec<BufferHandle>,
-        next_buffer: usize,
-        pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    struct PreviewScene {
+        world: World,
+        extractor: RenderExtractor,
+        camera_entity: Entity,
+        mesh_entity: Entity,
+        mesh_bounds: (Vec3, f32),
         started: Instant,
+        frame_number: u64,
     }
 
-    impl TriangleRecorder {
-        fn new(
-            device: &Device,
-            pipeline_cache: RenderPipelineCache,
-            pipeline_layout: PipelineLayoutHandle,
-            vertex_shader: ShaderModuleHandle,
-            fragment_shader: ShaderModuleHandle,
-            format: TextureFormat,
-        ) -> Result<Self, RhiError> {
-            let mut vertex_buffers = Vec::with_capacity(VERTEX_BUFFERS_IN_FLIGHT);
-            for _ in 0..VERTEX_BUFFERS_IN_FLIGHT {
-                match device.create_buffer(BufferDesc {
-                    size: VERTEX_BYTES,
-                    usage: BufferUsage::VERTEX,
-                    memory: MemoryKind::Upload,
-                    initial_state: BufferState::new(PipelineStage::NONE, AccessFlags::NONE),
-                }) {
-                    Ok(buffer) => vertex_buffers.push(buffer),
-                    Err(error) => {
-                        for buffer in vertex_buffers {
-                            let _ = device.destroy_buffer(buffer);
-                        }
-                        return Err(error);
-                    }
-                }
+    impl PreviewScene {
+        fn new(width: u32, height: u32) -> Result<Self, Box<dyn Error>> {
+            let mut world = World::new();
+            let extractor = RenderExtractor::new(&mut world)?;
+            let components = extractor.components();
+            let camera = Self::camera_component(width, height)?;
+            let mesh = MeshInstanceComponent::new(
+                Mat4::IDENTITY,
+                PREVIEW_MESH_ASSET_ID,
+                PREVIEW_MATERIAL_ASSET_ID,
+            )
+            .with_bounds(Vec3::ZERO, 2.0);
+            let light = DirectionalLightComponent::new(
+                Vec3::new(0.4, 0.8, 0.6),
+                Vec3::new(1.0, 0.95, 0.9),
+                1.25,
+            );
+            let point_light = PointLightComponent::new(
+                Vec3::new(1.4, 1.2, 2.2),
+                6.0,
+                Vec3::new(0.25, 0.55, 1.0),
+                4.0,
+            );
+            let mut buffer = CommandBuffer::new();
+            buffer.spawn_placeholder([ComponentValue::new(components.camera, camera.encode())]);
+            buffer
+                .spawn_placeholder([ComponentValue::new(components.mesh_instance, mesh.encode())]);
+            buffer.spawn_placeholder([ComponentValue::new(
+                components.directional_light,
+                light.encode(),
+            )]);
+            buffer.spawn_placeholder([ComponentValue::new(
+                components.point_light,
+                point_light.encode(),
+            )]);
+            let result = world.commit_one(&mut buffer);
+            if let Some(error) = result.errors.first() {
+                return Err(format!("preview scene setup failed: {}", error.message).into());
             }
+            let mut spawned = result.spawned.into_iter();
+            let camera_entity = spawned
+                .next()
+                .ok_or("preview scene did not spawn a camera entity")?;
+            let mesh_entity = spawned
+                .next()
+                .ok_or("preview scene did not spawn a mesh entity")?;
+            extractor.register_system(&mut world)?;
             Ok(Self {
-                pipeline_layout,
-                vertex_shader,
-                fragment_shader,
-                pipeline_cache,
-                format,
-                vertex_buffers,
-                next_buffer: 0,
-                pipeline: None,
+                world,
+                extractor,
+                camera_entity,
+                mesh_entity,
+                mesh_bounds: (Vec3::ZERO, 2.0),
                 started: Instant::now(),
+                frame_number: 0,
             })
         }
 
-        fn ensure_pipeline(
-            &mut self,
-            device: &Device,
-            render_pass: RenderPassHandle,
-        ) -> Result<GraphicsPipelineHandle, RhiError> {
-            if let Some((bound_render_pass, pipeline)) = self.pipeline
-                && bound_render_pass == render_pass
-            {
-                return Ok(pipeline);
-            }
-            if self.pipeline.take().is_some() {
-                self.pipeline_cache.clear_graphics_pipelines(device)?;
-            }
-            let mut desc =
-                GraphicsPipelineDesc::new(self.pipeline_layout, self.vertex_shader, render_pass);
-            desc.fragment_shader = Some(self.fragment_shader);
-            desc.color_targets = vec![ColorTargetState::new(self.format)];
-            desc.vertex_buffers = vec![VertexBufferLayout {
-                stride: 12,
-                step_mode: VertexStepMode::Vertex,
-                attributes: vec![VertexAttribute {
-                    location: 0,
-                    format: VertexFormat::Float32x3,
-                    offset: 0,
-                }],
-            }];
-            desc.rasterization.cull_mode = CullMode::None;
-            desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
-            let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
-            self.pipeline = Some((render_pass, pipeline));
-            Ok(pipeline)
+        fn camera_component(width: u32, height: u32) -> Result<CameraComponent, Box<dyn Error>> {
+            let aspect = width.max(1) as f32 / height.max(1) as f32;
+            let view = look_at_rh_zup(
+                Vec3::new(0.0, 0.0, 3.4),
+                Vec3::ZERO,
+                Vec3::new(0.0, 1.0, 0.0),
+            )?;
+            let projection =
+                perspective_rh_reverse_z(45.0f32.to_radians(), aspect, 0.1, Some(100.0))?;
+            Ok(CameraComponent::new(
+                projection * view,
+                Vec3::new(0.0, 0.0, 3.4),
+                [0.01, 0.015, 0.03, 1.0],
+            ))
         }
 
-        fn pipeline_cache_data(&self, device: &Device) -> Result<Vec<u8>, RhiError> {
-            self.pipeline_cache.pipeline_cache_data(device)
+        fn resize(&mut self, width: u32, height: u32) -> Result<(), Box<dyn Error>> {
+            let camera = Self::camera_component(width, height)?;
+            let components = self.extractor.components();
+            let mut buffer = CommandBuffer::new();
+            buffer.set_component(
+                self.camera_entity,
+                ComponentValue::new(components.camera, camera.encode()),
+            );
+            let result = self.world.commit_one(&mut buffer);
+            if let Some(error) = result.errors.first() {
+                return Err(format!("preview camera update failed: {}", error.message).into());
+            }
+            Ok(())
         }
 
-        fn destroy(mut self, device: &Device) -> Result<(), RhiError> {
-            self.pipeline = None;
-            self.pipeline_cache.destroy(device)?;
-            for buffer in self.vertex_buffers.drain(..) {
-                device.destroy_buffer(buffer)?;
+        fn update(&mut self, recorder: &mut ForwardSceneRenderer) -> Result<(), Box<dyn Error>> {
+            let time = self.started.elapsed().as_secs_f32();
+            self.frame_number = self.frame_number.wrapping_add(1);
+            let rotation = Quat::from_euler_xyz(Vec3::new(0.45, time * 0.9, time * 0.35));
+            let model =
+                Mat4::from_trs(Vec3::new(0.0, 0.0, 0.0), rotation, Vec3::new(1.0, 1.0, 1.0))?;
+            let components = self.extractor.components();
+            let mesh =
+                MeshInstanceComponent::new(model, PREVIEW_MESH_ASSET_ID, PREVIEW_MATERIAL_ASSET_ID)
+                    .with_bounds(self.mesh_bounds.0, self.mesh_bounds.1)
+                    .with_flags(MESH_INSTANCE_VISIBLE | MESH_INSTANCE_CAST_SHADOW);
+            let mut buffer = CommandBuffer::new();
+            buffer.set_component(
+                self.mesh_entity,
+                ComponentValue::new(components.mesh_instance, mesh.encode()),
+            );
+            let result = self.world.commit_one(&mut buffer);
+            if let Some(error) = result.errors.first() {
+                return Err(format!("preview mesh update failed: {}", error.message).into());
             }
+            self.extractor.set_request(RenderExtractRequest {
+                frame_number: self.frame_number,
+                time_seconds: time,
+                delta_seconds: 0.016,
+                reset_history: false,
+            });
+            let run = self.world.run_phase(Phase::RenderExtract, None)?;
+            if let Some(error) = run.errors.first() {
+                return Err(format!("preview render extract failed: {}", error.message).into());
+            }
+            recorder.set_frame_packet(self.extractor.packet());
+            recorder.set_tint([
+                0.08 * (time * 1.3).sin(),
+                0.08 * (time * 1.7 + 1.0).sin(),
+                0.08 * (time * 2.1 + 2.0).sin(),
+                0.0,
+            ]);
             Ok(())
         }
     }
 
-    impl PassRecorder for TriangleRecorder {
-        fn release_graphics_pipelines(&mut self, device: &Device) -> Result<(), RhiError> {
-            self.pipeline = None;
-            self.pipeline_cache.clear_graphics_pipelines(device)
-        }
+    #[cfg(windows)]
+    pub(crate) fn run_windows(options: PreviewOptions) -> Result<(), Box<dyn Error>> {
+        use resonate_wrapper_windows::{ResonateWindow, WindowConfig};
 
-        fn record_render_pass(
-            &mut self,
-            context: &RenderPassRecordContext<'_>,
-        ) -> Result<(), RhiError> {
-            let pipeline = self.ensure_pipeline(context.device, context.render_pass)?;
-            let area = context.render_area;
-            if area.width == 0 || area.height == 0 {
-                return Ok(());
-            }
-            let angle = self.started.elapsed().as_secs_f32() * 1.25;
-            let pulse = 0.62 + (angle * 0.7).sin() * 0.06;
-            let vertices = triangle_vertices(angle, pulse, area.width, area.height);
-            let buffer = self.vertex_buffers[self.next_buffer];
-            {
-                let mut mapping = context.device.map_buffer(buffer, 0, VERTEX_BYTES)?;
-                for (index, value) in vertices.iter().enumerate() {
-                    let offset = index * 4;
-                    mapping[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-                }
-                mapping.flush()?;
-            }
-            self.next_buffer = (self.next_buffer + 1) % self.vertex_buffers.len();
-            context.encoder.set_graphics_pipeline(pipeline)?;
-            context.encoder.set_viewport(Viewport {
-                x: area.x as f32,
-                y: area.y as f32,
-                width: area.width as f32,
-                height: area.height as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            })?;
-            context.encoder.set_scissor(area)?;
-            context.encoder.set_vertex_buffer(0, buffer, 0)?;
-            context.encoder.draw(3, 1, 0, 0)
-        }
-    }
-
-    fn triangle_vertices(angle: f32, radius: f32, width: u32, height: u32) -> [f32; 9] {
-        let aspect = width.max(1) as f32 / height.max(1) as f32;
-        let scale_x = if aspect > 1.0 { 1.0 / aspect } else { 1.0 };
-        let scale_y = if aspect < 1.0 { aspect } else { 1.0 };
-        let mut vertices = [0.0f32; 9];
-        for index in 0..3 {
-            let corner = angle + std::f32::consts::TAU * index as f32 / 3.0;
-            let (sin, cos) = corner.sin_cos();
-            vertices[index * 3] = radius * cos * scale_x;
-            vertices[index * 3 + 1] = radius * sin * scale_y;
-            vertices[index * 3 + 2] = 0.0;
-        }
-        vertices
-    }
-
-    pub fn run(options: PreviewOptions) -> Result<(), Box<dyn Error>> {
-        let platform = WindowsPlatform::create_window(
-            WindowDesc::new(options.title.clone(), options.width, options.height)
+        let window = ResonateWindow::create(
+            WindowConfig::new(options.title.clone(), options.width, options.height)
                 .with_visible(true)
                 .with_resizable(true),
         )?;
-        let (client_width, client_height) = platform.client_size();
+        let (client_width, client_height) = window.client_size();
         if client_width == 0 || client_height == 0 {
             return Err("window client area has zero size".into());
         }
+        run_with_platform(
+            window.backend(),
+            window.native_handle(),
+            client_width,
+            client_height,
+            options,
+            PreviewAssets::SlangSource {
+                shader_source: include_str!("../assets/preview_forward.slang"),
+                cluster_shader_source: include_str!("../assets/preview_cluster_build.slang"),
+                visibility_cull_shader_source: include_str!(
+                    "../assets/preview_visibility_cull.slang"
+                ),
+                shadow_shader_source: include_str!("../assets/preview_shadow.slang"),
+                blit_shader_source: include_str!("../assets/preview_blit.slang"),
+                material_xml: include_str!("../assets/preview_forward.rmat"),
+                mesh_json: include_str!("../assets/preview_mesh.mesh.json"),
+                texture_json: include_str!("../assets/preview_checkerboard.texture.json"),
+                texture_pixels: include_bytes!("../assets/preview_checkerboard.rgba"),
+            },
+        )
+    }
+
+    /// Load cooked preview assets from a packaged content directory through AssetService.
+    #[cfg(target_os = "android")]
+    pub(crate) fn load_cooked_preview_assets(
+        content_root: &std::path::Path,
+    ) -> Result<PreviewAssets<'static>, Box<dyn Error>> {
+        use resonate_assets::{
+            AssetFormatRegistry, AssetKindRegistry, AssetService, BlobStore, CatalogFile,
+            register_raw_file_types,
+        };
+        use resonate_render::image::COOKED_PNG_FORMAT;
+        use resonate_render::material::COOKED_MATERIAL_KIND;
+        use resonate_render::mesh::COOKED_MESH_FORMAT;
+        use resonate_render::shader::{COOKED_SHADER_FORMAT, ShaderStageKind};
+        use resonate_render::texture::{COOKED_TEXTURE_RAW_FORMAT, RawTexture};
+
+        let content_dir = if content_root.join("content").is_dir() {
+            content_root.join("content")
+        } else {
+            content_root.to_path_buf()
+        };
+        let catalog_path = content_dir.join("preview.rscat");
+        let catalog = CatalogFile::read_from_path(&catalog_path)?;
+        let store = BlobStore::open(&content_dir)?;
+        let mut kinds = AssetKindRegistry::new();
+        let mut formats = AssetFormatRegistry::new();
+        resonate_render::register_builtin_asset_types(&mut kinds, &mut formats)?;
+        register_raw_file_types(&mut kinds, &mut formats)?;
+        let mut service = AssetService::new(kinds, formats);
+        service.mount_content(&store, &catalog_path, 0)?;
+
+        let mut vertex = None;
+        let mut fragment = None;
+        let mut cluster = None;
+        let mut visibility_cull = None;
+        let mut shadow = None;
+        let mut blit_vertex = None;
+        let mut blit_fragment = None;
+        let mut material = None;
+        let mut mesh = None;
+        let mut texture = None;
+        for record in &catalog.records {
+            let decoded = service.load_decoded(record.id)?;
+            match record.format.as_str() {
+                COOKED_SHADER_FORMAT => {
+                    let shader = decoded.into_value::<CookedShader>()?;
+                    match shader.stage {
+                        ShaderStageKind::Vertex => {
+                            if shader.entry_point == "vsShadow" {
+                                shadow = Some(shader);
+                            } else if shader.entry_point == "vsBlit" {
+                                blit_vertex = Some(shader);
+                            } else {
+                                vertex = Some(shader);
+                            }
+                        }
+                        ShaderStageKind::Fragment => {
+                            if shader.entry_point == "fsBlit" {
+                                blit_fragment = Some(shader);
+                            } else {
+                                fragment = Some(shader);
+                            }
+                        }
+                        ShaderStageKind::Compute => {
+                            if shader.entry_point == "csCullInstances" {
+                                visibility_cull = Some(shader);
+                            } else {
+                                cluster = Some(shader);
+                            }
+                        }
+                    }
+                }
+                COOKED_MATERIAL_KIND => {
+                    material = Some(decoded.into_value::<CookedMaterial>()?);
+                }
+                COOKED_MESH_FORMAT => {
+                    mesh = Some(decoded.into_value::<RawMesh>()?);
+                }
+                COOKED_TEXTURE_RAW_FORMAT => {
+                    texture = Some(decoded.into_value::<RawTexture>()?);
+                }
+                COOKED_PNG_FORMAT => {}
+                _ => {}
+            }
+        }
+        let vertex = vertex.ok_or("cooked preview assets are missing a vertex shader")?;
+        let fragment = fragment.ok_or("cooked preview assets are missing a fragment shader")?;
+        let material = material.ok_or("cooked preview assets are missing a material")?;
+        let mesh = mesh.ok_or("cooked preview assets are missing a mesh")?;
+        let texture = texture.ok_or("cooked preview assets are missing a raw texture")?;
+        Ok(PreviewAssets::Cooked {
+            vertex: Box::new(vertex),
+            fragment: Box::new(fragment),
+            cluster_shader: cluster.map(Box::new),
+            visibility_cull_shader: visibility_cull.map(Box::new),
+            shadow_shader: shadow.map(Box::new),
+            blit_vertex_shader: blit_vertex.map(Box::new),
+            blit_fragment_shader: blit_fragment.map(Box::new),
+            material: Box::new(material),
+            mesh,
+            texture,
+        })
+    }
+
+    pub(crate) fn run_with_platform(
+        platform: &dyn PlatformBackend,
+        native_handle: usize,
+        client_width: u32,
+        client_height: u32,
+        options: PreviewOptions,
+        assets: PreviewAssets<'_>,
+    ) -> Result<(), Box<dyn Error>> {
         println!(
             "Resonate window preview: client {}x{}, close the window to exit, resize to test swapchain rebuild",
             client_width, client_height
@@ -339,11 +515,21 @@ mod platform {
         let Some(adapter) = instance.adapters().first() else {
             return Err("Vulkan instance reported no physical devices".into());
         };
-        println!(
+        let adapter_description = format!(
             "adapter: {} ({:?}), backend: {:?}",
             adapter.name,
             adapter.device_type,
             instance.backend()
+        );
+        println!("{adapter_description}");
+        #[cfg(target_os = "android")]
+        resonate_platform::android_log(
+            resonate_platform::ANDROID_LOG_INFO,
+            "ResonateSmoke",
+            &format!(
+                "{adapter_description}, vendor=0x{:04x}, device=0x{:04x}, features={:?}",
+                adapter.vendor_id, adapter.device_id, adapter.caps.features
+            ),
         );
         let device = instance.create_device(
             0,
@@ -353,11 +539,8 @@ mod platform {
         )?;
         let graphics_queue = device.create_queue(QueueKind::Graphics)?;
 
-        let probe_surface = device.create_surface(SurfaceDesc::new(
-            platform.raw_handle() as usize,
-            client_width,
-            client_height,
-        ))?;
+        let probe_surface =
+            device.create_surface(SurfaceDesc::new(native_handle, client_width, client_height))?;
         let surfaces = device.surface_caps(probe_surface);
         let _ = device.destroy_surface(probe_surface);
         let surface_caps = surfaces?;
@@ -398,7 +581,7 @@ mod platform {
         let presenter = Presenter::new(
             &device,
             graphics_queue,
-            SurfaceDesc::new(platform.raw_handle() as usize, client_width, client_height),
+            SurfaceDesc::new(native_handle, client_width, client_height),
             SwapchainDesc::new(SurfaceHandle::INVALID)
                 .with_format(format)
                 .with_color_space(color_space)
@@ -427,55 +610,74 @@ mod platform {
             swapchain_info.image_count
         );
 
-        let mut graph = RenderGraph::new();
-        let present_resource = graph.create_resource(
-            ResourceDesc::new(
-                "present.image",
-                ResourceKind::Texture2D,
-                ResourceLifetime::External,
-            )
-            .with_size(SizeExpr::ViewportScale {
-                numerator: 1,
-                denominator: 1,
-            })
-            .with_formats([format])
-            .with_initial_state(ResourceState::Present),
+        let quality = if adapter.device_type == DeviceType::DiscreteGpu {
+            ForwardQuality::Main
+        } else {
+            ForwardQuality::Low
+        };
+        let depth_format = ForwardPipelineConfig::preferred_depth_format(&device.caps())
+            .ok_or("device reports no supported depth format")?;
+        let has_cluster_compute = match &assets {
+            PreviewAssets::SlangSource {
+                cluster_shader_source,
+                ..
+            } => !cluster_shader_source.trim().is_empty(),
+            PreviewAssets::Cooked { cluster_shader, .. } => cluster_shader.is_some(),
+        };
+        let has_visibility_cull = match &assets {
+            PreviewAssets::SlangSource {
+                visibility_cull_shader_source,
+                ..
+            } => !visibility_cull_shader_source.trim().is_empty(),
+            PreviewAssets::Cooked {
+                visibility_cull_shader,
+                ..
+            } => visibility_cull_shader.is_some(),
+        };
+        let has_shadow = match &assets {
+            PreviewAssets::SlangSource {
+                shadow_shader_source,
+                ..
+            } => !shadow_shader_source.trim().is_empty(),
+            PreviewAssets::Cooked { shadow_shader, .. } => shadow_shader.is_some(),
+        };
+        let has_blit = match &assets {
+            PreviewAssets::SlangSource {
+                blit_shader_source, ..
+            } => !blit_shader_source.trim().is_empty(),
+            PreviewAssets::Cooked {
+                blit_vertex_shader,
+                blit_fragment_shader,
+                ..
+            } => blit_vertex_shader.is_some() && blit_fragment_shader.is_some(),
+        };
+        let render_scale = options.render_scale;
+        let present_blit = render_scale < 1.0;
+        if present_blit && !has_blit {
+            return Err("render scale below 1.0 requires the present blit shader assets".into());
+        }
+        let forward = ForwardPipeline::build(
+            ForwardPipelineConfig::for_quality(format, depth_format, quality)
+                .with_cluster_build_compute(has_cluster_compute)
+                .with_visibility_cull(has_visibility_cull)
+                .with_directional_shadow(has_shadow)
+                .with_present_blit(present_blit),
         )?;
-        graph.add_pass(
-            PassDesc::new("present-color", PassKind::Graphics)
-                .write_with(
-                    present_resource,
-                    ResourceAccess::ColorAttachmentWrite {
-                        load: AttachmentLoadOp::Clear,
-                        store: AttachmentStoreOp::Store,
-                    },
-                )
-                .side_effect(),
-        )?;
-        graph.add_pass(
-            PassDesc::new("present-transition", PassKind::Transfer)
-                .read_with(present_resource, ResourceAccess::Present)
-                .side_effect(),
-        )?;
-        let plan = graph.compile_with_options(
-            resonate_render::graph::GraphCompileOptions::from_device_caps(&device.caps()),
-        )?;
-        let resolution = graph.resolve_with_caps(
-            resonate_render::graph::ViewportExtent {
-                width: swapchain_info.width,
-                height: swapchain_info.height,
-            },
-            &device.caps(),
-        )?;
-        let mut frame_loop = RenderFrameLoop::new(
-            &device,
-            presenter,
-            &graph,
-            &plan,
-            &resolution,
-            std::collections::BTreeMap::new(),
-            present_resource,
-        )?;
+        println!(
+            "forward pipeline: {:?} (depth {:?}, {} passes, cluster compute {}, visibility cull {}, directional shadow {}, present blit {}, render scale {:.2})",
+            forward.path(),
+            depth_format,
+            forward.graph().pass_count(),
+            if has_cluster_compute { "on" } else { "off" },
+            if has_visibility_cull { "on" } else { "off" },
+            if has_shadow { "on" } else { "off" },
+            if present_blit { "on" } else { "off" },
+            render_scale
+        );
+        let graph = forward.graph();
+        let render_extent =
+            scaled_viewport(swapchain_info.width, swapchain_info.height, render_scale);
+        let (plan, resolution) = forward.compile(render_extent, &device.caps())?;
 
         let pipeline_cache_path = options.pipeline_cache.as_ref().map(PathBuf::from);
         let mut initial_cache_data = Vec::new();
@@ -506,38 +708,206 @@ mod platform {
                 }
             }
         }
-        let mut pipeline_cache =
-            RenderPipelineCache::with_pipeline_cache(&device, initial_cache_data)?;
-        let vertex_shader = pipeline_cache.shader_module(
+        let (
+            shaders,
+            material,
+            mesh,
+            texture,
+            cluster_shader,
+            visibility_cull_shader,
+            shadow_shader,
+            blit_shaders,
+        ) = match assets {
+            PreviewAssets::SlangSource {
+                shader_source,
+                cluster_shader_source,
+                visibility_cull_shader_source,
+                shadow_shader_source,
+                blit_shader_source,
+                material_xml,
+                mesh_json,
+                texture_json,
+                texture_pixels,
+            } => {
+                let slangc = SlangCompiler::discover()
+                    .map_err(|error| format!("Slang preview pipeline requires slangc: {error}"))?;
+                let vertex_shader = slangc.compile_vulkan_spirv_source(
+                    shader_source,
+                    "preview_forward",
+                    "vsMain",
+                    ShaderStageKind::Vertex,
+                )?;
+                let fragment_shader = slangc.compile_vulkan_spirv_source(
+                    shader_source,
+                    "preview_forward",
+                    "fsMain",
+                    ShaderStageKind::Fragment,
+                )?;
+                let shaders = MaterialShaderPair::new(vertex_shader, fragment_shader)?;
+                let cluster_shader = if cluster_shader_source.trim().is_empty() {
+                    None
+                } else {
+                    Some(slangc.compile_vulkan_spirv_source(
+                        cluster_shader_source,
+                        "preview_cluster_build",
+                        "csBuildClusters",
+                        ShaderStageKind::Compute,
+                    )?)
+                };
+                let visibility_cull_shader = if visibility_cull_shader_source.trim().is_empty() {
+                    None
+                } else {
+                    Some(slangc.compile_vulkan_spirv_source(
+                        visibility_cull_shader_source,
+                        "preview_visibility_cull",
+                        "csCullInstances",
+                        ShaderStageKind::Compute,
+                    )?)
+                };
+                let shadow_shader = if shadow_shader_source.trim().is_empty() {
+                    None
+                } else {
+                    Some(slangc.compile_vulkan_spirv_source(
+                        shadow_shader_source,
+                        "preview_shadow",
+                        "vsShadow",
+                        ShaderStageKind::Vertex,
+                    )?)
+                };
+                let blit_shaders = if blit_shader_source.trim().is_empty() {
+                    None
+                } else {
+                    let vs = slangc.compile_vulkan_spirv_source(
+                        blit_shader_source,
+                        "preview_blit",
+                        "vsBlit",
+                        ShaderStageKind::Vertex,
+                    )?;
+                    let fs = slangc.compile_vulkan_spirv_source(
+                        blit_shader_source,
+                        "preview_blit",
+                        "fsBlit",
+                        ShaderStageKind::Fragment,
+                    )?;
+                    Some((vs, fs))
+                };
+                let material_definition = parse_material_str("preview.rmat", material_xml)?;
+                let mesh = parse_raw_mesh_json(mesh_json)?;
+                let texture = parse_raw_texture_source_parts(texture_json, texture_pixels)?;
+                (
+                    shaders,
+                    MaterialInstance::new(material_definition)?,
+                    mesh,
+                    texture,
+                    cluster_shader,
+                    visibility_cull_shader,
+                    shadow_shader,
+                    blit_shaders,
+                )
+            }
+            PreviewAssets::Cooked {
+                vertex,
+                fragment,
+                cluster_shader,
+                visibility_cull_shader,
+                shadow_shader,
+                blit_vertex_shader,
+                blit_fragment_shader,
+                material,
+                mesh,
+                texture,
+            } => {
+                let shaders = MaterialShaderPair::new(*vertex, *fragment)?;
+                let material = MaterialInstance::from_cooked(&material)?;
+                let blit_shaders = match (blit_vertex_shader, blit_fragment_shader) {
+                    (Some(vertex), Some(fragment)) => Some((*vertex, *fragment)),
+                    _ => None,
+                };
+                (
+                    shaders,
+                    material,
+                    mesh,
+                    texture,
+                    cluster_shader.map(|shader| *shader),
+                    visibility_cull_shader.map(|shader| *shader),
+                    shadow_shader.map(|shader| *shader),
+                    blit_shaders,
+                )
+            }
+        };
+        let mut textures = GpuTextureCache::new();
+        textures.upload(&device, graphics_queue, PREVIEW_TEXTURE_ASSET_ID, &texture)?;
+        let mut recorder = ForwardSceneRenderer::new(
             &device,
-            ShaderModuleDesc::new("main", ShaderStage::Vertex, VERTEX_SPIRV.to_vec()),
+            shaders,
+            material,
+            textures,
+            initial_cache_data,
+            forward.forward_pass(),
         )?;
-        let fragment_shader = pipeline_cache.shader_module(
+        recorder.set_depth_prepass_pass(forward.depth_prepass_pass());
+        let has_compute_shader = cluster_shader.is_some() || visibility_cull_shader.is_some();
+        if let Some(cluster_shader) = cluster_shader {
+            recorder.set_cluster_compute_shader(&device, cluster_shader)?;
+            recorder.set_cluster_build_pass(forward.cluster_build_pass());
+        }
+        if let Some(visibility_cull_shader) = visibility_cull_shader {
+            recorder.set_visibility_cull_shader(&device, visibility_cull_shader)?;
+            recorder.set_visibility_cull_pass(forward.visibility_cull_pass());
+        }
+        if let Some(shadow_shader) = shadow_shader {
+            recorder.set_shadow_shader(&device, shadow_shader)?;
+            recorder.set_shadow_pass(forward.shadow_pass());
+        }
+        if let Some((blit_vertex, blit_fragment)) = blit_shaders {
+            recorder.set_present_blit_shader(&device, blit_vertex, blit_fragment)?;
+            recorder.set_present_blit_pass(forward.present_blit_pass());
+        }
+        if has_compute_shader || has_shadow || present_blit {
+            recorder.set_scene_viewport(render_extent);
+        }
+        recorder.upload_mesh(&device, PREVIEW_MESH_ASSET_ID, &mesh)?;
+        let mut scene = PreviewScene::new(render_extent.width, render_extent.height)?;
+        let scene_color_resource = forward.scene_color_resource();
+        let mut offscreen_target = None;
+        let mut base_external = std::collections::BTreeMap::new();
+        if let Some(resource) = scene_color_resource {
+            let texture =
+                create_render_target(&device, render_extent.width, render_extent.height, format)?;
+            recorder.set_present_blit_target(&device, Some(texture))?;
+            offscreen_target = Some(texture);
+            base_external.insert(resource, GpuResource::Texture(texture));
+        }
+        if let Some(resource) = forward.shadow_map_resource()
+            && let Some(texture) = recorder.shadow_map_texture()
+        {
+            base_external.insert(resource, GpuResource::Texture(texture));
+        }
+        let mut frame_loop = RenderFrameLoop::new(
             &device,
-            ShaderModuleDesc::new("main", ShaderStage::Fragment, FRAGMENT_SPIRV.to_vec()),
-        )?;
-        let binding_layout = pipeline_cache.binding_layout(&device, BindingLayoutDesc::new())?;
-        let pipeline_layout =
-            pipeline_cache.pipeline_layout(&device, PipelineLayoutDesc::new(binding_layout))?;
-        let mut recorder = TriangleRecorder::new(
-            &device,
-            pipeline_cache,
-            pipeline_layout,
-            vertex_shader,
-            fragment_shader,
-            swapchain_info.format,
+            presenter,
+            graph,
+            &plan,
+            &resolution,
+            base_external,
+            forward.present_resource(),
         )?;
         let mut data_recorder = NoopDataRecorder;
 
-        let backend: &dyn PlatformBackend = &platform;
         let outcome = run_event_loop(
-            backend,
+            platform,
             &device,
             &mut frame_loop,
             graphics_queue,
-            &graph,
+            graph,
             &mut recorder,
+            &mut scene,
             &mut data_recorder,
+            forward.shadow_map_resource(),
+            scene_color_resource,
+            &mut offscreen_target,
+            format,
+            render_scale,
             options.frames,
         );
 
@@ -579,6 +949,13 @@ mod platform {
                 .destroy(&device)
                 .map_err(|error| Box::new(error) as Box<dyn Error>),
         );
+        if let Some(texture) = offscreen_target {
+            record_cleanup(
+                device
+                    .destroy_texture(texture)
+                    .map_err(|error| Box::new(error) as Box<dyn Error>),
+            );
+        }
         record_cleanup(
             device
                 .destroy_queue(graphics_queue)
@@ -608,6 +985,70 @@ mod platform {
         Ok(())
     }
 
+    fn scaled_viewport(width: u32, height: u32, scale: f32) -> ViewportExtent {
+        ViewportExtent {
+            width: ((width as f32 * scale).round() as u32).clamp(1, width.max(1)),
+            height: ((height as f32 * scale).round() as u32).clamp(1, height.max(1)),
+        }
+    }
+
+    fn create_render_target(
+        device: &Device,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+    ) -> Result<TextureHandle, Box<dyn Error>> {
+        Ok(device.create_texture(TextureDesc {
+            dimension: TextureDimension::D2,
+            width,
+            height,
+            depth_or_layers: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            format,
+            usage: TextureUsage::COLOR_ATTACHMENT | TextureUsage::SAMPLED,
+            memory: MemoryKind::DeviceLocal,
+            initial_state: TextureState::new(
+                PipelineStage::NONE,
+                AccessFlags::NONE,
+                TextureLayout::Undefined,
+            ),
+        })?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_scene_color_target(
+        device: &Device,
+        frame_loop: &mut RenderFrameLoop,
+        graph: &RenderGraph,
+        recorder: &mut ForwardSceneRenderer,
+        scene_color_resource: Option<ResourceId>,
+        target: &mut Option<TextureHandle>,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        scale: f32,
+    ) -> Result<ViewportExtent, Box<dyn Error>> {
+        let extent = scaled_viewport(width, height, scale);
+        if let Some(resource) = scene_color_resource {
+            let new_target = create_render_target(device, extent.width, extent.height, format)?;
+            if let Err(error) = recorder.set_present_blit_target(device, Some(new_target)) {
+                let _ = device.destroy_texture(new_target);
+                return Err(error.into());
+            }
+            frame_loop
+                .base_external_mut()
+                .insert(resource, GpuResource::Texture(new_target));
+            let resolution = graph.resolve_with_caps(extent, &device.caps())?;
+            frame_loop.set_resolution(device, graph, &resolution)?;
+            let old = target.replace(new_target);
+            if let Some(old) = old {
+                device.destroy_texture(old)?;
+            }
+        }
+        Ok(extent)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_event_loop(
         platform: &dyn PlatformBackend,
@@ -615,8 +1056,14 @@ mod platform {
         frame_loop: &mut RenderFrameLoop,
         graphics_queue: QueueHandle,
         graph: &RenderGraph,
-        recorder: &mut TriangleRecorder,
+        recorder: &mut ForwardSceneRenderer,
+        scene: &mut PreviewScene,
         data_recorder: &mut NoopDataRecorder,
+        shadow_map_resource: Option<ResourceId>,
+        scene_color_resource: Option<ResourceId>,
+        offscreen_target: &mut Option<TextureHandle>,
+        render_format: TextureFormat,
+        render_scale: f32,
         max_frames: Option<u64>,
     ) -> Result<(), Box<dyn Error>> {
         let mut waiter = PlatformFrameWait::new(platform);
@@ -643,11 +1090,28 @@ mod platform {
             if let Some((width, height)) = resized {
                 let current = frame_loop.presenter().info();
                 if width != current.width || height != current.height {
-                    let info =
-                        frame_loop.resize_and_resolve(device, graph, width, height, recorder)?;
+                    let info = if scene_color_resource.is_some() {
+                        frame_loop.resize(device, width, height, recorder)?
+                    } else {
+                        frame_loop.resize_and_resolve(device, graph, width, height, recorder)?
+                    };
+                    let extent = refresh_scene_color_target(
+                        device,
+                        frame_loop,
+                        graph,
+                        recorder,
+                        scene_color_resource,
+                        offscreen_target,
+                        info.width,
+                        info.height,
+                        render_format,
+                        render_scale,
+                    )?;
+                    scene.resize(extent.width, extent.height)?;
+                    recorder.set_scene_viewport(extent);
                     println!(
-                        "resized: {}x{} (format {:?})",
-                        info.width, info.height, info.format
+                        "resized: {}x{} (format {:?}, render {}x{})",
+                        info.width, info.height, info.format, extent.width, extent.height
                     );
                 }
             }
@@ -655,6 +1119,14 @@ mod platform {
                 && presented >= limit
             {
                 break;
+            }
+            scene.update(recorder)?;
+            if let Some(resource) = shadow_map_resource
+                && let Some(texture) = recorder.shadow_map_texture()
+            {
+                frame_loop
+                    .base_external_mut()
+                    .insert(resource, GpuResource::Texture(texture));
             }
             let now = waiter.now();
             match frame_loop.render_frame_with_wait(
@@ -672,15 +1144,29 @@ mod platform {
                     if result != PresentResult::Presented || frame_loop.presenter().needs_recreate()
                     {
                         let info = frame_loop.recreate(device, recorder)?;
+                        let extent = refresh_scene_color_target(
+                            device,
+                            frame_loop,
+                            graph,
+                            recorder,
+                            scene_color_resource,
+                            offscreen_target,
+                            info.width,
+                            info.height,
+                            render_format,
+                            render_scale,
+                        )?;
+                        scene.resize(extent.width, extent.height)?;
+                        recorder.set_scene_viewport(extent);
                         println!(
-                            "recreated after present {:?}: {}x{}",
-                            result, info.width, info.height
+                            "recreated after present {:?}: {}x{} (render {}x{})",
+                            result, info.width, info.height, extent.width, extent.height
                         );
                     }
                     if report_start.elapsed() >= Duration::from_secs(1) {
                         let info = frame_loop.presenter().info();
                         let elapsed = report_start.elapsed().as_secs_f32();
-                        println!(
+                        let message = format!(
                             "frame={} fps={:.1} image={} size={}x{} format={:?}",
                             presented,
                             report_frames as f32 / elapsed,
@@ -688,6 +1174,13 @@ mod platform {
                             info.width,
                             info.height,
                             info.format
+                        );
+                        println!("{message}");
+                        #[cfg(target_os = "android")]
+                        resonate_platform::android_log(
+                            resonate_platform::ANDROID_LOG_INFO,
+                            "ResonateSmoke",
+                            &message,
                         );
                         report_start = Instant::now();
                         report_frames = 0;
@@ -698,64 +1191,27 @@ mod platform {
                 }
                 FrameOutcome::OutOfDate => {
                     let info = frame_loop.recreate(device, recorder)?;
+                    let extent = refresh_scene_color_target(
+                        device,
+                        frame_loop,
+                        graph,
+                        recorder,
+                        scene_color_resource,
+                        offscreen_target,
+                        info.width,
+                        info.height,
+                        render_format,
+                        render_scale,
+                    )?;
+                    scene.resize(extent.width, extent.height)?;
+                    recorder.set_scene_viewport(extent);
                     println!(
-                        "recreated out-of-date swapchain: {}x{}",
-                        info.width, info.height
+                        "recreated out-of-date swapchain: {}x{} (render {}x{})",
+                        info.width, info.height, extent.width, extent.height
                     );
                 }
             }
         }
         Ok(())
     }
-
-    const VERTEX_SPIRV: &[u8] = &[
-        3, 2, 35, 7, 0, 5, 1, 0, 11, 0, 8, 0, 27, 0, 0, 0, 0, 0, 0, 0, 17, 0, 2, 0, 1, 0, 0, 0, 11,
-        0, 6, 0, 1, 0, 0, 0, 71, 76, 83, 76, 46, 115, 116, 100, 46, 52, 53, 48, 0, 0, 0, 0, 14, 0,
-        3, 0, 0, 0, 0, 0, 1, 0, 0, 0, 15, 0, 7, 0, 0, 0, 0, 0, 4, 0, 0, 0, 109, 97, 105, 110, 0, 0,
-        0, 0, 13, 0, 0, 0, 18, 0, 0, 0, 3, 0, 3, 0, 2, 0, 0, 0, 194, 1, 0, 0, 5, 0, 4, 0, 4, 0, 0,
-        0, 109, 97, 105, 110, 0, 0, 0, 0, 5, 0, 6, 0, 11, 0, 0, 0, 103, 108, 95, 80, 101, 114, 86,
-        101, 114, 116, 101, 120, 0, 0, 0, 0, 6, 0, 6, 0, 11, 0, 0, 0, 0, 0, 0, 0, 103, 108, 95, 80,
-        111, 115, 105, 116, 105, 111, 110, 0, 6, 0, 7, 0, 11, 0, 0, 0, 1, 0, 0, 0, 103, 108, 95,
-        80, 111, 105, 110, 116, 83, 105, 122, 101, 0, 0, 0, 0, 6, 0, 7, 0, 11, 0, 0, 0, 2, 0, 0, 0,
-        103, 108, 95, 67, 108, 105, 112, 68, 105, 115, 116, 97, 110, 99, 101, 0, 6, 0, 7, 0, 11, 0,
-        0, 0, 3, 0, 0, 0, 103, 108, 95, 67, 117, 108, 108, 68, 105, 115, 116, 97, 110, 99, 101, 0,
-        5, 0, 3, 0, 13, 0, 0, 0, 0, 0, 0, 0, 5, 0, 5, 0, 18, 0, 0, 0, 112, 111, 115, 105, 116, 105,
-        111, 110, 0, 0, 0, 0, 71, 0, 3, 0, 11, 0, 0, 0, 2, 0, 0, 0, 72, 0, 5, 0, 11, 0, 0, 0, 0, 0,
-        0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 72, 0, 5, 0, 11, 0, 0, 0, 1, 0, 0, 0, 11, 0, 0, 0, 1, 0, 0,
-        0, 72, 0, 5, 0, 11, 0, 0, 0, 2, 0, 0, 0, 11, 0, 0, 0, 3, 0, 0, 0, 72, 0, 5, 0, 11, 0, 0, 0,
-        3, 0, 0, 0, 11, 0, 0, 0, 4, 0, 0, 0, 71, 0, 4, 0, 18, 0, 0, 0, 30, 0, 0, 0, 0, 0, 0, 0, 19,
-        0, 2, 0, 2, 0, 0, 0, 33, 0, 3, 0, 3, 0, 0, 0, 2, 0, 0, 0, 22, 0, 3, 0, 6, 0, 0, 0, 32, 0,
-        0, 0, 23, 0, 4, 0, 7, 0, 0, 0, 6, 0, 0, 0, 4, 0, 0, 0, 21, 0, 4, 0, 8, 0, 0, 0, 32, 0, 0,
-        0, 0, 0, 0, 0, 43, 0, 4, 0, 8, 0, 0, 0, 9, 0, 0, 0, 1, 0, 0, 0, 28, 0, 4, 0, 10, 0, 0, 0,
-        6, 0, 0, 0, 9, 0, 0, 0, 30, 0, 6, 0, 11, 0, 0, 0, 7, 0, 0, 0, 6, 0, 0, 0, 10, 0, 0, 0, 10,
-        0, 0, 0, 32, 0, 4, 0, 12, 0, 0, 0, 3, 0, 0, 0, 11, 0, 0, 0, 59, 0, 4, 0, 12, 0, 0, 0, 13,
-        0, 0, 0, 3, 0, 0, 0, 21, 0, 4, 0, 14, 0, 0, 0, 32, 0, 0, 0, 1, 0, 0, 0, 43, 0, 4, 0, 14, 0,
-        0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 23, 0, 4, 0, 16, 0, 0, 0, 6, 0, 0, 0, 3, 0, 0, 0, 32, 0, 4,
-        0, 17, 0, 0, 0, 1, 0, 0, 0, 16, 0, 0, 0, 59, 0, 4, 0, 17, 0, 0, 0, 18, 0, 0, 0, 1, 0, 0, 0,
-        43, 0, 4, 0, 6, 0, 0, 0, 20, 0, 0, 0, 0, 0, 128, 63, 32, 0, 4, 0, 25, 0, 0, 0, 3, 0, 0, 0,
-        7, 0, 0, 0, 54, 0, 5, 0, 2, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 248, 0, 2, 0, 5,
-        0, 0, 0, 61, 0, 4, 0, 16, 0, 0, 0, 19, 0, 0, 0, 18, 0, 0, 0, 81, 0, 5, 0, 6, 0, 0, 0, 21,
-        0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 81, 0, 5, 0, 6, 0, 0, 0, 22, 0, 0, 0, 19, 0, 0, 0, 1, 0,
-        0, 0, 81, 0, 5, 0, 6, 0, 0, 0, 23, 0, 0, 0, 19, 0, 0, 0, 2, 0, 0, 0, 80, 0, 7, 0, 7, 0, 0,
-        0, 24, 0, 0, 0, 21, 0, 0, 0, 22, 0, 0, 0, 23, 0, 0, 0, 20, 0, 0, 0, 65, 0, 5, 0, 25, 0, 0,
-        0, 26, 0, 0, 0, 13, 0, 0, 0, 15, 0, 0, 0, 62, 0, 3, 0, 26, 0, 0, 0, 24, 0, 0, 0, 253, 0, 1,
-        0, 56, 0, 1, 0,
-    ];
-
-    const FRAGMENT_SPIRV: &[u8] = &[
-        3, 2, 35, 7, 0, 5, 1, 0, 11, 0, 8, 0, 15, 0, 0, 0, 0, 0, 0, 0, 17, 0, 2, 0, 1, 0, 0, 0, 11,
-        0, 6, 0, 1, 0, 0, 0, 71, 76, 83, 76, 46, 115, 116, 100, 46, 52, 53, 48, 0, 0, 0, 0, 14, 0,
-        3, 0, 0, 0, 0, 0, 1, 0, 0, 0, 15, 0, 6, 0, 4, 0, 0, 0, 4, 0, 0, 0, 109, 97, 105, 110, 0, 0,
-        0, 0, 9, 0, 0, 0, 16, 0, 3, 0, 4, 0, 0, 0, 7, 0, 0, 0, 3, 0, 3, 0, 2, 0, 0, 0, 194, 1, 0,
-        0, 5, 0, 4, 0, 4, 0, 0, 0, 109, 97, 105, 110, 0, 0, 0, 0, 5, 0, 5, 0, 9, 0, 0, 0, 111, 117,
-        116, 67, 111, 108, 111, 114, 0, 0, 0, 0, 71, 0, 4, 0, 9, 0, 0, 0, 30, 0, 0, 0, 0, 0, 0, 0,
-        19, 0, 2, 0, 2, 0, 0, 0, 33, 0, 3, 0, 3, 0, 0, 0, 2, 0, 0, 0, 22, 0, 3, 0, 6, 0, 0, 0, 32,
-        0, 0, 0, 23, 0, 4, 0, 7, 0, 0, 0, 6, 0, 0, 0, 4, 0, 0, 0, 32, 0, 4, 0, 8, 0, 0, 0, 3, 0, 0,
-        0, 7, 0, 0, 0, 59, 0, 4, 0, 8, 0, 0, 0, 9, 0, 0, 0, 3, 0, 0, 0, 43, 0, 4, 0, 6, 0, 0, 0,
-        10, 0, 0, 0, 0, 0, 128, 62, 43, 0, 4, 0, 6, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 63, 43, 0, 4, 0,
-        6, 0, 0, 0, 12, 0, 0, 0, 0, 0, 64, 63, 43, 0, 4, 0, 6, 0, 0, 0, 13, 0, 0, 0, 0, 0, 128, 63,
-        44, 0, 7, 0, 7, 0, 0, 0, 14, 0, 0, 0, 10, 0, 0, 0, 11, 0, 0, 0, 12, 0, 0, 0, 13, 0, 0, 0,
-        54, 0, 5, 0, 2, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 248, 0, 2, 0, 5, 0, 0, 0, 62,
-        0, 3, 0, 9, 0, 0, 0, 14, 0, 0, 0, 253, 0, 1, 0, 56, 0, 1, 0,
-    ];
 }

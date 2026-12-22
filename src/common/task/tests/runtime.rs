@@ -286,3 +286,55 @@ fn parallel_for_mut_touches_disjoint_chunks() {
         Err(ParallelForError::InvalidChunkSize)
     );
 }
+
+#[test]
+fn assist_keeps_ungrouped_and_grouped_queues_separate() {
+    let rt = TaskRuntime::new(test_config(0, 1));
+    let group = TaskGroup::new("grouped");
+    let ungrouped_ran = Arc::new(AtomicBool::new(false));
+    let grouped_ran = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&ungrouped_ran);
+    let ungrouped = rt.spawn(Priority::Normal, None, "ungrouped", move |_| {
+        flag.store(true, Ordering::SeqCst);
+    });
+    let flag = Arc::clone(&grouped_ran);
+    let grouped = rt.spawn(
+        Priority::Normal,
+        Some(group.clone()),
+        "grouped",
+        move |_| {
+            flag.store(true, Ordering::SeqCst);
+        },
+    );
+
+    let exact_ungrouped = AssistPolicy::exact(PrioritySet::NONE.with(Priority::Normal), None);
+    assert!(rt.assist_one(exact_ungrouped.clone()));
+    assert!(ungrouped.is_zero());
+    assert!(ungrouped_ran.load(Ordering::SeqCst));
+    assert!(!grouped.is_zero());
+    assert!(!grouped_ran.load(Ordering::SeqCst));
+    assert!(!rt.assist_one(exact_ungrouped));
+
+    let exact_group = AssistPolicy::exact(PrioritySet::NONE.with(Priority::Normal), Some(group));
+    assert!(rt.assist_one(exact_group));
+    assert!(grouped.is_zero());
+    assert!(grouped_ran.load(Ordering::SeqCst));
+}
+
+#[test]
+fn parallel_for_with_group_runs_on_workers() {
+    let rt = TaskRuntime::new(test_config(4, 2));
+    let group = TaskGroup::new("parallel-group");
+    let total = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&total);
+    rt.parallel_for(
+        0..4096,
+        ParallelForConfig::new(32, Priority::Normal).with_group(group),
+        move |_index, range| {
+            counter.fetch_add(range.len(), Ordering::Relaxed);
+        },
+        || {},
+    )
+    .unwrap();
+    assert_eq!(total.load(Ordering::Relaxed), 4096);
+}

@@ -13,8 +13,8 @@ use resonate_rhi::{
 };
 use thiserror::Error;
 
-const BLOB_MAGIC: &[u8; 8] = b"RSPLCCH3";
-const BLOB_VERSION: u32 = 3;
+const BLOB_MAGIC: &[u8; 8] = b"RSPLCCH1";
+const BLOB_VERSION: u32 = 1;
 const BLOB_HEADER_LEN: usize = 52;
 const BLOB_HASH_LEN: usize = 32;
 /// Maximum accepted native pipeline cache payload size.

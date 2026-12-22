@@ -9,6 +9,8 @@ use resonate_events::{ConnectionSpec, EventRouter, OverflowPolicy, PortDesc, Por
 use resonate_runtime::Session;
 use resonate_schemas::{ComponentType, TypeLayout, stable_type_id};
 
+mod bench;
+
 fn health_component() -> ComponentType {
     let qualified = "smoke.Health";
     ComponentType {
@@ -25,7 +27,7 @@ fn health_component() -> ComponentType {
     }
 }
 
-mod window_preview;
+use resonate_smoke::window_preview;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -57,6 +59,8 @@ fn main() {
     session_benchmark();
     event_router_benchmark();
     asset_benchmark();
+    bench::container_benchmark();
+    bench::task_benchmark();
 }
 
 fn ecs_benchmark() {
@@ -264,6 +268,9 @@ window options:
     --validation        enable VK_LAYER_KHRONOS_validation when available
     --pipeline-cache <path>
                         load/save a persisted pipeline cache blob
+    --render-scale <scale>
+                        internal render scale in [0.25, 1.0] (default 1.0);
+                        values below 1.0 render offscreen and blit fullscreen
     --help, -h          show this help"
     );
 }

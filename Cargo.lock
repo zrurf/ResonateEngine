@@ -175,6 +175,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e71406cd8807725f7ac2f999a4cdd32e98f829fdf65f528343cebf945e41df1e"
+dependencies = [
+ "crossbeam-channel",
+ "crossbeam-deque",
+ "crossbeam-epoch",
+ "crossbeam-queue",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-channel"
+version = "0.5.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
 name = "cxx"
 version = "1.0.206"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -490,6 +546,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "resonate-cook"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "resonate-assets",
+ "resonate-render",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "resonate-diagnostics"
 version = "0.1.0"
 dependencies = [
@@ -506,6 +574,13 @@ dependencies = [
  "resonate-schemas",
  "resonate-task",
  "thiserror",
+]
+
+[[package]]
+name = "resonate-embedding"
+version = "0.1.0"
+dependencies = [
+ "resonate-platform",
 ]
 
 [[package]]
@@ -545,6 +620,7 @@ dependencies = [
 name = "resonate-platform"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "libc",
  "parking_lot",
  "thiserror",
@@ -556,8 +632,18 @@ name = "resonate-render"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "hashbrown",
+ "parking_lot",
+ "resonate-assets",
+ "resonate-ecs",
+ "resonate-math",
  "resonate-platform",
  "resonate-rhi",
+ "resonate-rhi-vulkan",
+ "resonate-schemas",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
 ]
 
@@ -632,16 +718,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "resonate-shaderc"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "resonate-render",
+ "serde_json",
+]
+
+[[package]]
 name = "resonate-smoke"
 version = "0.1.0"
 dependencies = [
+ "hashbrown",
  "parking_lot",
  "resonate-abi",
  "resonate-assets",
  "resonate-clr",
  "resonate-diagnostics",
  "resonate-ecs",
+ "resonate-embedding",
  "resonate-events",
+ "resonate-math",
  "resonate-platform",
  "resonate-render",
  "resonate-rhi",
@@ -649,6 +747,8 @@ dependencies = [
  "resonate-runtime",
  "resonate-scene",
  "resonate-schemas",
+ "resonate-task",
+ "resonate-wrapper-windows",
  "serde_json",
  "tempfile",
 ]
@@ -657,6 +757,7 @@ dependencies = [
 name = "resonate-task"
 version = "0.1.0"
 dependencies = [
+ "crossbeam",
  "parking_lot",
  "thiserror",
 ]
@@ -668,6 +769,14 @@ dependencies = [
  "cc",
  "cxx",
  "cxx-build",
+]
+
+[[package]]
+name = "resonate-wrapper-windows"
+version = "0.1.0"
+dependencies = [
+ "resonate-embedding",
+ "resonate-platform",
 ]
 
 [[package]]

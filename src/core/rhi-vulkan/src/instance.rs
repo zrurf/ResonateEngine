@@ -11,6 +11,8 @@ use resonate_rhi::{
     TextureFormat,
 };
 
+#[cfg(target_os = "android")]
+use crate::ffi::PFN_vkCreateAndroidSurfaceKHR;
 #[cfg(windows)]
 use crate::ffi::PFN_vkCreateWin32SurfaceKHR;
 use crate::ffi::{
@@ -26,9 +28,9 @@ use crate::ffi::{
     PFN_vkGetPhysicalDeviceProperties2, PFN_vkGetPhysicalDeviceQueueFamilyProperties,
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, PFN_vkGetPhysicalDeviceSurfaceFormatsKHR,
     PFN_vkGetPhysicalDeviceSurfacePresentModesKHR, PFN_vkGetPhysicalDeviceSurfaceSupportKHR,
-    VK_API_VERSION_1_0, VK_API_VERSION_1_2, VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
-    VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT, VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
-    VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
+    VK_API_VERSION_1_0, VK_API_VERSION_1_1, VK_API_VERSION_1_2,
+    VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT, VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+    VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT, VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
     VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT, VK_ERROR_INCOMPATIBLE_DRIVER,
     VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT,
     VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT,
@@ -48,6 +50,7 @@ use crate::ffi::{
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, VK_SUCCESS, VkApplicationInfo,
     VkDebugUtilsMessengerCreateInfoEXT, VkDebugUtilsMessengerEXT, VkExtensionProperties,
     VkFormatProperties, VkImageFormatProperties, VkInstance, VkInstanceCreateInfo,
@@ -55,8 +58,8 @@ use crate::ffi::{
     VkPhysicalDeviceFeatures, VkPhysicalDeviceFeatures2, VkPhysicalDeviceMemoryProperties,
     VkPhysicalDevicePresentIdFeaturesKHR, VkPhysicalDevicePresentWaitFeaturesKHR,
     VkPhysicalDeviceProperties, VkPhysicalDeviceProperties2,
-    VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR, VkPhysicalDeviceVulkan12Features,
-    VkQueueFamilyProperties, VkResult,
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR, VkPhysicalDeviceVulkan11Features,
+    VkPhysicalDeviceVulkan12Features, VkQueueFamilyProperties, VkResult,
 };
 
 use crate::loader::VulkanLibrary;
@@ -77,6 +80,7 @@ pub(crate) struct InstanceInner {
     pub(crate) queue_families: Vec<Vec<VkQueueFamilyProperties>>,
     pub(crate) memory_properties: Vec<VkPhysicalDeviceMemoryProperties>,
     pub(crate) get_memory_properties2: Option<PFN_vkGetPhysicalDeviceMemoryProperties2>,
+    pub(crate) shader_draw_parameters_supported: Vec<bool>,
     pub(crate) timeline_semaphore_supported: Vec<bool>,
     pub(crate) host_query_reset_supported: Vec<bool>,
     pub(crate) bindless_supported: Vec<bool>,
@@ -93,6 +97,8 @@ pub(crate) struct InstanceInner {
     pub(crate) get_surface_support: Option<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>,
     #[cfg(windows)]
     pub(crate) create_win32_surface: Option<PFN_vkCreateWin32SurfaceKHR>,
+    #[cfg(target_os = "android")]
+    pub(crate) create_android_surface: Option<PFN_vkCreateAndroidSurfaceKHR>,
     pub(crate) enumerate_device_extension_properties:
         Option<PFN_vkEnumerateDeviceExtensionProperties>,
     pub(crate) validation_enabled: bool,
@@ -175,6 +181,8 @@ struct SurfaceFunctions {
     get_support: PFN_vkGetPhysicalDeviceSurfaceSupportKHR,
     #[cfg(windows)]
     create_win32_surface: PFN_vkCreateWin32SurfaceKHR,
+    #[cfg(target_os = "android")]
+    create_android_surface: PFN_vkCreateAndroidSurfaceKHR,
 }
 
 impl InstanceInner {
@@ -236,6 +244,8 @@ impl VulkanInstance {
         let loader_version = loader.loader_version();
         let requested_version = if loader_version >= VK_API_VERSION_1_2 {
             VK_API_VERSION_1_2
+        } else if loader_version >= VK_API_VERSION_1_1 {
+            VK_API_VERSION_1_1
         } else {
             VK_API_VERSION_1_0
         };
@@ -408,6 +418,7 @@ impl VulkanInstance {
             let mut physical_features = Vec::with_capacity(physical_devices.len());
             let mut queue_families = Vec::with_capacity(physical_devices.len());
             let mut memory_properties = Vec::with_capacity(physical_devices.len());
+            let mut shader_draw_parameters_supported = Vec::with_capacity(physical_devices.len());
             let mut timeline_semaphore_supported = Vec::with_capacity(physical_devices.len());
             let mut host_query_reset_supported = Vec::with_capacity(physical_devices.len());
             let mut bindless_supported = Vec::with_capacity(physical_devices.len());
@@ -424,6 +435,12 @@ impl VulkanInstance {
                 let mut memory = VkPhysicalDeviceMemoryProperties::default();
                 // SAFETY: physical device belongs to the live instance.
                 unsafe { (functions.get_memory_properties)(physical_device, &mut memory) };
+                let shader_draw_parameters = query_vulkan11_features(
+                    api_version,
+                    properties.api_version,
+                    functions.get_features2,
+                    physical_device,
+                );
                 let (timeline_supported, host_query_reset, bindless) = query_vulkan12_features(
                     api_version,
                     properties.api_version,
@@ -470,6 +487,7 @@ impl VulkanInstance {
                 physical_features.push(features);
                 queue_families.push(families);
                 memory_properties.push(memory);
+                shader_draw_parameters_supported.push(shader_draw_parameters);
                 timeline_semaphore_supported.push(timeline_supported);
                 host_query_reset_supported.push(host_query_reset);
                 bindless_supported.push(bindless);
@@ -483,6 +501,7 @@ impl VulkanInstance {
                 physical_features,
                 queue_families,
                 memory_properties,
+                shader_draw_parameters_supported,
                 timeline_semaphore_supported,
                 host_query_reset_supported,
                 bindless_supported,
@@ -499,6 +518,7 @@ impl VulkanInstance {
             physical_features,
             queue_families,
             memory_properties,
+            shader_draw_parameters_supported,
             timeline_semaphore_supported,
             host_query_reset_supported,
             bindless_supported,
@@ -534,6 +554,7 @@ impl VulkanInstance {
             queue_families,
             memory_properties,
             get_memory_properties2: functions.get_memory_properties2,
+            shader_draw_parameters_supported,
             timeline_semaphore_supported,
             host_query_reset_supported,
             bindless_supported,
@@ -550,6 +571,8 @@ impl VulkanInstance {
             get_surface_support: surface_functions.as_ref().map(|f| f.get_support),
             #[cfg(windows)]
             create_win32_surface: surface_functions.as_ref().map(|f| f.create_win32_surface),
+            #[cfg(target_os = "android")]
+            create_android_surface: surface_functions.as_ref().map(|f| f.create_android_surface),
             enumerate_device_extension_properties: functions.enumerate_device_extension_properties,
             validation_enabled,
             validation_layer_available,
@@ -723,6 +746,10 @@ fn resolve_surface_functions(loader: &VulkanLibrary, raw: VkInstance) -> Option<
         let create_win32_surface = loader
             .instance_function::<PFN_vkCreateWin32SurfaceKHR>(raw, c"vkCreateWin32SurfaceKHR")
             .ok()?;
+        #[cfg(target_os = "android")]
+        let create_android_surface = loader
+            .instance_function::<PFN_vkCreateAndroidSurfaceKHR>(raw, c"vkCreateAndroidSurfaceKHR")
+            .ok()?;
         Some(SurfaceFunctions {
             destroy_surface,
             get_capabilities,
@@ -731,6 +758,8 @@ fn resolve_surface_functions(loader: &VulkanLibrary, raw: VkInstance) -> Option<
             get_support,
             #[cfg(windows)]
             create_win32_surface,
+            #[cfg(target_os = "android")]
+            create_android_surface,
         })
     }
 }
@@ -808,7 +837,9 @@ fn available_instance_layers(loader: &VulkanLibrary) -> Vec<String> {
 fn surface_instance_extensions(loader: &VulkanLibrary) -> Vec<CString> {
     #[cfg(windows)]
     let required = ["VK_KHR_surface", "VK_KHR_win32_surface"];
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    let required = ["VK_KHR_surface", "VK_KHR_android_surface"];
+    #[cfg(not(any(windows, target_os = "android")))]
     let required: [&str; 0] = [];
 
     if required.is_empty() {
@@ -890,6 +921,33 @@ fn query_core_features(
         return features;
     }
     VkPhysicalDeviceFeatures::default()
+}
+
+fn query_vulkan11_features(
+    instance_api_version: u32,
+    device_api_version: u32,
+    get_features2: Option<PFN_vkGetPhysicalDeviceFeatures2>,
+    physical_device: VkPhysicalDevice,
+) -> bool {
+    if instance_api_version < VK_API_VERSION_1_1 || device_api_version < VK_API_VERSION_1_1 {
+        return false;
+    }
+    let Some(get_features2) = get_features2 else {
+        return false;
+    };
+    let mut features11 = VkPhysicalDeviceVulkan11Features {
+        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+        ..Default::default()
+    };
+    let mut features2 = VkPhysicalDeviceFeatures2 {
+        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        p_next: (&mut features11 as *mut VkPhysicalDeviceVulkan11Features).cast(),
+        features: VkPhysicalDeviceFeatures::default(),
+    };
+    // SAFETY: physical device is valid and the feature chain uses Vulkan 1.1
+    // structures with the matching sType.
+    unsafe { get_features2(physical_device, &mut features2) };
+    features11.shader_draw_parameters != 0
 }
 
 fn query_vulkan12_features(

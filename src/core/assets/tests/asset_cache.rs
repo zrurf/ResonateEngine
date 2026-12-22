@@ -18,7 +18,8 @@ fn loaded_generation(
     Arc::new(LoadedAsset {
         record: AssetRecord {
             id: AssetId(id),
-            kind: 1,
+            kind: "test.asset".to_string(),
+            format: "test.asset".to_string(),
             format_version: 1,
             chunks: vec![ContentHash::hash(bytes)],
             size_hint: bytes.len() as u64,
@@ -137,7 +138,8 @@ fn cached_store_loads_reuse_allocation_and_replace_generation() {
     let h2 = ContentHash::hash(v2);
     let record1 = AssetRecord {
         id: AssetId(1),
-        kind: 1,
+        kind: "test.asset".to_string(),
+        format: "test.asset".to_string(),
         format_version: 1,
         chunks: vec![h1],
         size_hint: v1.len() as u64,
@@ -212,7 +214,8 @@ fn content_store_catalog_replacement_can_prune_old_cache_generations() {
     let h2 = ContentHash::hash(v2);
     let record1 = AssetRecord {
         id: AssetId(1),
-        kind: 1,
+        kind: "test.asset".to_string(),
+        format: "test.asset".to_string(),
         format_version: 1,
         chunks: vec![h1],
         size_hint: v1.len() as u64,

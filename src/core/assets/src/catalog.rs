@@ -21,7 +21,8 @@ pub struct AssetDependency {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetRecord {
     pub id: AssetId,
-    pub kind: u64,
+    pub kind: String,
+    pub format: String,
     pub format_version: u32,
     pub chunks: Vec<ContentHash>,
     pub size_hint: u64,

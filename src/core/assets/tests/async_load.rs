@@ -11,7 +11,8 @@ use resonate_task::{TaskRuntime, TaskRuntimeConfig};
 fn record(id: u64, payload: &[u8]) -> AssetRecord {
     AssetRecord {
         id: AssetId(id),
-        kind: 1,
+        kind: "test.asset".to_string(),
+        format: "test.asset".to_string(),
         format_version: 1,
         chunks: vec![ContentHash::hash(payload)],
         size_hint: payload.len() as u64,
@@ -74,7 +75,8 @@ fn async_load_reports_hash_mismatch() {
     let mut catalog = AssetCatalog::new(1);
     catalog.insert(AssetRecord {
         id: AssetId(2),
-        kind: 1,
+        kind: "test.asset".to_string(),
+        format: "test.asset".to_string(),
         format_version: 1,
         chunks: vec![hash],
         size_hint: 8,
@@ -189,7 +191,8 @@ fn async_load_can_be_cancelled_while_io_is_in_flight() {
     let mut catalog = AssetCatalog::new(1);
     catalog.insert(AssetRecord {
         id: AssetId(3),
-        kind: 1,
+        kind: "test.asset".to_string(),
+        format: "test.asset".to_string(),
         format_version: 1,
         chunks: vec![hash],
         size_hint: payload.len() as u64,
@@ -243,7 +246,8 @@ fn blocking_store(payload: &[u8], id: u64) -> (ContentStore, Signal, Signal, Sig
     let mut catalog = AssetCatalog::new(1);
     catalog.insert(AssetRecord {
         id: AssetId(id),
-        kind: 1,
+        kind: "test.asset".to_string(),
+        format: "test.asset".to_string(),
         format_version: 1,
         chunks: vec![hash],
         size_hint: payload.len() as u64,

@@ -7,13 +7,14 @@
 use core::fmt;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct CounterState {
-    count: usize,
     subscribers: Vec<Box<dyn FnOnce() + Send + 'static>>,
 }
 
 struct CounterInner {
+    count: AtomicUsize,
     state: Mutex<CounterState>,
     condvar: Condvar,
 }
@@ -37,8 +38,8 @@ impl Counter {
     pub fn new(count: usize) -> Self {
         Self {
             inner: Arc::new(CounterInner {
+                count: AtomicUsize::new(count),
                 state: Mutex::new(CounterState {
-                    count,
                     subscribers: Vec::new(),
                 }),
                 condvar: Condvar::new(),
@@ -52,12 +53,17 @@ impl Counter {
 
     /// Current pending count.
     pub fn count(&self) -> usize {
-        self.lock().count
+        self.inner.count.load(Ordering::Acquire)
     }
 
     /// Whether the counter has reached zero.
     pub fn is_zero(&self) -> bool {
-        self.count() == 0
+        self.inner.count.load(Ordering::Acquire) == 0
+    }
+
+    /// Create a scope guard that decrements this counter when dropped.
+    pub(crate) fn completion_guard(&self) -> CompletionGuard<'_> {
+        CompletionGuard { counter: self }
     }
 
     /// Create a token that decrements this counter once when completed or dropped.
@@ -74,7 +80,7 @@ impl Counter {
     /// calling thread.
     pub(crate) fn subscribe(&self, callback: impl FnOnce() + Send + 'static) {
         let mut state = self.lock();
-        if state.count == 0 {
+        if self.is_zero() {
             drop(state);
             callback();
             return;
@@ -89,27 +95,23 @@ impl Counter {
     /// Panics on counter overflow, or in debug builds when incrementing an
     /// already completed counter (which would indicate a dependency cycle).
     pub(crate) fn increment(&self, amount: usize) {
-        let mut state = self.lock();
-        debug_assert!(state.count > 0, "cannot increment a completed counter");
-        state.count = state
-            .count
-            .checked_add(amount)
-            .expect("task counter overflow");
+        let previous = self.inner.count.fetch_add(amount, Ordering::AcqRel);
+        debug_assert!(previous > 0, "cannot increment a completed counter");
+        assert!(
+            previous.checked_add(amount).is_some(),
+            "task counter overflow"
+        );
     }
 
     fn decrement_one(&self) {
+        let previous = self.inner.count.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0, "task counter underflow");
+        if previous != 1 {
+            return;
+        }
         let subscribers = {
             let mut state = self.lock();
-            debug_assert!(state.count > 0, "task counter underflow");
-            if state.count == 0 {
-                return;
-            }
-            state.count -= 1;
-            if state.count == 0 {
-                std::mem::take(&mut state.subscribers)
-            } else {
-                return;
-            }
+            std::mem::take(&mut state.subscribers)
         };
         for subscriber in subscribers {
             subscriber();
@@ -123,9 +125,21 @@ impl Counter {
     /// dependencies and continuation counters instead of blocking.
     pub fn wait(&self) {
         let mut state = self.lock();
-        while state.count > 0 {
+        while !self.is_zero() {
             self.inner.condvar.wait(&mut state);
         }
+    }
+}
+
+/// Scope guard that completes one pending count on drop without cloning the
+/// counter. Used on the task execution fast path.
+pub(crate) struct CompletionGuard<'a> {
+    counter: &'a Counter,
+}
+
+impl Drop for CompletionGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.decrement_one();
     }
 }
 

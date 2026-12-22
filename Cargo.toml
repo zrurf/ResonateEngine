@@ -18,9 +18,13 @@ members = [
     "src/core/rhi-vulkan",
     "src/core/vma-sys",
     "src/core/scene",
+    "src/sdk/embedding",
     "src/modules/render",
+    "src/tools/cook",
     "src/tools/schemac",
+    "src/tools/shaderc",
     "src/tools/smoke",
+    "src/sdk/wrapper/windows",
 ]
 
 [workspace.package]
@@ -35,8 +39,10 @@ resonate-assets = { path = "src/core/assets" }
 resonate-clr = { path = "src/core/clr" }
 resonate-diagnostics = { path = "src/common/diagnostics" }
 resonate-ecs = { path = "src/core/ecs" }
+resonate-embedding = { path = "src/sdk/embedding" }
 resonate-events = { path = "src/core/events" }
 resonate-input = { path = "src/core/input" }
+resonate-math = { path = "src/common/math" }
 resonate-memory = { path = "src/common/memory" }
 resonate-platform = { path = "src/common/platform" }
 resonate-render = { path = "src/modules/render" }
@@ -47,10 +53,12 @@ resonate-scene = { path = "src/core/scene" }
 resonate-schemas = { path = "src/core/schemas" }
 resonate-task = { path = "src/common/task" }
 resonate-vma-sys = { path = "src/core/vma-sys" }
+resonate-wrapper-windows = { path = "src/sdk/wrapper/windows" }
 
 blake3 = "1"
 cc = "1"
 clap = { version = "4.6", features = ["derive"] }
+crossbeam = "0.8"
 cxx = "1"
 cxx-build = "1"
 hashbrown = { version = "0.17", default-features = false, features = ["inline-more", "allocator-api2", "equivalent", "raw-entry"] }

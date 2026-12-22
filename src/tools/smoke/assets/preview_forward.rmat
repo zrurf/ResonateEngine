@@ -1,0 +1,20 @@
+<material name="preview_textured" version="1">
+  <shader model="surface_unlit" module="preview_forward"/>
+  <parameters>
+    <parameter name="baseColor" type="color" value="0.95 0.62 0.42 1"/>
+    <parameter name="albedo" type="texture" value="texture:2"/>
+    <parameter name="albedoSampler" type="sampler">
+      <sampler
+        mag_filter="nearest"
+        min_filter="nearest"
+        mipmap_filter="nearest"
+        address_u="repeat"
+        address_v="repeat"
+        address_w="repeat"
+        max_anisotropy="1"
+        lod_min_clamp="0"
+        lod_max_clamp="32"/>
+    </parameter>
+  </parameters>
+  <render_state blend="opaque" cull="none" depth_test="true" depth_write="true"/>
+</material>

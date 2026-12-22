@@ -94,6 +94,11 @@ public static class BuilderCli
                     DepsCommandLine options = commandLine.GetDepsCommand(parseResult, leaf);
                     return await RunDepsFetchAsync(options, stdout, cancellationToken, planId);
                 }
+                case "cook":
+                {
+                    AssetCookCommandLine options = commandLine.GetAssetCookCommand(parseResult);
+                    return await RunAssetCookAsync(options, stdout, cancellationToken, planId);
+                }
                 default:
                     throw new CliUsageException($"unknown command '{command}'");
             }
@@ -406,6 +411,180 @@ public static class BuilderCli
             await stdout.WriteLineAsync($"Bytes: {totalBytes}");
         }
         return ExitSuccess;
+    }
+
+    private static async Task<int> RunAssetCookAsync(
+        AssetCookCommandLine commandLine,
+        TextWriter stdout,
+        CancellationToken cancellationToken,
+        string planId)
+    {
+        string projectRoot = ResolveProjectRoot(commandLine.Project);
+        string taskId = "assets.cook";
+        object eventLock = new();
+        Stopwatch? stopwatch = null;
+        if (commandLine.Events)
+        {
+            WriteProtocolEvent(
+                stdout,
+                eventLock,
+                SubprocessEvent.Started(planId, taskId, $"assets cook {projectRoot}"));
+            stopwatch = Stopwatch.StartNew();
+        }
+        AssetCookOptions options = new()
+        {
+            OutputDirectory = commandLine.OutputDirectory,
+            CacheDirectory = commandLine.CacheDirectory,
+            ContentDirectory = commandLine.ContentDirectory,
+            CatalogPath = commandLine.CatalogPath,
+            EnableCache = !commandLine.NoCache,
+            WorkerExecutable = commandLine.Worker ?? "resonate-cook",
+            CommandTimeout = commandLine.Timeout is null
+                ? null
+                : TimeSpan.FromSeconds(ParsePositiveInt(commandLine.Timeout, "--timeout")),
+        };
+        AssetCookReport report = await AssetCookService.CookAsync(
+            projectRoot,
+            commandLine.Manifest,
+            options,
+            progress =>
+            {
+                if (!commandLine.Events)
+                {
+                    return;
+                }
+                string status = progress.Status.ToString().ToLowerInvariant();
+                string cache = progress.CacheHit ? " cache" : string.Empty;
+                WriteProtocolEvent(
+                    stdout,
+                    eventLock,
+                    SubprocessEvent.Progress(
+                        progress.Completed,
+                        progress.Total,
+                        $"{progress.JobId} {status}{cache}",
+                        planId,
+                        taskId));
+            },
+            cancellationToken);
+        int succeeded = report.Results.Count(result => result.Succeeded);
+        int failed = report.Results.Count(result => !result.Succeeded);
+        int cacheHits = report.Results.Count(result => result.CacheHit);
+        if (commandLine.Events)
+        {
+            foreach (BuilderDiagnostic diagnostic in report.Diagnostics)
+            {
+                WriteProtocolEvent(
+                    stdout,
+                    eventLock,
+                    SubprocessEvent.FromDiagnostic(diagnostic, planId, taskId));
+            }
+            foreach (AssetCookJobResult result in report.Results)
+            {
+                if (result.Artifact is { } artifact)
+                {
+                    WriteProtocolEvent(
+                        stdout,
+                        eventLock,
+                        SubprocessEvent.FromArtifact(
+                            new SubprocessArtifact(
+                                $"artifact://asset-cook/{result.JobId}",
+                                artifact.RelativePath,
+                                artifact.Size,
+                                artifact.Sha256,
+                                result.ContentBlake3,
+                                result.KindId,
+                                result.FormatId,
+                                result.FormatVersion),
+                            planId,
+                            taskId));
+                }
+            }
+            int exitCode = report.Succeeded ? ExitSuccess : ExitFailure;
+            WriteProtocolEvent(
+                stdout,
+                eventLock,
+                SubprocessEvent.Completed(
+                    report.Succeeded,
+                    exitCode,
+                    stopwatch?.ElapsedMilliseconds,
+                    planId,
+                    taskId,
+                    $"{succeeded} succeeded, {failed} failed, {cacheHits} cache hits"));
+            return exitCode;
+        }
+        if (commandLine.Json)
+        {
+            await stdout.WriteLineAsync(Serialize(new
+            {
+                Command = taskId,
+                Succeeded = report.Succeeded,
+                Project = ProjectJson(report.Project, report.Project.DefaultProfile ?? "dev"),
+                ManifestPath = report.ManifestPath,
+                OutputDirectory = report.OutputDirectory,
+                ContentDirectory = report.ContentDirectory,
+                CatalogPath = report.CatalogPath,
+                Summary = new
+                {
+                    Total = report.Results.Count,
+                    Succeeded = succeeded,
+                    Failed = failed,
+                    CacheHits = cacheHits,
+                },
+                Jobs = report.Results.Select(result => new
+                {
+                    result.JobId,
+                    Type = result.Type.ToString().ToLowerInvariant(),
+                    result.KindId,
+                    result.FormatId,
+                    result.FormatVersion,
+                    result.Output,
+                    result.Status,
+                    result.CacheHit,
+                    result.CacheKey,
+                    result.AssetId,
+                    result.ContentBlake3,
+                    result.DurationMilliseconds,
+                    result.ErrorCode,
+                    result.ErrorMessage,
+                    Artifacts = result.Artifact is { } artifact
+                        ? new object[]
+                        {
+                            new
+                            {
+                                Path = artifact.RelativePath,
+                                artifact.Size,
+                                artifact.Sha256,
+                            },
+                        }
+                        : Array.Empty<object>(),
+                    Diagnostics = result.Diagnostics.Select(DiagnosticJson),
+                }),
+                Diagnostics = report.Diagnostics.Select(DiagnosticJson),
+            }));
+        }
+        else
+        {
+            await stdout.WriteLineAsync(
+                $"Asset cook {(report.Succeeded ? "succeeded" : "failed")}: {succeeded} succeeded, {failed} failed, {cacheHits} cache hits");
+            await stdout.WriteLineAsync($"Manifest: {report.ManifestPath}");
+            await stdout.WriteLineAsync($"Output: {report.OutputDirectory}");
+            await stdout.WriteLineAsync($"Content: {report.ContentDirectory}");
+            await stdout.WriteLineAsync(
+                $"Catalog: {report.CatalogPath} ({(File.Exists(report.CatalogPath) ? "present" : "missing")})");
+            foreach (AssetCookJobResult result in report.Results)
+            {
+                string state = result.Succeeded
+                    ? (result.CacheHit ? "cache-hit" : "ok")
+                    : "failed";
+                string output = result.Artifact is { } artifact
+                    ? $"{artifact.RelativePath} ({artifact.Size} bytes)"
+                    : result.Output;
+                await stdout.WriteLineAsync(
+                    $"  [{state}] {result.JobId} id={result.AssetId} kind={result.KindId} format={result.FormatId} v{result.FormatVersion} -> {output} ({result.DurationMilliseconds} ms)");
+            }
+            await WriteDiagnosticsAsync(stdout, report.Diagnostics);
+        }
+        return report.Succeeded ? ExitSuccess : ExitFailure;
     }
 
     private static async Task<int> RunDepsFetchAsync(
@@ -1137,6 +1316,20 @@ public static class BuilderCli
         };
         options.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.SnakeCaseLower));
         return options;
+    }
+
+    private static int ParsePositiveInt(string value, string option)
+    {
+        if (!int.TryParse(
+            value,
+            System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out int parsed)
+            || parsed <= 0)
+        {
+            throw new CliUsageException($"option '{option}' requires a positive integer, got '{value}'");
+        }
+        return parsed;
     }
 
     private static string ResolveProjectRoot(string project)

@@ -9,8 +9,20 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+resonate-assets.workspace = true
+resonate-ecs.workspace = true
+resonate-math.workspace = true
 resonate-platform.workspace = true
 resonate-rhi.workspace = true
+resonate-schemas.workspace = true
 
 blake3.workspace = true
+hashbrown.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+resonate-rhi-vulkan.workspace = true
+tempfile.workspace = true

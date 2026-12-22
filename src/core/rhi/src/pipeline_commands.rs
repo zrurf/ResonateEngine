@@ -322,6 +322,16 @@ impl Device {
                 )));
             }
         }
+        for range in &layout.push_constant_ranges {
+            let range_end = range.offset.saturating_add(range.size);
+            let overlaps = offset < range_end && range.offset < end;
+            if overlaps && range.stages.bits() & !stages.bits() != 0 {
+                return Err(RhiError::InvalidArgument(
+                    "push constant stages must include every stage of each overlapping range"
+                        .to_string(),
+                ));
+            }
+        }
         drop(state);
         if let Some(backend) = &self.backend_device {
             backend.command_push_constants(list, layout_handle, stages, offset, data)?;

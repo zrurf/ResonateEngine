@@ -90,6 +90,7 @@ pub(crate) const VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO: u32 = 37;
 pub(crate) const VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO: u32 = 38;
 pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO: u32 = 17;
 pub(crate) const VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO: u32 = 43;
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: u32 = 49;
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: u32 = 51;
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
 pub(crate) const VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2: u32 = 1_000_109_000;
@@ -131,6 +132,7 @@ pub(crate) const VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR: u32 = 1_000
 pub(crate) const VK_STRUCTURE_TYPE_PRESENT_ID_KHR: u32 = 1_000_294_000;
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR: u32 = 1_000_294_001;
 pub(crate) const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = 1_000_009_000;
+pub(crate) const VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR: u32 = 1_000_018_000;
 pub(crate) const VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT: u32 = 1_000_128_002;
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2: u32 = 1_000_059_006;
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: u32 =
@@ -148,6 +150,7 @@ pub(crate) const VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT: u32 = 1 << 2;
 
 pub(crate) const VK_WHOLE_SIZE: u64 = u64::MAX;
 pub(crate) const VK_API_VERSION_1_0: u32 = 1 << 22;
+pub(crate) const VK_API_VERSION_1_1: u32 = (1 << 22) | (1 << 12);
 pub(crate) const VK_API_VERSION_1_2: u32 = (1 << 22) | (2 << 12);
 
 pub(crate) const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 1 << 0;
@@ -452,6 +455,13 @@ pub(crate) type PFN_vkGetPhysicalDeviceSurfacePresentModesKHR =
 pub(crate) type PFN_vkCreateWin32SurfaceKHR = unsafe extern "system" fn(
     VkInstance,
     *const VkWin32SurfaceCreateInfoKHR,
+    *const c_void,
+    *mut VkSurfaceKHR,
+) -> VkResult;
+#[cfg(target_os = "android")]
+pub(crate) type PFN_vkCreateAndroidSurfaceKHR = unsafe extern "system" fn(
+    VkInstance,
+    *const VkAndroidSurfaceCreateInfoKHR,
     *const c_void,
     *mut VkSurfaceKHR,
 ) -> VkResult;
@@ -1383,6 +1393,32 @@ pub(crate) struct VkSemaphoreWaitInfo {
 }
 
 #[repr(C)]
+pub(crate) struct VkPhysicalDeviceVulkan11Features {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub storage_buffer_16_bit_access: u32,
+    pub uniform_and_storage_buffer_16_bit_access: u32,
+    pub storage_push_constant_16: u32,
+    pub storage_input_output_16: u32,
+    pub multiview: u32,
+    pub multiview_geometry_shader: u32,
+    pub multiview_tessellation_shader: u32,
+    pub variable_pointers_storage_buffer: u32,
+    pub variable_pointers: u32,
+    pub protected_memory: u32,
+    pub sampler_ycbcr_conversion: u32,
+    pub shader_draw_parameters: u32,
+}
+
+impl Default for VkPhysicalDeviceVulkan11Features {
+    fn default() -> Self {
+        // SAFETY: all fields are plain integers and pointers; zero is the
+        // Vulkan "disabled" representation for the feature chain.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
 pub(crate) struct VkPhysicalDeviceVulkan12Features {
     pub s_type: u32,
     pub p_next: *mut c_void,
@@ -1870,6 +1906,14 @@ pub(crate) struct VkWin32SurfaceCreateInfoKHR {
     pub flags: u32,
     pub hinstance: *mut c_void,
     pub hwnd: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct VkAndroidSurfaceCreateInfoKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: u32,
+    pub window: *mut c_void,
 }
 
 #[repr(C)]

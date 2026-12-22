@@ -18,7 +18,11 @@ public sealed record SubprocessArtifact(
     string Uri,
     string? RelativePath = null,
     long? Size = null,
-    string? Sha256 = null);
+    string? Sha256 = null,
+    string? ContentBlake3 = null,
+    string? KindId = null,
+    string? FormatId = null,
+    int? FormatVersion = null);
 
 /// <summary>One structured JSON-line event exchanged with a Builder subprocess.</summary>
 public sealed record SubprocessEvent
@@ -352,6 +356,25 @@ public static class SubprocessProtocol
             {
                 return "artifact sha256 must be 64 hexadecimal characters";
             }
+        }
+        if (artifact.ContentBlake3 is { } contentBlake3)
+        {
+            if (contentBlake3.Length != 64 || !contentBlake3.All(Uri.IsHexDigit))
+            {
+                return "artifact contentBlake3 must be 64 hexadecimal characters";
+            }
+        }
+        if (artifact.KindId is { } kindId && string.IsNullOrWhiteSpace(kindId))
+        {
+            return "artifact kindId must not be empty";
+        }
+        if (artifact.FormatId is { } formatId && string.IsNullOrWhiteSpace(formatId))
+        {
+            return "artifact formatId must not be empty";
+        }
+        if (artifact.FormatVersion is <= 0)
+        {
+            return "artifact formatVersion must be greater than zero";
         }
         return null;
     }

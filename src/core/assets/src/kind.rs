@@ -1,45 +1,63 @@
-//! Cooked asset kind registry and format-version validation.
+//! Semantic asset kind registry and record validation.
 
 use std::collections::BTreeMap;
 
-use crate::{AssetCatalog, AssetError, AssetRecord};
+use crate::{
+    AssetCatalog, AssetError, AssetFormatRegistry, AssetRecord, RAW_FILE_FORMAT, RAW_FILE_KIND,
+    is_reserved_builtin_id, validate_kind_id,
+};
 
-/// Declarative description of one cooked asset kind.
+/// Declarative description of one semantic asset kind and runtime handler category.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetKindDescriptor {
-    pub id: u64,
-    pub name: String,
-    pub format_version: u32,
-    pub supports_streaming: bool,
-    pub supports_random_access: bool,
+    pub id: String,
+    pub contract_version: u32,
+    formats: Vec<String>,
 }
 
 impl AssetKindDescriptor {
-    pub fn new(id: u64, name: impl Into<String>, format_version: u32) -> Self {
+    pub fn new(id: impl Into<String>, contract_version: u32) -> Self {
         Self {
-            id,
-            name: name.into(),
-            format_version,
-            supports_streaming: false,
-            supports_random_access: false,
+            id: id.into(),
+            contract_version,
+            formats: Vec::new(),
         }
     }
 
-    pub fn with_streaming(mut self, supports: bool) -> Self {
-        self.supports_streaming = supports;
+    /// Restrict this semantic kind to specific payload/container format IDs.
+    pub fn with_format(mut self, format_id: impl Into<String>) -> Self {
+        let format_id = format_id.into();
+        if !self.formats.contains(&format_id) {
+            self.formats.push(format_id);
+        }
         self
     }
 
-    pub fn with_random_access(mut self, supports: bool) -> Self {
-        self.supports_random_access = supports;
+    pub fn with_formats<I>(mut self, formats: I) -> Self
+    where
+        I: IntoIterator<Item = String>,
+    {
+        for format_id in formats {
+            if !self.formats.contains(&format_id) {
+                self.formats.push(format_id);
+            }
+        }
         self
+    }
+
+    pub fn formats(&self) -> &[String] {
+        &self.formats
+    }
+
+    pub fn supports_format(&self, format_id: &str) -> bool {
+        self.formats.is_empty() || self.formats.iter().any(|item| item == format_id)
     }
 }
 
-/// Registry of cooked asset kind descriptors.
+/// Registry of semantic cooked asset kinds.
 #[derive(Debug, Clone, Default)]
 pub struct AssetKindRegistry {
-    kinds: BTreeMap<u64, AssetKindDescriptor>,
+    kinds: BTreeMap<String, AssetKindDescriptor>,
 }
 
 impl AssetKindRegistry {
@@ -48,37 +66,48 @@ impl AssetKindRegistry {
     }
 
     pub fn register(&mut self, descriptor: AssetKindDescriptor) -> Result<(), AssetError> {
-        if descriptor.name.trim().is_empty() {
-            return Err(AssetError::InvalidAssetKind(
-                "asset kind name must not be empty".to_string(),
-            ));
+        if is_reserved_builtin_id(&descriptor.id) {
+            return Err(AssetError::ReservedNamespace(descriptor.id));
         }
-        if descriptor.format_version == 0 {
+        self.register_inner(descriptor)
+    }
+
+    /// Register an engine built-in kind under the reserved `resonate.` namespace.
+    pub fn register_builtin(&mut self, descriptor: AssetKindDescriptor) -> Result<(), AssetError> {
+        self.register_inner(descriptor)
+    }
+
+    fn register_inner(&mut self, descriptor: AssetKindDescriptor) -> Result<(), AssetError> {
+        validate_kind_id(&descriptor.id)?;
+        if descriptor.contract_version == 0 {
             return Err(AssetError::InvalidAssetKind(format!(
-                "asset kind {} format version must be greater than zero",
+                "asset kind '{}' contract version must be greater than zero",
                 descriptor.id
             )));
+        }
+        for format_id in &descriptor.formats {
+            validate_kind_id(format_id)?;
         }
         if self.kinds.contains_key(&descriptor.id) {
             return Err(AssetError::InvalidAssetKind(format!(
-                "duplicate asset kind {}",
+                "duplicate asset kind '{}'",
                 descriptor.id
             )));
         }
-        self.kinds.insert(descriptor.id, descriptor);
+        self.kinds.insert(descriptor.id.clone(), descriptor);
         Ok(())
     }
 
-    pub fn unregister(&mut self, id: u64) -> Option<AssetKindDescriptor> {
-        self.kinds.remove(&id)
+    pub fn unregister(&mut self, id: &str) -> Option<AssetKindDescriptor> {
+        self.kinds.remove(id)
     }
 
-    pub fn get(&self, id: u64) -> Option<&AssetKindDescriptor> {
-        self.kinds.get(&id)
+    pub fn get(&self, id: &str) -> Option<&AssetKindDescriptor> {
+        self.kinds.get(id)
     }
 
-    pub fn contains(&self, id: u64) -> bool {
-        self.kinds.contains_key(&id)
+    pub fn contains(&self, id: &str) -> bool {
+        self.kinds.contains_key(id)
     }
 
     pub fn kinds(&self) -> impl Iterator<Item = &AssetKindDescriptor> {
@@ -97,21 +126,51 @@ impl AssetKindRegistry {
         let descriptor = self
             .kinds
             .get(&record.kind)
-            .ok_or(AssetError::UnknownKind(record.kind))?;
-        if record.format_version != descriptor.format_version {
-            return Err(AssetError::UnsupportedFormatVersion {
-                kind: record.kind,
-                expected: descriptor.format_version,
-                actual: record.format_version,
+            .ok_or_else(|| AssetError::UnknownKind(record.kind.clone()))?;
+        if !descriptor.supports_format(&record.format) {
+            return Err(AssetError::FormatNotSupportedByKind {
+                kind: record.kind.clone(),
+                format: record.format.clone(),
             });
         }
         Ok(())
     }
 
+    /// Validate semantic kinds and format ownership for every catalog record.
     pub fn validate_catalog(&self, catalog: &AssetCatalog) -> Result<(), AssetError> {
         for record in catalog.iter() {
             self.validate_record(record)?;
         }
         Ok(())
     }
+
+    /// Validate records against both semantic kind and payload format registries.
+    pub fn validate_catalog_with_formats(
+        &self,
+        catalog: &AssetCatalog,
+        formats: &AssetFormatRegistry,
+    ) -> Result<(), AssetError> {
+        self.validate_catalog(catalog)?;
+        formats.validate_catalog(catalog)
+    }
+}
+
+/// Kind descriptor for arbitrary opaque raw files.
+pub fn raw_file_kind_descriptor() -> AssetKindDescriptor {
+    AssetKindDescriptor::new(RAW_FILE_KIND, 1).with_format(RAW_FILE_FORMAT)
+}
+
+/// Register the built-in opaque raw file kind.
+pub fn register_raw_file_kind(registry: &mut AssetKindRegistry) -> Result<(), AssetError> {
+    registry.register_builtin(raw_file_kind_descriptor())
+}
+
+/// Register both the opaque raw file kind and its payload format.
+pub fn register_raw_file_types(
+    kinds: &mut AssetKindRegistry,
+    formats: &mut AssetFormatRegistry,
+) -> Result<(), AssetError> {
+    register_raw_file_kind(kinds)?;
+    crate::register_raw_file_format(formats)?;
+    Ok(())
 }

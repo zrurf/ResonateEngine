@@ -22,7 +22,8 @@ fn record(
 ) -> AssetRecord {
     AssetRecord {
         id: AssetId(id),
-        kind: 10,
+        kind: "test.scope".to_string(),
+        format: "test.scope".to_string(),
         format_version: 1,
         chunks: vec![chunk],
         size_hint,

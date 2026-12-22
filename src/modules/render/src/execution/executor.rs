@@ -117,6 +117,7 @@ pub struct RenderPassRecordContext<'a> {
 /// Context for recording commands for a standalone compute pass.
 #[derive(Debug)]
 pub struct ComputeRecordContext<'a> {
+    pub device: &'a Device,
     pub pass: PassId,
     pub encoder: &'a ComputeEncoder<'a>,
     pub resources: &'a RenderResources,
@@ -572,6 +573,12 @@ fn record_frame(
     timing: Option<RenderTiming>,
     present_swapchain: Option<SwapchainHandle>,
 ) -> Result<ExecutedCommands, RenderExecutionError> {
+    let timeline_semaphores = device.caps().features.timeline_semaphores;
+    if !timeline_semaphores && plan.queue_submissions().len() > 1 {
+        return Err(RenderExecutionError::Rhi(RhiError::UnsupportedFeature {
+            feature: "timeline semaphores required for multi-queue RenderGraph execution",
+        }));
+    }
     let mut command_pools: Vec<CommandPoolHandle> = Vec::new();
     let mut command_lists: Vec<CommandListHandle> = Vec::new();
     let mut timeline_fences: Vec<FenceHandle> = Vec::new();
@@ -595,7 +602,12 @@ fn record_frame(
             }
         };
         command_pools.push(pool);
-        let fence = match device.create_timeline_fence(0) {
+        let fence_result = if timeline_semaphores {
+            device.create_timeline_fence(0)
+        } else {
+            device.create_fence()
+        };
+        let fence = match fence_result {
             Ok(fence) => fence,
             Err(error) => {
                 cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
@@ -606,18 +618,29 @@ fn record_frame(
         queue_objects.push((submission.queue, pool, fence));
     }
 
-    let pass_order: BTreeMap<PassId, usize> = plan
+    // PassId values are allocated densely by RenderGraph; a flat index table
+    // avoids per-frame tree allocation and log-n lookup on the execution path.
+    let pass_slots = plan
         .passes()
         .iter()
-        .enumerate()
-        .map(|(index, pass)| (*pass, index))
-        .collect();
+        .map(|pass| pass.0 as usize)
+        .max()
+        .map_or(0, |max| max + 1);
+    let mut pass_order = vec![usize::MAX; pass_slots];
+    for (index, pass) in plan.passes().iter().enumerate() {
+        pass_order[pass.0 as usize] = index;
+    }
     let mut steps: Vec<WorkStep<'_>> = Vec::new();
     for submission in plan.queue_submissions() {
         for item in &submission.items {
-            let Some(&order) = pass_order.get(&item_first_pass(item)) else {
+            let first_pass = item_first_pass(item);
+            let order = pass_order
+                .get(first_pass.0 as usize)
+                .copied()
+                .filter(|order| *order != usize::MAX);
+            let Some(order) = order else {
                 cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
-                return Err(RenderExecutionError::MissingPass(item_first_pass(item)));
+                return Err(RenderExecutionError::MissingPass(first_pass));
             };
             steps.push(WorkStep {
                 submission,
@@ -676,6 +699,7 @@ fn record_frame(
             .waits
             .iter()
             .filter(|wait| item_contains_pass(step.item, wait.before_pass))
+            .filter(|_| timeline_semaphores)
         {
             let Some(&(_, _, fence)) = queue_objects
                 .iter()
@@ -711,12 +735,20 @@ fn record_frame(
             .find(|(candidate, _)| *candidate == queue)
             .map(|(_, value)| *value)
             .unwrap_or(0);
-        let signal_value = match (graph_signal, is_last_for_queue) {
-            (Some(value), _) => Some(value.max(previous_signal.saturating_add(1))),
-            (None, true) => Some(previous_signal.saturating_add(1)),
-            (None, false) => None,
+        let signal_value = if timeline_semaphores {
+            match (graph_signal, is_last_for_queue) {
+                (Some(value), _) => Some(value.max(previous_signal.saturating_add(1))),
+                (None, true) => Some(previous_signal.saturating_add(1)),
+                (None, false) => None,
+            }
+        } else if is_last_for_queue {
+            Some(1)
+        } else {
+            None
         };
-        if let Some(value) = signal_value {
+        if let Some(value) = signal_value
+            && timeline_semaphores
+        {
             if let Some(entry) = queue_last_signal
                 .iter_mut()
                 .find(|(candidate, _)| *candidate == queue)
@@ -1300,7 +1332,7 @@ pub(super) fn prepare_render_pass_groups(
                         && attachment.load_op == resonate_rhi::AttachmentLoadOp::Clear
                 })
                 .then_some(ClearDepthStencilValue {
-                    depth: 1.0,
+                    depth: 0.0,
                     stencil: 0,
                 });
             prepared.insert(
@@ -1689,6 +1721,7 @@ fn record_work_item(
                 PassKind::Compute => {
                     let encoder = device.begin_compute_encoder(list)?;
                     let context = ComputeRecordContext {
+                        device,
                         pass: *pass,
                         encoder: &encoder,
                         resources,

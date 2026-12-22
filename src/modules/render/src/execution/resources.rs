@@ -14,7 +14,7 @@ use resonate_rhi::{
 use thiserror::Error;
 
 /// Physical GPU resource created or bound for a RenderGraph resource.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GpuResource {
     Buffer(BufferHandle),
     Texture(TextureHandle),

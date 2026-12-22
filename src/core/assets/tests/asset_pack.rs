@@ -103,7 +103,8 @@ fn opened_pack_serves_volume_reads_and_mounts_in_content_store() {
     let chunk_store = ChunkStore::new(pack.clone());
     let record = AssetRecord {
         id: AssetId(1),
-        kind: 9,
+        kind: "test.asset".to_string(),
+        format: "test.asset".to_string(),
         format_version: 1,
         chunks: chunks.iter().map(|(_, _, hash)| *hash).collect(),
         size_hint: chunks.iter().map(|(_, bytes, _)| bytes.len() as u64).sum(),
