@@ -19,6 +19,7 @@ inputs = [
     "rustfmt.toml",
     ".cargo/**",
     "src/**",
+    "assets/**",
 ]
 exclude = ["target/**", ".build/**"]
 

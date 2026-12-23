@@ -579,19 +579,50 @@ impl Presenter {
         if self.shutdown {
             return Err(PresenterError::Shutdown);
         }
+        let target = self.dynamic_resolution_target();
         let Some(controller) = self.resolution.as_mut() else {
             return Ok(None);
-        };
-        let interval = self.pacer.effective_interval();
-        let target = if interval.is_zero() {
-            self.pacer.config().refresh_interval
-        } else {
-            interval
         };
         Ok(Some(controller.update(
             gpu_frame_time,
             cpu_frame_time,
             target,
         )?))
+    }
+
+    /// Feed the measured wall-clock frame interval as a GPU-time proxy.
+    ///
+    /// Used when the device cannot publish timestamp queries: the interval
+    /// still contains GPU work plus driver blocking, so a stretched interval
+    /// means the GPU cannot keep up. Pacing waits are part of the interval,
+    /// which keeps a frame-rate cap at a ratio of 1.0 instead of reporting a
+    /// GPU or CPU bound frame.
+    pub fn observe_frame_interval(
+        &mut self,
+        frame_interval: Duration,
+        cpu_frame_time: Duration,
+    ) -> Result<Option<ResolutionDecision>, PresenterError> {
+        if self.shutdown {
+            return Err(PresenterError::Shutdown);
+        }
+        let target = self.dynamic_resolution_target();
+        let Some(controller) = self.resolution.as_mut() else {
+            return Ok(None);
+        };
+        Ok(Some(controller.update(
+            frame_interval,
+            cpu_frame_time,
+            target,
+        )?))
+    }
+
+    /// Target frame time the dynamic resolution controller scales against.
+    fn dynamic_resolution_target(&self) -> Duration {
+        let interval = self.pacer.effective_interval();
+        if interval.is_zero() {
+            self.pacer.config().refresh_interval
+        } else {
+            interval
+        }
     }
 }

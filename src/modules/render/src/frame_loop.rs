@@ -308,6 +308,12 @@ impl RenderFrameLoop {
             count,
             ..Default::default()
         })?;
+        // Timestamp queries must be unavailable before their first write; later
+        // samples reset their own slot after the host reads the results.
+        if let Err(error) = device.reset_query_pool(pool, 0, count) {
+            let _ = device.destroy_query_pool(pool);
+            return Err(error.into());
+        }
         self.timing = Some(FrameTimingState {
             pool,
             in_use: vec![false; slot_count as usize],
@@ -373,6 +379,47 @@ impl RenderFrameLoop {
         Ok(self
             .presenter
             .observe_frame_times(gpu_frame_time, cpu_frame_time)?)
+    }
+
+    /// Drain completed frames and feed dynamic resolution feedback with the
+    /// best signal this device exposes.
+    ///
+    /// Timestamp samples are preferred. Devices that never publish one (queries
+    /// unsupported, or the driver silently writes nothing) fall back to the
+    /// measured frame interval, which is the only portable signal left. The
+    /// fallback stops as soon as a real GPU sample exists so the controller's
+    /// history never mixes the two units.
+    pub fn observe_frame_feedback(
+        &mut self,
+        device: &Device,
+        cpu_frame_time: Duration,
+        frame_interval: Option<Duration>,
+    ) -> Result<Option<ResolutionDecision>, FrameLoopError> {
+        self.drain_pending(device)?;
+        let sample = match self.timing.as_ref() {
+            Some(state) if state.generation > state.observed_generation => {
+                state.last_completed.map(|time| (state.generation, time))
+            }
+            _ => None,
+        };
+        if let Some((generation, gpu_frame_time)) = sample {
+            if let Some(state) = self.timing.as_mut() {
+                state.observed_generation = generation;
+            }
+            return Ok(self
+                .presenter
+                .observe_frame_times(gpu_frame_time, cpu_frame_time)?);
+        }
+        let never_published = self
+            .timing
+            .as_ref()
+            .is_none_or(|state| state.last_completed.is_none());
+        match frame_interval {
+            Some(interval) if never_published => Ok(self
+                .presenter
+                .observe_frame_interval(interval, cpu_frame_time)?),
+            _ => Ok(None),
+        }
     }
 
     /// Run one frame through pacing, acquisition, FrameData preparation,

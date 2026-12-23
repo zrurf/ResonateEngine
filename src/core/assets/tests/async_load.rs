@@ -8,40 +8,16 @@ use resonate_assets::{
 };
 use resonate_task::{TaskRuntime, TaskRuntimeConfig};
 
-fn record(id: u64, payload: &[u8]) -> AssetRecord {
-    AssetRecord {
-        id: AssetId(id),
-        kind: "test.asset".to_string(),
-        format: "test.asset".to_string(),
-        format_version: 1,
-        chunks: vec![ContentHash::hash(payload)],
-        size_hint: payload.len() as u64,
-        dependencies: Vec::new(),
-    }
-}
-
-fn memory_store(id: u64, payload: &[u8]) -> (ContentStore, TempStoreGuard) {
-    let hash = ContentHash::hash(payload);
-    let mut volume = MemoryVolume::new();
-    volume
-        .insert(ChunkStore::locator_for(&hash), payload.to_vec())
-        .unwrap();
-    let mut catalog = AssetCatalog::new(1);
-    catalog.insert(record(id, payload));
-    let mut store = ContentStore::new();
-    store.mount(Arc::new(volume), Arc::new(catalog), 0).unwrap();
-    (store, TempStoreGuard)
-}
-
-struct TempStoreGuard;
-
 #[test]
 fn async_load_completes_with_verified_bytes() {
-    let runtime = TaskRuntime::new(TaskRuntimeConfig::default().with_worker_count(1, 1));
-    let (store, _guard) = memory_store(1, b"async payload");
+    let (store, started, release, finished, runtime) = blocking_store(b"async payload", 1);
     let request = store.load_asset_async(&runtime, AssetId(1)).unwrap();
+    // Hold the volume read so the pending checks do not race the worker.
+    wait_signal(&started);
     assert_eq!(request.status(), AssetLoadState::Pending);
     assert!(request.take_result().is_none());
+    release_signal(&release);
+    wait_signal(&finished);
 
     let loaded = request.wait().unwrap();
     assert_eq!(loaded.bytes, b"async payload");

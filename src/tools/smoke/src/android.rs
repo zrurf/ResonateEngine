@@ -8,7 +8,10 @@ use resonate_embedding::android::{AndroidEngineRunner, install_android_runner_fa
 use resonate_platform::AndroidPlatform;
 
 use crate::window_preview::AntialiasMode;
+use crate::window_preview::ColorPipelineRequest;
+use crate::window_preview::IblMode;
 use crate::window_preview::PreviewOptions;
+use crate::window_preview::SkyMode;
 use crate::window_preview::renderer;
 
 struct SmokeRunner;
@@ -32,10 +35,17 @@ impl AndroidEngineRunner for SmokeRunner {
             immediate: false,
             validation: false,
             pipeline_cache: Some(pipeline_cache.to_string_lossy().into_owned()),
+            content_dir: None,
             render_scale: 1.0,
             exposure: 1.0,
-            antialias: AntialiasMode::Fxaa,
-            dynamic_resolution: false,
+            // Mobile defaults: no extra fullscreen AA pass, inline LDR tone
+            // mapping, and dynamic resolution so a 60 fps target is met by
+            // scaling instead of stalling at 30 fps.
+            antialias: AntialiasMode::Auto,
+            color_pipeline: ColorPipelineRequest::Auto,
+            sky: SkyMode::Auto,
+            ibl: IblMode::Auto,
+            dynamic_resolution: true,
             target_fps: 60.0,
             min_render_scale: 0.5,
         };

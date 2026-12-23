@@ -2,5 +2,5 @@
   "width": 128,
   "height": 128,
   "format": "rgba8unorm",
-  "pixels": "preview_checkerboard.rgba"
+  "pixels": "checkerboard.rgba"
 }

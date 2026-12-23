@@ -29,6 +29,13 @@ struct FrameViewData {
     float4 clusterGrid;
     float4 viewport;
     float4 tint;
+    // Linear exposure multiplier. Only the inline LDR variant reads it; the HDR
+    // variant applies exposure in the separate tonemap pass instead.
+    float4 exposure;
+    // Captured environment state: x = 1 when a valid capture is bound, y = the
+    // widest prefiltered mip index. A uniform switch keeps the analytic fallback
+    // available in the same shader instead of duplicating the whole variant.
+    float4 environment;
 };
 
 struct PointLightData {
@@ -63,6 +70,12 @@ RESONATE_PASS_STORAGE_3 StructuredBuffer<InstanceData> sceneInstances;
 RESONATE_PASS_STORAGE_5 StructuredBuffer<float4> shadowData;
 RESONATE_PASS_TEXTURE_0 Texture2D<float> shadowMap;
 RESONATE_PASS_SAMPLER_0 SamplerComparisonState shadowSampler;
+
+// Captured sky environment. The descriptors are always declared so one forward
+// shader serves both modes; frameView.environment.x decides whether they are
+// sampled or the analytic fallback runs.
+RESONATE_PASS_TEXTURE_1 Texture2D<float3> environmentMap;
+RESONATE_PASS_SAMPLER_1 SamplerState environmentSampler;
 
 static const float PI = 3.14159265359;
 // Roughness floor keeps the GGX denominator and the specular lobe away from
@@ -262,6 +275,16 @@ float3 environmentBrdf(float3 f0, float roughness, float ndv)
     return f0 * ab.x + float3(ab.y, ab.y, ab.y);
 }
 
+// Equirectangular lookup shared with sky.slang; the captured environment map is
+// stored in that parameterisation so reflections and the visible sky agree.
+float2 environmentEquirectUv(float3 direction)
+{
+    float3 dir = normalize(direction);
+    float u = atan2(dir.z, dir.x) / (2.0 * 3.14159265359) + 0.5;
+    float v = acos(clamp(dir.y, -1.0, 1.0)) / 3.14159265359;
+    return float2(u, v);
+}
+
 float3 sanitizeColor(float3 color)
 {
     if (isnan(color.x) || isnan(color.y) || isnan(color.z) ||
@@ -314,8 +337,9 @@ float sampleDirectionalShadow(float4 shadowCoord)
     return sum / 5.0;
 }
 
-[shader("fragment")]
-float4 fsMain(FSInput input) : SV_Target
+// Surface shading shared by both fragment entry points. The result is linear
+// scene radiance; only the entry point decides how it reaches the LDR target.
+float3 shadeSurface(FSInput input)
 {
     float3 n = normalize(input.normal);
     if (!isFiniteVector(n) || dot(n, n) < 1.0e-8) {
@@ -360,21 +384,66 @@ float4 fsMain(FSInput input) : SV_Target
         color += evaluateBrdf(n, v, l, diffuseColor, f0, roughness) * radiance;
     }
 
-    // Procedural hemisphere environment: no probe assets are required, and the
-    // surrounding sky color is driven by the neutral ambient color plus the
-    // directional light so metals still receive a plausible reflection.
-    float3 zenith = frameView.ambient.rgb * 1.35;
-    float3 horizon = frameView.ambient.rgb * 0.85;
-    float3 ground = frameView.ambient.rgb * 0.32;
+    // Environment term. The intensity is shared with the analytic fallback
+    // through the frame-view ambient alpha, so switching to the captured
+    // environment never introduces a second global strength knob.
     float environmentIntensity = max(frameView.ambient.w, 0.0);
-    float3 irradiance = hemisphereRadiance(n, zenith, horizon, ground);
-    float3 reflected = reflect(-v, n);
-    reflected = normalize(lerp(reflected, n, roughness * roughness));
-    float3 radiance = skyRadiance(reflected, sunDir, frameView.lightColor.rgb, zenith, horizon, ground);
     float ndv = max(saturate(dot(n, v)), 1.0e-4);
+    float3 irradiance;
+    float3 radiance;
+    if (frameView.environment.x > 0.5) {
+        // Captured environment: the diffuse term reads the widest prefiltered
+        // mip (an energy-averaged irradiance proxy) and the specular term reads
+        // the roughness-mapped mip. The prefilter already widens the lobe with
+        // roughness, so the reflection vector is used raw instead of being
+        // lerped toward the normal, which would blur the lobe twice.
+        float maxEnvironmentLod = max(frameView.environment.y, 0.0);
+        irradiance = environmentMap.SampleLevel(
+            environmentSampler, environmentEquirectUv(n), maxEnvironmentLod);
+        float3 capturedReflection = normalize(reflect(-v, n));
+        radiance = environmentMap.SampleLevel(
+            environmentSampler,
+            environmentEquirectUv(capturedReflection),
+            roughness * maxEnvironmentLod);
+    } else {
+        // Procedural hemisphere environment: no probe assets are required, and
+        // the surrounding sky color is driven by the neutral ambient color plus
+        // the directional light so metals still receive a plausible reflection.
+        float3 zenith = frameView.ambient.rgb * 1.35;
+        float3 horizon = frameView.ambient.rgb * 0.85;
+        float3 ground = frameView.ambient.rgb * 0.32;
+        irradiance = hemisphereRadiance(n, zenith, horizon, ground);
+        float3 reflected = reflect(-v, n);
+        reflected = normalize(lerp(reflected, n, roughness * roughness));
+        radiance = skyRadiance(reflected, sunDir, frameView.lightColor.rgb, zenith, horizon, ground);
+    }
     float3 environment = (irradiance * diffuseColor + radiance * environmentBrdf(f0, roughness, ndv))
         * environmentIntensity;
 
-    color = sanitizeColor(color + environment + frameView.tint.rgb);
-    return float4(color, 1.0);
+    return sanitizeColor(color + environment + frameView.tint.rgb);
+}
+
+[shader("fragment")]
+float4 fsMain(FSInput input) : SV_Target
+{
+    // HDR variant: keep linear scene color so the exposure/tonemap pass can
+    // resolve it and future HDR post-processing has unclamped radiance.
+    return float4(shadeSurface(input), 1.0);
+}
+
+// Inline LDR variant used when the pipeline has no HDR scene target. It applies
+// the same exposure + PBR Neutral curve as the HDR resolve pass and then
+// dithers by one sRGB code step, because the 8-bit sRGB attachment quantises
+// right after this shader.
+[shader("fragment")]
+float4 fsMainLdr(FSInput input) : SV_Target
+{
+    float exposure = frameView.exposure.x;
+    if (isnan(exposure) || isinf(exposure)) {
+        exposure = 1.0;
+    }
+    float3 exposed = sanitizeColor(shadeSurface(input) * max(exposure, 0.0));
+    float3 toned = saturate(resonateNeutralTonemap(exposed));
+    float3 dithered = saturate(toned + resonateSrgbQuantizationDither(toned, input.position.xy));
+    return float4(dithered, 1.0);
 }

@@ -1,6 +1,7 @@
 //! Null/RHI command recording driver for compiled RenderGraph plans.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::graph::{
     AttachmentRole, DependencyReason, ExecutionPlan, PassId, PassKind, QueueKind,
@@ -22,6 +23,7 @@ use resonate_rhi::{
 use thiserror::Error;
 
 use super::cache::RenderFrameCache;
+use super::command_slots::{CommandSlotLease, CommandSlotPool};
 use super::{GpuResource, RenderError, RenderResources, texture_state_for_format};
 
 /// RHI queues used to execute a RenderGraph plan.
@@ -98,6 +100,8 @@ pub enum RenderExecutionError {
     },
     #[error("RHI error: {0}")]
     Rhi(#[from] RhiError),
+    #[error("no free command slot; frames are retiring later than the in-flight budget allows")]
+    CommandSlotExhausted,
 }
 
 /// Context for recording commands for one subpass inside a render pass group.
@@ -175,8 +179,12 @@ pub struct QueueSubmissionRecord {
 }
 
 /// Recorded and submitted command lists and synchronization objects for one frame.
+///
+/// Single-queue frames lease a persistent [`CommandSlotLease`]; destroying such a
+/// frame returns the slot to its pool instead of destroying driver objects.
 #[derive(Debug)]
 pub struct ExecutedCommands {
+    slot: Option<CommandSlotLease>,
     command_pools: Vec<CommandPoolHandle>,
     command_lists: Vec<CommandListHandle>,
     timeline_fences: Vec<FenceHandle>,
@@ -215,12 +223,18 @@ impl ExecutedCommands {
         if self.destroyed {
             return Ok(());
         }
-        cleanup_command_objects(
-            device,
-            &self.command_pools,
-            &self.command_lists,
-            &self.timeline_fences,
-        );
+        if let Some(mut slot) = self.slot.take() {
+            let reset = slot.recycle(device);
+            slot.release();
+            reset?;
+        } else {
+            cleanup_command_objects(
+                device,
+                &self.command_pools,
+                &self.command_lists,
+                &self.timeline_fences,
+            );
+        }
         self.command_pools.clear();
         self.command_lists.clear();
         self.timeline_fences.clear();
@@ -433,6 +447,7 @@ impl RenderExecutor {
             recorder,
             timing,
             present_swapchain,
+            None,
         ) {
             Ok(commands) => commands,
             Err(error) => {
@@ -466,7 +481,9 @@ impl RenderExecutor {
         cache: &RenderFrameCache,
         recorder: &mut dyn PassRecorder,
     ) -> Result<ExecutedCommands, RenderExecutionError> {
-        Self::execute_cached_inner(device, queues, graph, plan, cache, recorder, None, None)
+        Self::execute_cached_inner(
+            device, queues, graph, plan, cache, recorder, None, None, None,
+        )
     }
 
     /// Record and submit one cached frame while bracketing the command work
@@ -489,6 +506,7 @@ impl RenderExecutor {
             cache,
             recorder,
             Some(timing),
+            None,
             None,
         )
     }
@@ -515,6 +533,34 @@ impl RenderExecutor {
             recorder,
             timing,
             present_swapchain,
+            None,
+        )
+    }
+
+    /// Record and submit one cached frame, leasing persistent command objects for
+    /// single-queue plans. Multi-queue plans keep the per-frame command objects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_cached_with_slots(
+        device: &Device,
+        queues: RenderQueues,
+        graph: &RenderGraph,
+        plan: &ExecutionPlan,
+        cache: &RenderFrameCache,
+        recorder: &mut dyn PassRecorder,
+        timing: Option<RenderTiming>,
+        present_swapchain: Option<SwapchainHandle>,
+        slots: &Arc<CommandSlotPool>,
+    ) -> Result<ExecutedCommands, RenderExecutionError> {
+        Self::execute_cached_inner(
+            device,
+            queues,
+            graph,
+            plan,
+            cache,
+            recorder,
+            timing,
+            present_swapchain,
+            Some(slots),
         )
     }
 
@@ -528,6 +574,7 @@ impl RenderExecutor {
         recorder: &mut dyn PassRecorder,
         timing: Option<RenderTiming>,
         present_swapchain: Option<SwapchainHandle>,
+        slots: Option<&Arc<CommandSlotPool>>,
     ) -> Result<ExecutedCommands, RenderExecutionError> {
         if cache.is_destroyed() || cache.plan() != plan {
             return Err(RenderExecutionError::StaleFrameCache);
@@ -543,6 +590,7 @@ impl RenderExecutor {
             recorder,
             timing,
             present_swapchain,
+            slots,
         )
     }
 }
@@ -572,12 +620,29 @@ fn record_frame(
     recorder: &mut dyn PassRecorder,
     timing: Option<RenderTiming>,
     present_swapchain: Option<SwapchainHandle>,
+    slots: Option<&Arc<CommandSlotPool>>,
 ) -> Result<ExecutedCommands, RenderExecutionError> {
     let timeline_semaphores = device.caps().features.timeline_semaphores;
     if !timeline_semaphores && plan.queue_submissions().len() > 1 {
         return Err(RenderExecutionError::Rhi(RhiError::UnsupportedFeature {
             feature: "timeline semaphores required for multi-queue RenderGraph execution",
         }));
+    }
+    if let Some(slots) = slots
+        && plan.queue_submissions().len() == 1
+    {
+        return record_frame_in_slot(
+            device,
+            queues,
+            graph,
+            plan,
+            resources,
+            prepared,
+            recorder,
+            timing,
+            present_swapchain,
+            slots,
+        );
     }
     let mut command_pools: Vec<CommandPoolHandle> = Vec::new();
     let mut command_lists: Vec<CommandListHandle> = Vec::new();
@@ -618,38 +683,13 @@ fn record_frame(
         queue_objects.push((submission.queue, pool, fence));
     }
 
-    // PassId values are allocated densely by RenderGraph; a flat index table
-    // avoids per-frame tree allocation and log-n lookup on the execution path.
-    let pass_slots = plan
-        .passes()
-        .iter()
-        .map(|pass| pass.0 as usize)
-        .max()
-        .map_or(0, |max| max + 1);
-    let mut pass_order = vec![usize::MAX; pass_slots];
-    for (index, pass) in plan.passes().iter().enumerate() {
-        pass_order[pass.0 as usize] = index;
-    }
-    let mut steps: Vec<WorkStep<'_>> = Vec::new();
-    for submission in plan.queue_submissions() {
-        for item in &submission.items {
-            let first_pass = item_first_pass(item);
-            let order = pass_order
-                .get(first_pass.0 as usize)
-                .copied()
-                .filter(|order| *order != usize::MAX);
-            let Some(order) = order else {
-                cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
-                return Err(RenderExecutionError::MissingPass(first_pass));
-            };
-            steps.push(WorkStep {
-                submission,
-                item,
-                order,
-            });
+    let steps = match collect_work_steps(plan) {
+        Ok(steps) => steps,
+        Err(error) => {
+            cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+            return Err(error);
         }
-    }
-    steps.sort_by_key(|step| (step.order, queue_rank(step.submission.queue)));
+    };
 
     let mut submissions = Vec::new();
     let mut seen_barriers = BTreeSet::new();
@@ -789,25 +829,32 @@ fn record_frame(
             } else {
                 None
             };
-        match record_item_submission(
+        if let Err(error) = record_item(
             device,
-            queue_handle,
-            queue,
             list,
+            queue,
             graph,
             plan,
             prepared,
             resources,
             recorder,
             step.item,
-            waits,
-            signal,
-            presentation,
             &mut seen_barriers,
             timing,
             timing.is_some() && step_index == 0,
             timing.is_some() && single_queue && step_index + 1 == total_steps,
         ) {
+            cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
+            return Err(error);
+        }
+        let submission = device.submit_with_info(SubmitInfo {
+            queue: queue_handle,
+            command_lists: vec![list],
+            waits,
+            signal,
+            presentation,
+        });
+        match submission {
             Ok(index) => submissions.push(QueueSubmissionRecord {
                 queue,
                 command_list: list,
@@ -815,7 +862,7 @@ fn record_frame(
             }),
             Err(error) => {
                 cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
-                return Err(error);
+                return Err(error.into());
             }
         }
     }
@@ -902,11 +949,130 @@ fn record_frame(
     }
     let _ = total_steps;
     Ok(ExecutedCommands {
+        slot: None,
         command_pools,
         command_lists,
         timeline_fences,
         submissions,
         completion,
+        destroyed: false,
+    })
+}
+
+/// Flatten plan work items into pass order, breaking ties by queue rank.
+///
+/// PassId values are allocated densely by RenderGraph; a flat index table avoids
+/// per-frame tree allocation and log-n lookup on the execution path.
+fn collect_work_steps(plan: &ExecutionPlan) -> Result<Vec<WorkStep<'_>>, RenderExecutionError> {
+    let pass_slots = plan
+        .passes()
+        .iter()
+        .map(|pass| pass.0 as usize)
+        .max()
+        .map_or(0, |max| max + 1);
+    let mut pass_order = vec![usize::MAX; pass_slots];
+    for (index, pass) in plan.passes().iter().enumerate() {
+        pass_order[pass.0 as usize] = index;
+    }
+    let mut steps: Vec<WorkStep<'_>> = Vec::new();
+    for submission in plan.queue_submissions() {
+        for item in &submission.items {
+            let first_pass = item_first_pass(item);
+            let order = pass_order
+                .get(first_pass.0 as usize)
+                .copied()
+                .filter(|order| *order != usize::MAX);
+            let Some(order) = order else {
+                return Err(RenderExecutionError::MissingPass(first_pass));
+            };
+            steps.push(WorkStep {
+                submission,
+                item,
+                order,
+            });
+        }
+    }
+    steps.sort_by_key(|step| (step.order, queue_rank(step.submission.queue)));
+    Ok(steps)
+}
+
+/// Record a single-queue frame into one leased command slot and submit it once.
+///
+/// Recording all work items into one command list keeps barrier and subpass
+/// semantics identical; only the submission granularity changes.
+#[allow(clippy::too_many_arguments)]
+fn record_frame_in_slot(
+    device: &Device,
+    queues: RenderQueues,
+    graph: &RenderGraph,
+    plan: &ExecutionPlan,
+    resources: &RenderResources,
+    prepared: &BTreeMap<u32, PreparedGroup>,
+    recorder: &mut dyn PassRecorder,
+    timing: Option<RenderTiming>,
+    present_swapchain: Option<SwapchainHandle>,
+    slots: &Arc<CommandSlotPool>,
+) -> Result<ExecutedCommands, RenderExecutionError> {
+    let queue = plan.queue_submissions()[0].queue;
+    let queue_handle = queues
+        .get(queue)
+        .ok_or(RenderExecutionError::MissingQueue(queue))?;
+    let steps = collect_work_steps(plan)?;
+    let lease = slots
+        .acquire(device, queue)?
+        .ok_or(RenderExecutionError::CommandSlotExhausted)?;
+    let list = lease.command_list();
+    device.begin_command_list(list)?;
+    if let Some(timing) = timing {
+        write_timing_timestamp(device, list, timing, timing.start_query, queue)?;
+    }
+    let mut seen_barriers = BTreeSet::new();
+    for step in &steps {
+        record_work_item(
+            device,
+            list,
+            queue,
+            graph,
+            plan,
+            prepared,
+            resources,
+            recorder,
+            step.item,
+            &mut seen_barriers,
+        )?;
+    }
+    if let Some(timing) = timing {
+        write_timing_timestamp(device, list, timing, timing.end_query, queue)?;
+    }
+    device.end_command_list(list)?;
+    let fence = lease.fence();
+    let fence_value = lease.fence_value();
+    let presentation = present_swapchain.map(|swapchain| PresentationSubmit {
+        swapchain,
+        wait_for_acquire: true,
+        signal_present_ready: true,
+    });
+    let submission = device.submit_with_info(SubmitInfo {
+        queue: queue_handle,
+        command_lists: vec![list],
+        waits: Vec::new(),
+        signal: Some(FenceSignal {
+            fence,
+            value: fence_value,
+        }),
+        presentation,
+    })?;
+    Ok(ExecutedCommands {
+        slot: Some(lease),
+        command_pools: Vec::new(),
+        command_lists: vec![list],
+        timeline_fences: vec![fence],
+        submissions: vec![QueueSubmissionRecord {
+            queue,
+            command_list: list,
+            submission,
+        }],
+        completion: Some((fence, fence_value)),
         destroyed: false,
     })
 }
@@ -1566,26 +1732,24 @@ fn item_contains_pass(item: &QueueWorkItem, pass: PassId) -> bool {
     }
 }
 
+/// Record one work item into `list`, bracketing it with the frame's start/end
+/// timestamps when requested. Submission is the caller's responsibility.
 #[allow(clippy::too_many_arguments)]
-fn record_item_submission(
+fn record_item(
     device: &Device,
-    queue_handle: QueueHandle,
-    queue: QueueKind,
     list: CommandListHandle,
+    queue: QueueKind,
     graph: &RenderGraph,
     plan: &ExecutionPlan,
     prepared: &BTreeMap<u32, PreparedGroup>,
     resources: &RenderResources,
     recorder: &mut dyn PassRecorder,
     item: &QueueWorkItem,
-    waits: Vec<FenceWait>,
-    signal: Option<FenceSignal>,
-    presentation: Option<PresentationSubmit>,
     seen_barriers: &mut BTreeSet<ResourceId>,
     timing: Option<RenderTiming>,
     write_start_timestamp: bool,
     write_end_timestamp: bool,
-) -> Result<SubmissionIndex, RenderExecutionError> {
+) -> Result<(), RenderExecutionError> {
     device.begin_command_list(list)?;
     if write_start_timestamp && let Some(timing) = timing {
         write_timing_timestamp(device, list, timing, timing.start_query, queue)?;
@@ -1606,13 +1770,7 @@ fn record_item_submission(
         write_timing_timestamp(device, list, timing, timing.end_query, queue)?;
     }
     device.end_command_list(list)?;
-    Ok(device.submit_with_info(SubmitInfo {
-        queue: queue_handle,
-        command_lists: vec![list],
-        waits,
-        signal,
-        presentation,
-    })?)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

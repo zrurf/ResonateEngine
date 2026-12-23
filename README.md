@@ -52,12 +52,24 @@ dotnet test src/tools/builder/tests/Resonate.Builder.Tests/Resonate.Builder.Test
 cargo run --release -p resonate-smoke -- --window
 ```
 
-Useful options include `--frames <count>`, `--width/--height <pixels>`, `--pipeline-cache <path>`, `--validation`, `--immediate`, `--render-scale <0.25..1.0>`, `--exposure <0..16>`, `--aa none|fxaa`, and `--dynamic-resolution` with `--target-fps <15..240>` / `--min-render-scale <0.25..1.0>`. The default forward path renders lighting into a half-float HDR scene target and resolves it with exposure + Khronos PBR Neutral tone mapping when the device and swapchain support it (otherwise it logs the reason and falls back to the LDR path). FXAA runs on the tone-mapped LDR result at render resolution before the present blit upscales it. Dynamic resolution adjusts only the internal render scale from GPU/CPU frame timing feedback while the swapchain and window/desktop resolution stay unchanged. A render scale below `1.0` renders the scene into an offscreen viewport-sized color target and blits it to the full-resolution present target.
+Useful options include `--frames <count>`, `--width/--height <pixels>`, `--pipeline-cache <path>`, `--validation`, `--immediate`, `--render-scale <0.25..1.0>`, `--exposure <0..16>`, `--aa auto|none|fxaa`, `--color-pipeline hdr|ldr|ldr-direct`, `--sky auto|basic|off`, `--ibl auto|off`, and `--dynamic-resolution` with `--target-fps <15..240>` / `--min-render-scale <0.25..1.0>`. The color path is chosen per device by default: discrete GPUs at main quality use half-float HDR scene color with an exposure + Khronos PBR Neutral tonemap pass, while integrated/mobile GPUs at low quality use the inline LDR variant, which applies the same exposure and curve in the forward shader and writes the sRGB target directly (no HDR target, no tonemap pass). `--color-pipeline ldr-direct` is the explicit lowest tier without tone mapping and clips highlights; every fallback prints the selected path and reason. `--aa auto` keeps FXAA on discrete/main-quality devices and disables it on the low-end tier, where the scaled render target already hides aliasing. FXAA runs on the tone-mapped LDR result at render resolution before the present blit upscales it. `--sky auto` draws the procedural sky background and, when supported, captures it into a prefiltered HDR environment for PBR image-based lighting; `--sky off` and `--ibl off` keep the clear background and analytic environment fallback. Dynamic resolution adjusts only the internal render scale from GPU timestamp feedback, and falls back to frame-interval feedback on devices that never publish a timestamp sample. A render scale below `1.0` renders the scene into an offscreen viewport-sized color target and blits it to the full-resolution present target.
+
+The preview also runs from cooked content, which is how desktop and Android share one loader:
+
+```sh
+dotnet run --project src/tools/builder -- assets cook-all --worker target/debug/resonate-cook
+cargo run --release -p resonate-smoke -- --window --content-dir .build/cooked/content
+```
+
+`assets cook-all` discovers every `assets/**/*.assets.json` manifest and writes `engine.rscat` plus
+`preview.rscat` into one content root. The loader mounts the engine catalog at a lower priority than
+the preview catalog, so sample content can override engine defaults. See [assets/README.md](assets/README.md).
 
 The Android preview is packaged as a thin wrapper Activity over `libresonate_smoke.so` with cooked content under `assets/content/` (see `src/tools/smoke/android/` and `src/sdk/wrapper/android/`).
 
 ## Repository Layout
 
+- `assets/`: canonical asset sources (`engine/`, `editor/`, `samples/`) and cook manifests; see [assets/README.md](assets/README.md)
 - `src/common/`: foundational Rust crates shared by core, modules, sdk, and tools (`diagnostics`, `math`, `memory`, `platform`, `task`)
 - `src/core/`: engine core Rust crates and contracts (`abi`, `assets`, `clr`, `ecs`, `events`, `input`, `rhi`, `rhi-vulkan`, `runtime`, `scene`, `schemas`, `vma-sys`)
 - `src/modules/`: composable engine feature modules (currently `render/`; future feature modules such as audio, physics, and UI belong here)

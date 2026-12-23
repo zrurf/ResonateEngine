@@ -273,7 +273,14 @@ window options:
                         values below 1.0 render offscreen and blit fullscreen
     --exposure <value>  linear exposure applied before tone mapping
                         (default 1.0, range [0.0, 16.0])
-    --aa <mode>         output antialiasing: none or fxaa (default fxaa)
+    --aa <mode>         output antialiasing: auto, none or fxaa
+                        (default auto: fxaa on discrete/main, off on low-end)
+    --color-pipeline <mode>
+                        color output path: auto, hdr, ldr or ldr-direct
+                        (default auto: hdr on discrete/main, inline ldr otherwise)
+    --sky <mode>        procedural sky background: auto, basic or off
+    --ibl <mode>        captured sky environment lighting: auto or off
+                        (default auto: basic when the sky assets are available)
     --dynamic-resolution
                         adapt the internal render scale to the measured frame
                         time; --render-scale then sets the initial scale

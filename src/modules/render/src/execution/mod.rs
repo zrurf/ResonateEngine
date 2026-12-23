@@ -2,12 +2,14 @@
 //! data preparation.
 
 mod cache;
+mod command_slots;
 mod driver;
 mod executor;
 mod frame_data;
 mod resources;
 
 pub use cache::RenderFrameCache;
+pub use command_slots::{CommandSlotLease, CommandSlotPool};
 pub use driver::RenderFrameDriver;
 pub use executor::{
     ComputeRecordContext, ExecutedCommands, ExecutedFrame, PassRecorder, QueueSubmissionRecord,

@@ -2,26 +2,29 @@
 //! and command recording.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use resonate_rhi::{Device, RhiError, SwapchainHandle};
 
 use crate::graph::{ExecutionPlan, FrameDataStorage, RenderGraph, ResolutionPlan, ResourceId};
 
 use super::{
-    ExecutedCommands, FrameDataPrepareRecorder, GpuResource, PassRecorder, RenderError,
-    RenderExecutionError, RenderExecutor, RenderFrameCache, RenderQueues, RenderTiming,
-    prepare_frame_data,
+    CommandSlotPool, ExecutedCommands, FrameDataPrepareRecorder, GpuResource, PassRecorder,
+    RenderError, RenderExecutionError, RenderExecutor, RenderFrameCache, RenderQueues,
+    RenderTiming, prepare_frame_data,
 };
 
 /// Stateful per-plan driver. Call [`Self::prepare_frame_data`] before
 /// [`Self::execute`] on every frame; external bindings and resolution changes
-/// rebuild the cached GPU objects transactionally.
+/// rebuild the cached GPU objects transactionally. Single-queue frames reuse
+/// command pool/list/fence objects across frames through an owned pool.
 #[derive(Debug)]
 pub struct RenderFrameDriver {
     plan: ExecutionPlan,
     resolution: ResolutionPlan,
     frame_data: FrameDataStorage,
     cache: RenderFrameCache,
+    command_slots: Arc<CommandSlotPool>,
 }
 
 impl RenderFrameDriver {
@@ -40,6 +43,9 @@ impl RenderFrameDriver {
             resolution: resolution.clone(),
             frame_data,
             cache,
+            command_slots: Arc::new(CommandSlotPool::new(
+                device.caps().features.timeline_semaphores,
+            )),
         })
     }
 
@@ -57,6 +63,11 @@ impl RenderFrameDriver {
 
     pub fn cache(&self) -> &RenderFrameCache {
         &self.cache
+    }
+
+    /// Command objects reused across frames for single-queue plans.
+    pub fn command_slots(&self) -> &CommandSlotPool {
+        &self.command_slots
     }
 
     /// Reset and run all FrameData preparation passes for the next frame,
@@ -133,7 +144,7 @@ impl RenderFrameDriver {
         }
         self.cache
             .update(device, graph, &self.plan, &self.resolution, external)?;
-        RenderExecutor::execute_cached_with_timing_and_presentation(
+        RenderExecutor::execute_cached_with_slots(
             device,
             queues,
             graph,
@@ -142,6 +153,7 @@ impl RenderFrameDriver {
             recorder,
             timing,
             present_swapchain,
+            &self.command_slots,
         )
     }
 
@@ -158,7 +170,14 @@ impl RenderFrameDriver {
     }
 
     pub fn destroy(self, device: &Device) -> Result<(), RhiError> {
-        let mut cache = self.cache;
-        cache.destroy(device)
+        let Self {
+            mut cache,
+            command_slots,
+            ..
+        } = self;
+        let cache_result = cache.destroy(device);
+        let slot_result = command_slots.destroy(device);
+        cache_result?;
+        slot_result
     }
 }

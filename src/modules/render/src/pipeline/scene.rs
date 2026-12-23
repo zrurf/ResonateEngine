@@ -14,7 +14,7 @@ use resonate_rhi::{
     BufferDesc, BufferHandle, BufferState, BufferUsage, ColorTargetState, CompareOp,
     ComputePipelineDesc, ComputePipelineHandle, CullMode, DepthStencilState, Device, DynamicState,
     GraphicsPipelineDesc, GraphicsPipelineHandle, IndexFormat, MemoryKind, PipelineLayoutHandle,
-    PipelineStage, Rect2D, RenderPassEncoder, RenderPassHandle, RhiError, SamplerDesc,
+    PipelineStage, QueueHandle, Rect2D, RenderPassEncoder, RenderPassHandle, RhiError, SamplerDesc,
     SamplerHandle, ShaderModuleHandle, ShaderStageFlags, TextureHandle, TextureViewHandle,
     VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode, Viewport,
 };
@@ -44,8 +44,8 @@ use super::lighting::{
     encode_visibility_cull_push,
 };
 use super::scene_bindings::{
-    ClusterBuildBindings, FrameViewLayout, SceneBindingError, SceneBindingLayout,
-    SceneBindingNames, VisibilityCullBindings, resolve_scene_material_binding,
+    ClusterBuildBindings, FrameViewLayout, SCENE_FRAME_VIEW_BLOCK, SceneBindingError,
+    SceneBindingLayout, SceneBindingNames, VisibilityCullBindings, resolve_scene_material_binding,
 };
 
 /// Byte size of the forward scene push constant block: one scene-instance
@@ -68,8 +68,62 @@ pub const FXAA_SAMPLER_BINDING: &str = "fxaaSampler";
 /// Byte size of the FXAA push constant block: source texel size plus reserved
 /// space.
 pub const FXAA_PUSH_BYTES: u32 = 16;
+/// Reflected material-block name used by the procedural sky shader.
+pub const SKY_PARAMS_BLOCK: &str = "skyParams";
 const TONEMAP_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
 const FXAA_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
+const SKY_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
+
+/// Tunable parameters of the procedural sky pass.
+///
+/// The defaults reproduce the analytic environment fallback in `forward.slang`
+/// (three ambient bands plus the two solar glow lobes) so enabling the sky pass
+/// does not change the surrounding light colour. Colour multipliers scale the
+/// neutral ambient colour instead of replacing it, which keeps the sky and the
+/// material environment term continuous.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkyParameters {
+    /// Angular radius of the solar disk in radians.
+    pub sun_angular_radius: f32,
+    /// Brightness of the solar disk relative to the directional light color.
+    pub sun_disk_intensity: f32,
+    /// Brightness of the tight solar glow lobe.
+    pub glow_intensity: f32,
+    /// Exponent of the tight solar glow lobe.
+    pub glow_exponent: f32,
+    /// Brightness of the wide solar glow lobe.
+    pub wide_glow_intensity: f32,
+    /// Exponent of the wide solar glow lobe.
+    pub wide_glow_exponent: f32,
+    /// Optional deterministic star field brightness; zero disables it.
+    pub star_intensity: f32,
+    /// Global scale applied to the final sky radiance.
+    pub intensity: f32,
+    /// Zenith band multiplier on the ambient colour.
+    pub zenith_multiplier: [f32; 3],
+    /// Horizon band multiplier on the ambient colour.
+    pub horizon_multiplier: [f32; 3],
+    /// Ground band multiplier on the ambient colour.
+    pub ground_multiplier: [f32; 3],
+}
+
+impl Default for SkyParameters {
+    fn default() -> Self {
+        Self {
+            sun_angular_radius: 0.0087266,
+            sun_disk_intensity: 0.5,
+            glow_intensity: 0.35,
+            glow_exponent: 128.0,
+            wide_glow_intensity: 0.02,
+            wide_glow_exponent: 8.0,
+            star_intensity: 0.0,
+            intensity: 1.0,
+            zenith_multiplier: [1.35, 1.35, 1.35],
+            horizon_multiplier: [0.85, 0.85, 0.85],
+            ground_multiplier: [0.32, 0.32, 0.32],
+        }
+    }
+}
 
 /// Errors from constructing or updating the forward scene renderer.
 #[derive(Debug, Error)]
@@ -98,6 +152,10 @@ pub enum SceneRendererError {
     Tonemap(String),
     #[error("fxaa error: {0}")]
     Fxaa(String),
+    #[error("sky error: {0}")]
+    Sky(String),
+    #[error("sky environment error: {0}")]
+    Environment(String),
 }
 
 /// Uploaded GPU vertex and index buffers for one mesh asset.
@@ -129,14 +187,17 @@ impl GpuMesh {
     }
 }
 
-struct FrameViewResources {
+pub(super) struct FrameViewResources {
     slots: [GpuMaterial; FORWARD_SCENE_FRAME_VIEW_SLOTS],
     layout: FrameViewLayout,
     cursor: usize,
+    /// `[ibl enabled, max prefiltered mip, 0, 0]` written when the shader
+    /// declares the optional captured-environment field.
+    environment: [f32; 4],
 }
 
 impl FrameViewResources {
-    fn create(
+    pub(super) fn create(
         device: &Device,
         binding_layout: BindingLayoutHandle,
         shader_layout: &ShaderLayoutArtifact,
@@ -181,21 +242,41 @@ impl FrameViewResources {
             slots,
             layout,
             cursor: 0,
+            environment: [0.0; 4],
         })
     }
 
-    fn prepare_next(
+    /// Select the captured-environment path for every following frame-view
+    /// encode. `max_lod` is the widest prefiltered mip the surface shader may
+    /// sample for its diffuse and rough specular lookups.
+    pub(super) fn set_environment(&mut self, enabled: bool, max_lod: f32) {
+        self.environment = [
+            if enabled { 1.0 } else { 0.0 },
+            if max_lod.is_finite() {
+                max_lod.max(0.0)
+            } else {
+                0.0
+            },
+            0.0,
+            0.0,
+        ];
+    }
+
+    pub(super) fn prepare_next(
         &mut self,
         device: &Device,
         view: &crate::extract::RenderView,
         grid: ClusterGrid,
         viewport: ViewportExtent,
         tint: [f32; 4],
+        exposure: f32,
     ) -> Result<usize, RhiError> {
         let slot = self.cursor;
         self.cursor = (self.cursor + 1) % self.slots.len();
         let packed = PackedMaterialParameters {
-            data: self.layout.encode(view, grid, viewport, tint),
+            data: self
+                .layout
+                .encode(view, grid, viewport, tint, exposure, self.environment),
             resources: Vec::new(),
         };
         self.slots[slot]
@@ -207,11 +288,15 @@ impl FrameViewResources {
         Ok(slot)
     }
 
-    fn bind_slot(&self, encoder: &RenderPassEncoder<'_>, slot: usize) -> Result<(), RhiError> {
+    pub(super) fn bind_slot(
+        &self,
+        encoder: &RenderPassEncoder<'_>,
+        slot: usize,
+    ) -> Result<(), RhiError> {
         self.slots[slot].bind(encoder)
     }
 
-    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+    pub(super) fn destroy(self, device: &Device) -> Result<(), RhiError> {
         let mut first_error = None;
         for slot in self.slots {
             record_error(&mut first_error, slot.destroy(device));
@@ -390,6 +475,68 @@ fn set_fullscreen_source(
     Ok(())
 }
 
+/// Fullscreen procedural-sky shader state: a frame-view block plus a sky
+/// parameter block, each rotated across recorded frames like the scene pass.
+struct SkyShaderState {
+    vertex_module: ShaderModuleHandle,
+    fragment_module: ShaderModuleHandle,
+    pipeline_layout: PipelineLayoutHandle,
+    frame_view: FrameViewResources,
+    params_block: ParameterBlockArtifact,
+    params_slots: Vec<GpuMaterial>,
+}
+
+impl SkyShaderState {
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        &mut self,
+        device: &Device,
+        view: &crate::extract::RenderView,
+        grid: ClusterGrid,
+        viewport: ViewportExtent,
+        tint: [f32; 4],
+        exposure: f32,
+        params: &SkyParameters,
+    ) -> Result<usize, RhiError> {
+        let slot = self
+            .frame_view
+            .prepare_next(device, view, grid, viewport, tint, exposure)?;
+        debug_assert!(slot < self.params_slots.len());
+        let data = encode_sky_parameters(&self.params_block, params, &view.view_proj)
+            .map_err(|error| RhiError::InvalidArgument(error.to_string()))?;
+        self.params_slots[slot]
+            .write_parameters(
+                device,
+                &PackedMaterialParameters {
+                    data,
+                    resources: Vec::new(),
+                },
+            )
+            .map_err(|error| match error {
+                MaterialGpuError::Rhi(error) => error,
+                other => RhiError::InvalidArgument(other.to_string()),
+            })?;
+        Ok(slot)
+    }
+
+    fn bind(&self, encoder: &RenderPassEncoder<'_>, slot: usize) -> Result<(), RhiError> {
+        self.frame_view.bind_slot(encoder, slot)?;
+        self.params_slots[slot].bind(encoder)
+    }
+
+    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+        let mut first_error = None;
+        for slot in self.params_slots {
+            record_error(&mut first_error, slot.destroy(device));
+        }
+        record_error(&mut first_error, self.frame_view.destroy(device));
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Persistent draw state for the default forward pass.
 pub struct ForwardSceneRenderer {
     pipeline_cache: RenderPipelineCache,
@@ -428,7 +575,12 @@ pub struct ForwardSceneRenderer {
     fxaa_texture: Option<TextureHandle>,
     fxaa_view: Option<TextureViewHandle>,
     fxaa_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    sky_shader: Option<SkyShaderState>,
+    sky_pass: Option<PassId>,
+    sky_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    sky_parameters: SkyParameters,
     scene_viewport: Option<ViewportExtent>,
+    scene_exposure: f32,
     push_stages: ShaderStageFlags,
     pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
     depth_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
@@ -459,6 +611,7 @@ impl ForwardSceneRenderer {
     /// Build the renderer with the default scene shader binding names.
     pub fn new(
         device: &Device,
+        queue: QueueHandle,
         shaders: MaterialShaderPair,
         material: MaterialInstance,
         textures: GpuTextureCache,
@@ -467,6 +620,7 @@ impl ForwardSceneRenderer {
     ) -> Result<Self, SceneRendererError> {
         Self::new_with_binding_names(
             device,
+            queue,
             shaders,
             material,
             textures,
@@ -477,8 +631,10 @@ impl ForwardSceneRenderer {
     }
 
     /// Build the renderer with custom semantic binding names.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_binding_names(
         device: &Device,
+        queue: QueueHandle,
         shaders: MaterialShaderPair,
         material: MaterialInstance,
         mut textures: GpuTextureCache,
@@ -544,17 +700,17 @@ impl ForwardSceneRenderer {
                 return Err(error);
             }
         };
-        let pass_buffers = match ScenePassResources::create(device, binding_layout, &scene_bindings)
-        {
-            Ok(pass_buffers) => pass_buffers,
-            Err(error) => {
-                let _ = gpu_material.destroy(device);
-                let _ = frame_view.destroy(device);
-                let _ = textures.destroy(device);
-                let _ = pipeline_cache.destroy(device);
-                return Err(error);
-            }
-        };
+        let pass_buffers =
+            match ScenePassResources::create(device, queue, binding_layout, &scene_bindings) {
+                Ok(pass_buffers) => pass_buffers,
+                Err(error) => {
+                    let _ = gpu_material.destroy(device);
+                    let _ = frame_view.destroy(device);
+                    let _ = textures.destroy(device);
+                    let _ = pipeline_cache.destroy(device);
+                    return Err(error);
+                }
+            };
         Ok(Self {
             pipeline_cache,
             shaders,
@@ -592,7 +748,12 @@ impl ForwardSceneRenderer {
             fxaa_texture: None,
             fxaa_view: None,
             fxaa_pipeline: None,
+            sky_shader: None,
+            sky_pass: None,
+            sky_pipeline: None,
+            sky_parameters: SkyParameters::default(),
             scene_viewport: None,
+            scene_exposure: 1.0,
             push_stages,
             pipeline: None,
             depth_pipeline: None,
@@ -1096,6 +1257,152 @@ impl ForwardSceneRenderer {
         self.fxaa_pass = pass;
     }
 
+    /// Configure the fullscreen procedural-sky shader. The shader must declare
+    /// the shared `frameView` block and a `skyParams` material block; the
+    /// renderer resolves both by reflection.
+    pub fn set_sky_shader(
+        &mut self,
+        device: &Device,
+        vertex: CookedShader,
+        fragment: CookedShader,
+    ) -> Result<(), SceneRendererError> {
+        let error = SceneRendererError::Sky;
+        if vertex.stage != ShaderStageKind::Vertex || fragment.stage != ShaderStageKind::Fragment {
+            return Err(error(
+                "sky shader pair must contain vertex and fragment stages".to_string(),
+            ));
+        }
+        let merged = ShaderLayoutArtifact::merge(&[&vertex.layout, &fragment.layout])?;
+        let frame_view_block = merged
+            .parameter_blocks
+            .iter()
+            .find(|block| block.name == SCENE_FRAME_VIEW_BLOCK)
+            .cloned()
+            .ok_or_else(|| {
+                error(format!(
+                    "sky shader is missing the '{SCENE_FRAME_VIEW_BLOCK}' frame-view block"
+                ))
+            })?;
+        let frame_view_layout = FrameViewLayout::from_block(&frame_view_block)?;
+        let params_block = merged
+            .parameter_blocks
+            .iter()
+            .find(|block| block.name == SKY_PARAMS_BLOCK)
+            .cloned()
+            .ok_or_else(|| {
+                error(format!(
+                    "sky shader is missing the '{SKY_PARAMS_BLOCK}' parameter block"
+                ))
+            })?;
+        if merged
+            .parameter_block_uniform_binding(&params_block)
+            .is_none()
+        {
+            return Err(error(format!(
+                "sky parameter block '{SKY_PARAMS_BLOCK}' has no reflected uniform binding"
+            )));
+        }
+        validate_sky_parameter_block(&params_block)?;
+        let binding_layout = self
+            .pipeline_cache
+            .binding_layout(device, merged.to_rhi_binding_layout())?;
+        let pipeline_layout = self
+            .pipeline_cache
+            .pipeline_layout(device, merged.to_rhi_pipeline_layout(binding_layout))?;
+        let vertex_module = self
+            .pipeline_cache
+            .shader_module(device, vertex.to_rhi_shader_module_desc()?)?;
+        let fragment_module = self
+            .pipeline_cache
+            .shader_module(device, fragment.to_rhi_shader_module_desc()?)?;
+        let frame_view = FrameViewResources::create(
+            device,
+            binding_layout,
+            &merged,
+            &frame_view_block,
+            frame_view_layout,
+        )?;
+        let empty = PackedMaterialParameters {
+            data: vec![0u8; params_block.size_bytes as usize],
+            resources: Vec::new(),
+        };
+        let mut params_slots = Vec::with_capacity(SKY_SLOTS);
+        for _ in 0..SKY_SLOTS {
+            match GpuMaterial::create(
+                device,
+                binding_layout,
+                &merged,
+                &params_block,
+                &empty,
+                |binding| {
+                    Err(MaterialError::Gpu {
+                        code: "sky.parameter-resource".to_string(),
+                        message: format!(
+                            "sky parameter block '{SKY_PARAMS_BLOCK}' must not declare resource field '{}'",
+                            binding.name
+                        ),
+                    })
+                },
+            ) {
+                Ok(slot) => params_slots.push(slot),
+                Err(cause) => {
+                    for slot in params_slots {
+                        let _ = slot.destroy(device);
+                    }
+                    let _ = frame_view.destroy(device);
+                    return Err(SceneRendererError::MaterialGpu(cause));
+                }
+            }
+        }
+        let state = SkyShaderState {
+            vertex_module,
+            fragment_module,
+            pipeline_layout,
+            frame_view,
+            params_block,
+            params_slots,
+        };
+        if let Some(previous) = self.sky_shader.replace(state) {
+            previous.destroy(device)?;
+        }
+        self.sky_pipeline = None;
+        Ok(())
+    }
+
+    /// Configure the optional procedural-sky pass.
+    pub fn set_sky_pass(&mut self, pass: Option<PassId>) {
+        self.sky_pass = pass;
+    }
+
+    /// Override the procedural-sky tunables. Ignored until a sky shader is set.
+    pub fn set_sky_parameters(&mut self, parameters: SkyParameters) {
+        self.sky_parameters = parameters;
+    }
+
+    /// Current procedural-sky tunables.
+    pub fn sky_parameters(&self) -> SkyParameters {
+        self.sky_parameters
+    }
+
+    /// Bind the captured environment texture sampled by the IBL forward
+    /// variant. The texture is caller-owned and must outlive the renderer.
+    ///
+    /// Call this before the first submitted frame: replacing the descriptor
+    /// while recorded work still references the pass binding sets is rejected
+    /// by the RHI under validation. Without an IBL shader the call is a no-op,
+    /// because no environment descriptor exists.
+    pub fn set_sky_environment(
+        &mut self,
+        device: &Device,
+        texture: TextureHandle,
+    ) -> Result<(), SceneRendererError> {
+        let desc = device.texture_desc(texture)?;
+        self.pass_buffers.set_environment_texture(device, texture)?;
+        self.frame_view
+            .set_environment(true, desc.mip_levels.saturating_sub(1) as f32);
+        Ok(())
+    }
+
     /// Set the linear exposure multiplier applied before the tonemap curve.
     pub fn set_tonemap_exposure(&mut self, exposure: f32) {
         self.tonemap_exposure = if exposure.is_finite() {
@@ -1108,6 +1415,22 @@ impl ForwardSceneRenderer {
     /// Current linear exposure multiplier applied to HDR scene color.
     pub fn tonemap_exposure(&self) -> f32 {
         self.tonemap_exposure
+    }
+
+    /// Set the linear exposure multiplier encoded into the frame-view block for
+    /// the inline LDR forward variant. The HDR path ignores it because its
+    /// tonemap pass carries the exposure in a push constant.
+    pub fn set_scene_exposure(&mut self, exposure: f32) {
+        self.scene_exposure = if exposure.is_finite() {
+            exposure.max(0.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Linear exposure multiplier encoded for the inline LDR forward variant.
+    pub fn scene_exposure(&self) -> f32 {
+        self.scene_exposure
     }
 
     /// Set the caller-owned HDR scene-color texture sampled by the tonemap
@@ -1283,6 +1606,7 @@ impl ForwardSceneRenderer {
         self.present_blit_pipeline = None;
         self.tonemap_pipeline = None;
         self.fxaa_pipeline = None;
+        self.sky_pipeline = None;
         self.pipeline_cache.clear_graphics_pipelines(device)
     }
 
@@ -1445,6 +1769,7 @@ impl ForwardSceneRenderer {
                 viewport,
                 grid,
                 self.tint,
+                self.scene_exposure,
                 indirect_draws,
                 true,
             )?;
@@ -1548,6 +1873,7 @@ impl ForwardSceneRenderer {
                 viewport,
                 grid,
                 self.tint,
+                self.scene_exposure,
                 indirect_draws,
                 shadow_enabled,
             )?;
@@ -1638,6 +1964,7 @@ impl ForwardSceneRenderer {
                 viewport,
                 grid,
                 self.tint,
+                self.scene_exposure,
                 indirect_draws,
                 shadow_enabled,
             )?;
@@ -1912,6 +2239,77 @@ impl ForwardSceneRenderer {
         context.encoder.draw(3, 1, 0, 0)
     }
 
+    fn ensure_sky_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.sky_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        if self.sky_pipeline.is_some() {
+            self.invalidate_graphics_pipelines(device)?;
+        }
+        let state = self.sky_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument("sky pass is configured without a sky shader".to_string())
+        })?;
+        let render_pass_desc = device.render_pass_desc(render_pass)?;
+        let mut desc =
+            GraphicsPipelineDesc::new(state.pipeline_layout, state.vertex_module, render_pass);
+        desc.fragment_shader = Some(state.fragment_module);
+        desc.color_targets = render_pass_desc
+            .color_attachments
+            .iter()
+            .map(|attachment| ColorTargetState::new(attachment.format))
+            .collect();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.sky_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    fn record_sky(&mut self, context: &RenderPassRecordContext<'_>) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        let Some(packet) = self.packet.as_ref() else {
+            return Ok(());
+        };
+        let Some(view) = packet.primary_view() else {
+            return Ok(());
+        };
+        let pipeline = self
+            .sky_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| RhiError::InvalidArgument("sky pipeline is not initialized".into()))?;
+        let viewport = ViewportExtent {
+            width: area.width,
+            height: area.height,
+        };
+        let grid = ClusterGrid::for_viewport(viewport);
+        let params = self.sky_parameters;
+        let state = self.sky_shader.as_mut().ok_or_else(|| {
+            RhiError::InvalidArgument("sky pass is configured without a sky shader".to_string())
+        })?;
+        let slot = state.prepare(
+            context.device,
+            view,
+            grid,
+            viewport,
+            self.tint,
+            self.scene_exposure,
+            &params,
+        )?;
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        state.bind(context.encoder, slot)?;
+        set_scene_viewport(context.encoder, area)?;
+        context.encoder.draw(3, 1, 0, 0)
+    }
+
     pub fn destroy(mut self, device: &Device) -> Result<(), RhiError> {
         self.pipeline = None;
         self.depth_pipeline = None;
@@ -1919,6 +2317,7 @@ impl ForwardSceneRenderer {
         self.present_blit_pipeline = None;
         self.tonemap_pipeline = None;
         self.fxaa_pipeline = None;
+        self.sky_pipeline = None;
         let mut first_error = None;
         for mesh in self.meshes.values() {
             record_error(&mut first_error, mesh.destroy(device));
@@ -1948,6 +2347,9 @@ impl ForwardSceneRenderer {
         }
         if let Some(view) = self.fxaa_view.take() {
             record_error(&mut first_error, device.destroy_texture_view(view));
+        }
+        if let Some(sky) = self.sky_shader.take() {
+            record_error(&mut first_error, sky.destroy(device));
         }
         record_error(&mut first_error, self.pipeline_cache.destroy(device));
         match first_error {
@@ -2106,6 +2508,10 @@ impl PassRecorder for ForwardSceneRenderer {
             self.ensure_fxaa_pipeline(context.device, context.render_pass)?;
             return self.record_fxaa(context);
         }
+        if Some(context.pass) == self.sky_pass {
+            self.ensure_sky_pipeline(context.device, context.render_pass)?;
+            return self.record_sky(context);
+        }
         if context.pass != self.forward_pass {
             return Ok(());
         }
@@ -2125,10 +2531,11 @@ fn prepare_frame_slots(
     viewport: ViewportExtent,
     grid: ClusterGrid,
     tint: [f32; 4],
+    exposure: f32,
     indirect_draws: bool,
     shadow_enabled: bool,
 ) -> Result<PreparedFrame, RhiError> {
-    let frame_view_slot = frame_view.prepare_next(device, view, grid, viewport, tint)?;
+    let frame_view_slot = frame_view.prepare_next(device, view, grid, viewport, tint, exposure)?;
     let (pass_buffers_slot, used_prepared) = match prepared_pass_slot.take() {
         Some((slot, prepared_viewport)) if prepared_viewport == viewport => (slot, true),
         Some((_, prepared_viewport)) => {
@@ -2233,6 +2640,130 @@ fn encode_indices(mesh: &RawMesh) -> Vec<u8> {
 
 fn encode_instance_index(index: u32) -> [u8; FORWARD_SCENE_PUSH_BYTES as usize] {
     index.to_le_bytes()
+}
+
+const SKY_PARAMETER_FIELDS: [&str; 9] = [
+    "sunDisk",
+    "sunGlow",
+    "zenith",
+    "horizon",
+    "ground",
+    "viewProjInv0",
+    "viewProjInv1",
+    "viewProjInv2",
+    "viewProjInv3",
+];
+
+pub(super) fn validate_sky_parameter_block(
+    block: &ParameterBlockArtifact,
+) -> Result<(), SceneRendererError> {
+    for name in SKY_PARAMETER_FIELDS {
+        let field = block.field(name).ok_or_else(|| {
+            SceneRendererError::Sky(format!(
+                "sky parameter block '{SKY_PARAMS_BLOCK}' is missing field '{name}'"
+            ))
+        })?;
+        if field.slang_type != "float4" {
+            return Err(SceneRendererError::Sky(format!(
+                "sky parameter field '{name}' must be float4, found '{}'",
+                field.slang_type
+            )));
+        }
+        if field.offset.is_none() {
+            return Err(SceneRendererError::Sky(format!(
+                "sky parameter field '{name}' has no reflected uniform offset"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn sky_field_offset(block: &ParameterBlockArtifact, name: &str) -> Result<u32, SceneRendererError> {
+    block
+        .field(name)
+        .and_then(|field| field.offset)
+        .ok_or_else(|| {
+            SceneRendererError::Sky(format!(
+                "sky parameter block '{SKY_PARAMS_BLOCK}' is missing field '{name}'"
+            ))
+        })
+}
+
+fn write_sky_vec4(bytes: &mut [u8], offset: u32, values: [f32; 4]) {
+    let start = offset as usize;
+    for (index, value) in values.into_iter().enumerate() {
+        let offset = start + index * 4;
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// Encode the sky parameter block for one frame.
+///
+/// The inverse view-projection is recomputed every frame because the camera can
+/// move, while the material tunables stay constant until the caller overrides
+/// them.
+pub(super) fn encode_sky_parameters(
+    block: &ParameterBlockArtifact,
+    params: &SkyParameters,
+    view_proj: &resonate_math::Mat4,
+) -> Result<Vec<u8>, SceneRendererError> {
+    let mut bytes = vec![0u8; block.size_bytes as usize];
+    let radius = if params.sun_angular_radius.is_finite() {
+        params.sun_angular_radius.max(1.0e-4)
+    } else {
+        0.0087266
+    };
+    let softness = (radius * 0.5).max(1.0e-4);
+    let inner = radius.cos();
+    let outer = (radius + softness).cos();
+    write_sky_vec4(
+        &mut bytes,
+        sky_field_offset(block, "sunDisk")?,
+        [
+            inner,
+            outer,
+            params.sun_disk_intensity,
+            params.glow_intensity,
+        ],
+    );
+    write_sky_vec4(
+        &mut bytes,
+        sky_field_offset(block, "sunGlow")?,
+        [
+            params.glow_exponent,
+            params.wide_glow_exponent,
+            params.wide_glow_intensity,
+            params.star_intensity,
+        ],
+    );
+    let [zr, zg, zb] = params.zenith_multiplier;
+    write_sky_vec4(
+        &mut bytes,
+        sky_field_offset(block, "zenith")?,
+        [zr, zg, zb, params.intensity],
+    );
+    let [hr, hg, hb] = params.horizon_multiplier;
+    write_sky_vec4(
+        &mut bytes,
+        sky_field_offset(block, "horizon")?,
+        [hr, hg, hb, 0.0],
+    );
+    let [gr, gg, gb] = params.ground_multiplier;
+    write_sky_vec4(
+        &mut bytes,
+        sky_field_offset(block, "ground")?,
+        [gr, gg, gb, 0.0],
+    );
+    let inverse = view_proj.inverse().unwrap_or(resonate_math::Mat4::IDENTITY);
+    for (index, column) in inverse.cols.iter().enumerate() {
+        let name = SKY_PARAMETER_FIELDS[5 + index];
+        write_sky_vec4(
+            &mut bytes,
+            sky_field_offset(block, name)?,
+            [column.x, column.y, column.z, column.w],
+        );
+    }
+    Ok(bytes)
 }
 
 fn record_error(slot: &mut Option<RhiError>, result: Result<(), RhiError>) {

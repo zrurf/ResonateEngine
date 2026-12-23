@@ -2,14 +2,17 @@ use std::collections::BTreeMap;
 
 use resonate_render::execution::{
     FrameDataPrepareContext, FrameDataPrepareRecorder, PassRecorder, RenderError,
-    RenderExecutionError, RenderFrameDriver, RenderQueues,
+    RenderExecutionError, RenderFrameDriver, RenderQueues, RenderTiming,
 };
 use resonate_render::graph::{
     AttachmentLoadOp, AttachmentStoreOp, FrameDataKey, PassDesc, PassId, PassKind, RenderGraph,
     ResourceAccess, ResourceDesc, ResourceId, ResourceKind, ResourceLifetime, SizeExpr,
     ViewportExtent,
 };
-use resonate_rhi::{CommandListState, Device, DeviceDesc, Instance, QueueKind, TextureFormat};
+use resonate_rhi::{
+    CommandListState, Device, DeviceDesc, Instance, QueryPoolDesc, QueryType, QueueKind,
+    TextureFormat,
+};
 
 fn make_device() -> Device {
     let instance = Instance::new(Default::default()).unwrap();
@@ -41,6 +44,14 @@ impl FrameDataPrepareRecorder for DataRecorder {
 struct NoopRecorder;
 
 impl PassRecorder for NoopRecorder {}
+
+struct NoopData;
+
+impl FrameDataPrepareRecorder for NoopData {
+    fn prepare(&mut self, _context: &mut FrameDataPrepareContext<'_>) -> Result<(), RenderError> {
+        Ok(())
+    }
+}
 
 #[test]
 fn frame_driver_requires_prepared_frame_data_and_reuses_cache_per_frame() {
@@ -133,7 +144,7 @@ fn frame_driver_requires_prepared_frame_data_and_reuses_cache_per_frame() {
             &mut pass_recorder,
         )
         .unwrap();
-    assert_eq!(commands.submissions().len(), 2);
+    assert_eq!(commands.submissions().len(), 1);
     assert_eq!(
         device
             .command_list_state(commands.command_lists()[0])
@@ -156,7 +167,7 @@ fn frame_driver_requires_prepared_frame_data_and_reuses_cache_per_frame() {
             &mut pass_recorder,
         )
         .unwrap();
-    assert_eq!(commands.submissions().len(), 2);
+    assert_eq!(commands.submissions().len(), 1);
     commands.destroy(&device).unwrap();
     assert_eq!(driver.cache().generation(), 1);
     assert_eq!(
@@ -218,4 +229,97 @@ fn frame_driver_requires_prepared_frame_data_and_reuses_cache_per_frame() {
         Err(resonate_rhi::RhiError::InvalidHandle("texture"))
     ));
     let _ = graphics;
+}
+
+#[test]
+fn frame_driver_reuses_one_command_slot_per_frame() {
+    let device = make_device();
+    let graphics_queue = device.create_queue(QueueKind::Graphics).unwrap();
+    let mut graph = RenderGraph::new();
+    let color = graph
+        .create_resource(
+            ResourceDesc::new(
+                "scene.color",
+                ResourceKind::Texture2D,
+                ResourceLifetime::Transient,
+            )
+            .with_size(SizeExpr::ViewportScale {
+                numerator: 1,
+                denominator: 1,
+            })
+            .with_formats([TextureFormat::Rgba16Float]),
+        )
+        .unwrap();
+    graph
+        .add_pass(
+            PassDesc::new("graphics", PassKind::Graphics)
+                .write_with(
+                    color,
+                    ResourceAccess::ColorAttachmentWrite {
+                        load: AttachmentLoadOp::Clear,
+                        store: AttachmentStoreOp::Store,
+                    },
+                )
+                .side_effect(),
+        )
+        .unwrap();
+    let plan = graph.compile().unwrap();
+    assert_eq!(plan.queue_submissions().len(), 1);
+    let resolution = graph
+        .resolve(ViewportExtent {
+            width: 64,
+            height: 64,
+        })
+        .unwrap();
+    let no_external = BTreeMap::<ResourceId, resonate_render::execution::GpuResource>::new();
+    let mut driver =
+        RenderFrameDriver::new(&device, &graph, &plan, &resolution, &no_external).unwrap();
+    let timing_pool = device
+        .create_query_pool(QueryPoolDesc {
+            query_type: QueryType::Timestamp,
+            count: 8,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut pass_recorder = NoopRecorder;
+    let mut data = NoopData;
+    let mut lists = Vec::new();
+    let mut fences = Vec::new();
+    for frame in 0u32..4 {
+        driver.prepare_frame_data(&mut data).unwrap();
+        let commands = driver
+            .execute_with_timing(
+                &device,
+                RenderQueues::new(graphics_queue),
+                &graph,
+                &no_external,
+                &mut pass_recorder,
+                Some(RenderTiming {
+                    query_pool: timing_pool,
+                    start_query: frame * 2,
+                    end_query: frame * 2 + 1,
+                }),
+            )
+            .unwrap();
+        assert_eq!(commands.submissions().len(), 1, "frame {frame}");
+        assert_eq!(commands.command_lists().len(), 1, "frame {frame}");
+        let (fence, value) = commands.completion_fence().unwrap();
+        device.wait_fence(fence, value).unwrap();
+        let timestamps = device
+            .query_pool_results(timing_pool, frame * 2, 2)
+            .unwrap();
+        assert!(
+            timestamps[1] >= timestamps[0],
+            "frame {frame} timestamps {timestamps:?}"
+        );
+        lists.push(commands.command_lists()[0]);
+        fences.push(fence);
+        commands.destroy(&device).unwrap();
+        assert_eq!(driver.command_slots().created_slots(), 1, "frame {frame}");
+        assert_eq!(driver.command_slots().available_slots(), 1, "frame {frame}");
+    }
+    assert!(lists.windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(fences.windows(2).all(|pair| pair[0] == pair[1]));
+    driver.destroy(&device).unwrap();
+    assert!(device.command_list_state(lists[0]).is_err());
 }

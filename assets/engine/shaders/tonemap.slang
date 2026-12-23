@@ -22,31 +22,8 @@ struct TonemapVSOutput {
     float2 uv : TEXCOORD0;
 };
 
-// Khronos PBR Neutral tone mapper: keeps mid-tones close to linear, rolls
-// highlights off smoothly toward white and desaturates only the compressed
-// range, so HDR values above 1.0 never hard clip.
-float3 neutralTonemap(float3 color)
-{
-    const float startCompression = 0.8 - 0.04;
-    const float desaturation = 0.15;
-
-    float x = min(color.r, min(color.g, color.b));
-    float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
-    color -= float3(offset, offset, offset);
-
-    float peak = max(color.r, max(color.g, color.b));
-    if (peak < startCompression)
-    {
-        return color;
-    }
-
-    const float d = 1.0 - startCompression;
-    float newPeak = 1.0 - d * d / (peak + d - startCompression);
-    color *= newPeak / peak;
-
-    float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
-    return lerp(color, float3(newPeak, newPeak, newPeak), g);
-}
+// The PBR Neutral curve lives in the generated prelude so the HDR resolve pass
+// and the inline LDR forward variant share one implementation.
 
 [shader("vertex")]
 TonemapVSOutput vsTonemap(uint vertexId : SV_VertexID)
@@ -73,6 +50,6 @@ float4 fsTonemap(TonemapVSOutput input) : SV_Target
     {
         exposure = 1.0;
     }
-    float3 color = neutralTonemap(hdr * exposure);
+    float3 color = resonateNeutralTonemap(hdr * exposure);
     return float4(saturate(color), 1.0);
 }

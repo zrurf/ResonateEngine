@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use resonate_render::execution::{
-    ComputeRecordContext, GpuResource, PassRecorder, RenderExecutionError, RenderExecutor,
-    RenderPassRecordContext, RenderQueues, RenderTiming, TransferRecordContext, texture_state_for,
+    CommandSlotPool, ComputeRecordContext, GpuResource, PassRecorder, RenderExecutionError,
+    RenderExecutor, RenderFrameCache, RenderPassRecordContext, RenderQueues, RenderTiming,
+    TransferRecordContext, texture_state_for,
 };
 use resonate_render::graph::{
     AttachmentLoadOp, AttachmentStoreOp, GraphCompileOptions, PassDesc, PassId, PassKind,
@@ -1782,4 +1783,105 @@ fn executor_lowers_depth_to_input_subpass_attachment_transition() {
             .contains(&resonate_rhi::RecordedCommand::NextSubpass(1))
     );
     frame.destroy(&device).unwrap();
+}
+
+#[test]
+fn execute_cached_with_slots_keeps_multi_queue_path() {
+    let device = make_device();
+    let graphics_queue = device.create_queue(QueueKind::Graphics).unwrap();
+    let compute_queue = device.create_queue(QueueKind::Compute).unwrap();
+    let mut graph = RenderGraph::new();
+    let mut texture = |name: &str| {
+        graph
+            .create_resource(
+                ResourceDesc::new(name, ResourceKind::Texture2D, ResourceLifetime::Transient)
+                    .with_size(SizeExpr::FixedExtent {
+                        width: 16,
+                        height: 16,
+                        depth: 1,
+                    })
+                    .with_formats([TextureFormat::Rgba16Float]),
+            )
+            .unwrap()
+    };
+    let a = texture("a");
+    let b = texture("b");
+    let out = texture("out");
+    graph
+        .add_pass(PassDesc::new("write-a", PassKind::Graphics).write_with(
+            a,
+            ResourceAccess::ColorAttachmentWrite {
+                load: AttachmentLoadOp::Clear,
+                store: AttachmentStoreOp::Store,
+            },
+        ))
+        .unwrap();
+    graph
+        .add_pass(
+            PassDesc::new("compute", PassKind::Compute)
+                .with_queue_preference(QueuePreference::AsyncCompute)
+                .read_with(a, ResourceAccess::StorageRead)
+                .write_with(b, ResourceAccess::StorageWrite),
+        )
+        .unwrap();
+    graph
+        .add_pass(
+            PassDesc::new("write-out", PassKind::Graphics)
+                .read_with(b, ResourceAccess::SampledRead)
+                .write_with(
+                    out,
+                    ResourceAccess::ColorAttachmentWrite {
+                        load: AttachmentLoadOp::Clear,
+                        store: AttachmentStoreOp::Store,
+                    },
+                )
+                .side_effect(),
+        )
+        .unwrap();
+    let plan = graph
+        .compile_with_options(GraphCompileOptions {
+            supports_async_compute: true,
+            supports_compute_queue: true,
+            supports_transfer_queue: true,
+            color_attachment_budget_bits: 128,
+            max_color_attachments: u32::MAX,
+            ..GraphCompileOptions::default()
+        })
+        .unwrap();
+    assert!(plan.queue_submissions().len() > 1);
+    let resolution = graph
+        .resolve(ViewportExtent {
+            width: 16,
+            height: 16,
+        })
+        .unwrap();
+    let external = BTreeMap::new();
+    let mut cache = RenderFrameCache::new(&device, &graph, &plan, &resolution, &external).unwrap();
+    let slots = std::sync::Arc::new(CommandSlotPool::new(
+        device.caps().features.timeline_semaphores,
+    ));
+    let mut recorder = RecordingRecorder::new();
+    let commands = RenderExecutor::execute_cached_with_slots(
+        &device,
+        RenderQueues::new(graphics_queue).with_compute(compute_queue),
+        &graph,
+        &plan,
+        &cache,
+        &mut recorder,
+        None,
+        None,
+        &slots,
+    )
+    .unwrap();
+    assert_eq!(
+        slots.created_slots(),
+        0,
+        "multi-queue frames keep the per-frame command path"
+    );
+    assert_eq!(commands.submissions().len(), 4);
+    if let Some((fence, value)) = commands.completion_fence() {
+        device.wait_fence(fence, value).unwrap();
+    }
+    commands.destroy(&device).unwrap();
+    cache.destroy(&device).unwrap();
 }

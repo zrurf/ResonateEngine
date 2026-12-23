@@ -40,6 +40,10 @@ pub const SCENE_SHADOW_DATA_BINDING: &str = "shadowData";
 pub const SCENE_SHADOW_MAP_BINDING: &str = "shadowMap";
 /// Default pass sampler name for sampling the directional shadow atlas.
 pub const SCENE_SHADOW_SAMPLER_BINDING: &str = "shadowSampler";
+/// Default pass sampled texture name for the captured sky environment.
+pub const SCENE_ENVIRONMENT_MAP_BINDING: &str = "environmentMap";
+/// Default pass sampler name for the captured sky environment.
+pub const SCENE_ENVIRONMENT_SAMPLER_BINDING: &str = "environmentSampler";
 
 /// Shader parameter names used to resolve the scene-frame/pass binding
 /// contract. Pipelines may override names for custom shader conventions.
@@ -54,6 +58,8 @@ pub struct SceneBindingNames {
     pub shadow_data: &'static str,
     pub shadow_map: &'static str,
     pub shadow_sampler: &'static str,
+    pub environment_map: &'static str,
+    pub environment_sampler: &'static str,
 }
 
 impl Default for SceneBindingNames {
@@ -68,6 +74,8 @@ impl Default for SceneBindingNames {
             shadow_data: SCENE_SHADOW_DATA_BINDING,
             shadow_map: SCENE_SHADOW_MAP_BINDING,
             shadow_sampler: SCENE_SHADOW_SAMPLER_BINDING,
+            environment_map: SCENE_ENVIRONMENT_MAP_BINDING,
+            environment_sampler: SCENE_ENVIRONMENT_SAMPLER_BINDING,
         }
     }
 }
@@ -105,6 +113,10 @@ pub enum SceneBindingError {
     InvalidShadowBinding { name: String, message: String },
     #[error("scene shadow bindings are incomplete; missing '{name}'")]
     MissingShadowBinding { name: String },
+    #[error("scene environment binding '{name}' is invalid: {message}")]
+    InvalidEnvironmentBinding { name: String, message: String },
+    #[error("scene environment bindings are incomplete; missing '{name}'")]
+    MissingEnvironmentBinding { name: String },
 }
 
 /// Reflected storage-buffer descriptor slot for one scene pass role.
@@ -136,6 +148,17 @@ pub struct SceneShadowBindings {
     pub sampler: SceneSamplerBinding,
 }
 
+/// Resolved captured-environment bindings for the forward scene pass.
+///
+/// Both slots are optional as a pair: a scene shader without the IBL variant
+/// declares neither, and the renderer then keeps the analytic environment
+/// fallback without touching any descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SceneEnvironmentBindings {
+    pub map: SceneTextureBinding,
+    pub sampler: SceneSamplerBinding,
+}
+
 /// Offsets of the semantic `float4` fields in the reflected frame-view block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameViewFieldOffsets {
@@ -146,6 +169,14 @@ pub struct FrameViewFieldOffsets {
     pub cluster_grid: u32,
     pub viewport: u32,
     pub tint: u32,
+    /// Optional linear exposure slot. The inline LDR forward variant reads it so
+    /// the scene pass can tone map without a separate resolve pass; HDR-only
+    /// shaders leave the field out and it is never written.
+    pub exposure: Option<u32>,
+    /// Optional captured-environment slot: `x` selects the IBL path and `y`
+    /// carries the widest prefiltered mip index. Shaders that keep only the
+    /// analytic fallback leave the field out.
+    pub environment: Option<u32>,
 }
 
 /// Reflection-derived frame-view block layout and encoder.
@@ -242,6 +273,16 @@ impl FrameViewLayout {
             cluster_grid: field("clusterGrid")?,
             viewport: field("viewport")?,
             tint: field("tint")?,
+            exposure: if block.field("exposure").is_some() {
+                Some(field("exposure")?)
+            } else {
+                None
+            },
+            environment: if block.field("environment").is_some() {
+                Some(field("environment")?)
+            } else {
+                None
+            },
         };
         Ok(Self {
             block_name: block.name.clone(),
@@ -251,12 +292,15 @@ impl FrameViewLayout {
     }
 
     /// Encode one frame's scene-wide data at the reflected field offsets.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &self,
         view: &RenderView,
         grid: ClusterGrid,
         viewport: ViewportExtent,
         tint: [f32; 4],
+        exposure: f32,
+        environment: [f32; 4],
     ) -> Vec<u8> {
         let mut bytes = vec![0u8; self.block_size as usize];
         for (column, offset) in view.view_proj.cols.iter().zip(self.fields.view_proj) {
@@ -284,6 +328,12 @@ impl FrameViewLayout {
         write_vec4(&mut bytes, self.fields.cluster_grid, cluster_grid);
         write_vec4(&mut bytes, self.fields.viewport, viewport);
         write_vec4(&mut bytes, self.fields.tint, tint);
+        if let Some(offset) = self.fields.exposure {
+            write_vec4(&mut bytes, offset, [exposure, 0.0, 0.0, 0.0]);
+        }
+        if let Some(offset) = self.fields.environment {
+            write_vec4(&mut bytes, offset, environment);
+        }
         bytes
     }
 }
@@ -299,6 +349,7 @@ pub struct SceneBindingLayout {
     pub cluster_light_indices: SceneStorageBinding,
     pub scene_instances: SceneStorageBinding,
     pub shadow: Option<SceneShadowBindings>,
+    pub environment: Option<SceneEnvironmentBindings>,
 }
 
 impl SceneBindingLayout {
@@ -348,6 +399,7 @@ impl SceneBindingLayout {
             }
         }
         let shadow = resolve_shadow_bindings(layout, names, pass_group)?;
+        let environment = resolve_environment_bindings(layout, names, pass_group)?;
         Ok(Self {
             frame_view,
             frame_view_layout,
@@ -357,6 +409,7 @@ impl SceneBindingLayout {
             cluster_light_indices,
             scene_instances,
             shadow,
+            environment,
         })
     }
 
@@ -613,6 +666,84 @@ fn resolve_shadow_bindings(
             group: data.group,
             binding: data.binding,
         },
+        map: SceneTextureBinding {
+            group: map.group,
+            binding: map.binding,
+        },
+        sampler: SceneSamplerBinding {
+            group: sampler.group,
+            binding: sampler.binding,
+        },
+    }))
+}
+
+/// Resolve the optional captured-environment pair.
+///
+/// The bindings are all-or-nothing: either the shader samples both the map and
+/// its sampler, or it declares neither and the renderer leaves the analytic
+/// fallback in place. A half-declared pair would silently sample an unbound
+/// descriptor, so it is rejected instead.
+fn resolve_environment_bindings(
+    layout: &ShaderLayoutArtifact,
+    names: SceneBindingNames,
+    pass_group: u32,
+) -> Result<Option<SceneEnvironmentBindings>, SceneBindingError> {
+    let find = |name: &str| layout.bindings.iter().find(|binding| binding.name == name);
+    let map = find(names.environment_map);
+    let sampler = find(names.environment_sampler);
+    if map.is_none() && sampler.is_none() {
+        return Ok(None);
+    }
+    let map = map.ok_or_else(|| SceneBindingError::MissingEnvironmentBinding {
+        name: names.environment_map.to_string(),
+    })?;
+    let sampler = sampler.ok_or_else(|| SceneBindingError::MissingEnvironmentBinding {
+        name: names.environment_sampler.to_string(),
+    })?;
+    for (name, binding, kind) in [
+        (
+            names.environment_map,
+            map,
+            BindingKindArtifact::SampledTexture,
+        ),
+        (
+            names.environment_sampler,
+            sampler,
+            BindingKindArtifact::Sampler,
+        ),
+    ] {
+        if binding.kind != kind {
+            return Err(SceneBindingError::InvalidEnvironmentBinding {
+                name: name.to_string(),
+                message: format!("expected {kind:?}, found {:?}", binding.kind),
+            });
+        }
+        if binding.group != pass_group {
+            return Err(SceneBindingError::InvalidEnvironmentBinding {
+                name: name.to_string(),
+                message: format!(
+                    "expected Group {pass_group} to match the scene pass group, found Group {}",
+                    binding.group
+                ),
+            });
+        }
+        if binding.count != 1 {
+            return Err(SceneBindingError::InvalidEnvironmentBinding {
+                name: name.to_string(),
+                message: format!(
+                    "expected a single descriptor, found count {}",
+                    binding.count
+                ),
+            });
+        }
+        if binding.dynamic_offset {
+            return Err(SceneBindingError::InvalidEnvironmentBinding {
+                name: name.to_string(),
+                message: "environment bindings must not use dynamic offsets".to_string(),
+            });
+        }
+    }
+    Ok(Some(SceneEnvironmentBindings {
         map: SceneTextureBinding {
             group: map.group,
             binding: map.binding,
@@ -903,6 +1034,72 @@ mod tests {
         );
         assert_eq!(bindings.frame_view.name, "frameView");
         assert_eq!(bindings.frame_view_layout.block_size, 160);
+        assert!(
+            bindings.environment.is_none(),
+            "shaders without IBL slots must keep the analytic environment fallback"
+        );
+    }
+
+    #[test]
+    fn resolves_optional_environment_bindings() {
+        let mut layout = scene_layout(7, 2, 9, 4);
+        layout.bindings.push(BindingArtifact {
+            group: 2,
+            binding: 20,
+            kind: BindingKindArtifact::SampledTexture,
+            stages: vec![ShaderStageKind::Fragment],
+            count: 1,
+            dynamic_offset: false,
+            partially_bound: false,
+            name: SCENE_ENVIRONMENT_MAP_BINDING.to_string(),
+        });
+        layout.bindings.push(BindingArtifact {
+            group: 2,
+            binding: 21,
+            kind: BindingKindArtifact::Sampler,
+            stages: vec![ShaderStageKind::Fragment],
+            count: 1,
+            dynamic_offset: false,
+            partially_bound: false,
+            name: SCENE_ENVIRONMENT_SAMPLER_BINDING.to_string(),
+        });
+        let bindings = SceneBindingLayout::resolve(&layout, SceneBindingNames::default()).unwrap();
+        let environment = bindings
+            .environment
+            .expect("environment bindings must resolve when both slots exist");
+        assert_eq!(
+            environment.map,
+            SceneTextureBinding {
+                group: 2,
+                binding: 20
+            }
+        );
+        assert_eq!(
+            environment.sampler,
+            SceneSamplerBinding {
+                group: 2,
+                binding: 21
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_partial_environment_bindings() {
+        let mut layout = scene_layout(7, 2, 9, 4);
+        layout.bindings.push(BindingArtifact {
+            group: 2,
+            binding: 20,
+            kind: BindingKindArtifact::SampledTexture,
+            stages: vec![ShaderStageKind::Fragment],
+            count: 1,
+            dynamic_offset: false,
+            partially_bound: false,
+            name: SCENE_ENVIRONMENT_MAP_BINDING.to_string(),
+        });
+        assert!(matches!(
+            SceneBindingLayout::resolve(&layout, SceneBindingNames::default()),
+            Err(SceneBindingError::MissingEnvironmentBinding { .. })
+        ));
     }
 
     #[test]
@@ -949,7 +1146,11 @@ mod tests {
                 height: 64,
             },
             [0.25, 0.5, 0.75, 1.0],
+            2.0,
+            [0.0; 4],
         );
+        assert!(layout.fields.exposure.is_none());
+        assert!(layout.fields.environment.is_none());
         assert_eq!(bytes.len(), block.size_bytes as usize);
         let read_f32 =
             |offset: usize| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
@@ -961,6 +1162,80 @@ mod tests {
         assert_eq!(read_f32(172), 4.0);
         // lightColor sits at original offset 16 + 5*16 = 96.
         assert_eq!(read_f32(96), 1.0);
+    }
+
+    #[test]
+    fn frame_view_layout_encodes_optional_exposure_slot() {
+        let mut block = frame_view_block(0);
+        block.size_bytes += 16;
+        block.fields.push(vec4_field("exposure", 160));
+        let layout = FrameViewLayout::from_block(&block).unwrap();
+        assert_eq!(layout.fields.exposure, Some(160));
+        let view = RenderView {
+            view_id: 0,
+            view_proj: Mat4::IDENTITY,
+            world_position: Vec3::ZERO,
+            clear_color: [0.0; 4],
+            layer_mask: u32::MAX,
+            items: Vec::new(),
+            lights: Vec::new(),
+        };
+        let grid = ClusterGrid::for_viewport(ViewportExtent {
+            width: 8,
+            height: 8,
+        });
+        let bytes = layout.encode(
+            &view,
+            grid,
+            ViewportExtent {
+                width: 8,
+                height: 8,
+            },
+            [0.0; 4],
+            2.5,
+            [0.0; 4],
+        );
+        let read_f32 =
+            |offset: usize| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        assert_eq!(read_f32(160), 2.5);
+    }
+
+    #[test]
+    fn frame_view_layout_encodes_optional_environment_slot() {
+        let mut block = frame_view_block(0);
+        block.size_bytes += 32;
+        block.fields.push(vec4_field("exposure", 160));
+        block.fields.push(vec4_field("environment", 176));
+        let layout = FrameViewLayout::from_block(&block).unwrap();
+        assert_eq!(layout.fields.environment, Some(176));
+        let view = RenderView {
+            view_id: 0,
+            view_proj: Mat4::IDENTITY,
+            world_position: Vec3::ZERO,
+            clear_color: [0.0; 4],
+            layer_mask: u32::MAX,
+            items: Vec::new(),
+            lights: Vec::new(),
+        };
+        let grid = ClusterGrid::for_viewport(ViewportExtent {
+            width: 8,
+            height: 8,
+        });
+        let bytes = layout.encode(
+            &view,
+            grid,
+            ViewportExtent {
+                width: 8,
+                height: 8,
+            },
+            [0.0; 4],
+            1.0,
+            [1.0, 6.0, 0.0, 0.0],
+        );
+        let read_f32 =
+            |offset: usize| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        assert_eq!(read_f32(176), 1.0);
+        assert_eq!(read_f32(180), 6.0);
     }
 
     #[test]

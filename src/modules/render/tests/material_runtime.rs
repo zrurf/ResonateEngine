@@ -215,7 +215,7 @@ fn material_instances_validate_and_pack_overrides() {
 
 #[test]
 fn preview_material_declares_pbr_scalar_defaults_and_overrides() {
-    let xml = include_str!("../../../tools/smoke/assets/preview_forward.rmat");
+    let xml = include_str!("../../../../assets/engine/materials/forward.rmat");
     let definition = parse_material_str("preview.rmat", xml).unwrap();
     assert_eq!(definition.shader.model, "surface_pbr");
     let mut instance = MaterialInstance::new(definition).unwrap();

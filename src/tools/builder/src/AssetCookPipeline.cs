@@ -17,6 +17,8 @@ public static class AssetCookTask
     public const string WorkerKey = "worker";
     public const string NoCacheKey = "no_cache";
     public const string TimeoutKey = "timeout";
+    public const string JobFilterKey = "job_filter";
+    public const string EmbeddedOnlyKey = "embedded_only";
 
     public const string ReportKey = "asset.cook.report";
     internal const string RequestKey = "asset.cook.request";
@@ -41,6 +43,8 @@ internal static class AssetCookPipeline
         AssetCookTask.WorkerKey,
         AssetCookTask.NoCacheKey,
         AssetCookTask.TimeoutKey,
+        AssetCookTask.JobFilterKey,
+        AssetCookTask.EmbeddedOnlyKey,
     ];
 
     public static Pipeline Create(Action<AssetCookProgress>? progress)
@@ -111,7 +115,16 @@ internal static class AssetCookPipeline
                 AssetCookTask.TimeoutKey,
                 ConfigFieldType.Integer,
                 minimum: 1,
-                description: "Worker command timeout in seconds");
+                description: "Worker command timeout in seconds")
+            .Add(
+                AssetCookTask.JobFilterKey,
+                ConfigFieldType.String,
+                description: "Comma-separated job ids to cook (plus dependencies)")
+            .Add(
+                AssetCookTask.EmbeddedOnlyKey,
+                ConfigFieldType.Boolean,
+                defaultValue: "false",
+                description: "Cook only jobs marked \"embedded\": true");
         return new BuilderTask(
             uri ?? ResourceUri.Parse(AssetCookTask.Uri),
             Create(progress: null),
@@ -174,8 +187,39 @@ internal static class AssetCookPipeline
             EnableCache = enableCache,
             WorkerExecutable = worker,
             CommandTimeout = timeout,
+            JobFilter = ParseJobFilter(blackboard),
+            EmbeddedOnly = ParseEmbeddedOnly(blackboard),
         };
         return new AssetCookPipelineRequest(projectRoot, manifestPath, options);
+    }
+
+    private static IReadOnlySet<string>? ParseJobFilter(PassBlackboard blackboard)
+    {
+        string? text = OptionalString(blackboard, AssetCookTask.JobFilterKey);
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+        HashSet<string> ids = text
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToHashSet(StringComparer.Ordinal);
+        return ids.Count == 0 ? null : ids;
+    }
+
+    private static bool ParseEmbeddedOnly(PassBlackboard blackboard)
+    {
+        string? text = OptionalString(blackboard, AssetCookTask.EmbeddedOnlyKey);
+        if (text is null)
+        {
+            return false;
+        }
+        if (!bool.TryParse(text, out bool value))
+        {
+            throw new BuilderException(
+                "asset-cook.config",
+                $"asset cook task 'embedded_only' must be a boolean, got '{text}'");
+        }
+        return value;
     }
 
     private static string? OptionalString(PassBlackboard blackboard, string key)

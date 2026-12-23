@@ -1,5 +1,5 @@
 <material name="preview_textured" version="1">
-  <shader model="surface_pbr" module="preview_forward"/>
+  <shader model="surface_pbr" module="forward"/>
   <parameters>
     <parameter name="baseColor" type="color" value="0.95 0.62 0.42 1"/>
     <parameter name="metallic" type="scalar" value="0"/>

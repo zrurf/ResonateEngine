@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
 use resonate_render::execution::{GpuResource, RenderExecutor, RenderQueues, texture_state_for};
-use resonate_render::graph::{PassKind, ResourceSize, ViewportExtent};
+use resonate_render::graph::{
+    AttachmentLoadOp, AttachmentStoreOp, PassKind, ResourceAccess, ResourceSize, ViewportExtent,
+};
 use resonate_render::pipeline::{
-    ForwardPath, ForwardPipeline, ForwardPipelineConfig, ForwardQuality,
+    ColorPipeline, ForwardPath, ForwardPipeline, ForwardPipelineConfig, ForwardQuality,
 };
 use resonate_rhi::{
     DeviceCaps, DeviceDesc, Instance, MemoryKind, QueueKind, TextureDesc, TextureDimension,
@@ -486,6 +488,90 @@ fn forward_pipeline_hdr_tonemap_resolves_ldr_after_forward_color() {
 }
 
 #[test]
+fn forward_pipeline_ldr_paths_skip_hdr_targets_and_tonemap_pass() {
+    for color_pipeline in [ColorPipeline::LdrTonemapped, ColorPipeline::LdrDirect] {
+        for path in [ForwardPath::SinglePass, ForwardPath::DepthPrepass] {
+            for present_blit in [false, true] {
+                for fxaa in [false, true] {
+                    let config = ForwardPipelineConfig::new(
+                        TextureFormat::Bgra8UnormSrgb,
+                        TextureFormat::D32Float,
+                    )
+                    .with_path(path)
+                    .with_present_blit(present_blit)
+                    .with_fxaa(fxaa)
+                    .with_color_pipeline(color_pipeline);
+                    let pipeline = ForwardPipeline::build(config).unwrap();
+                    assert_eq!(pipeline.color_pipeline(), color_pipeline);
+                    assert!(
+                        pipeline.hdr_scene_color_resource().is_none(),
+                        "{color_pipeline:?} must not allocate an HDR scene target"
+                    );
+                    assert!(
+                        pipeline.tonemap_pass().is_none(),
+                        "{color_pipeline:?} must not include a tonemap pass"
+                    );
+                    let graph = pipeline.graph();
+                    let color_target = pipeline
+                        .scene_color_resource()
+                        .unwrap_or(pipeline.present_resource());
+                    let forward = graph.pass(pipeline.forward_pass()).unwrap();
+                    assert!(
+                        forward.writes.contains(&color_target),
+                        "forward color must write the LDR target directly"
+                    );
+                    if !present_blit && !fxaa {
+                        assert!(
+                            forward.writes.contains(&pipeline.present_resource()),
+                            "without post-process passes the forward pass writes the present target"
+                        );
+                    }
+
+                    let viewport = ViewportExtent {
+                        width: 32,
+                        height: 18,
+                    };
+                    let (plan, resolution) =
+                        pipeline.compile(viewport, &DeviceCaps::null()).unwrap();
+                    assert_eq!(
+                        resolution.resource_format(color_target),
+                        Some(TextureFormat::Bgra8UnormSrgb)
+                    );
+                    let order: Vec<_> = plan
+                        .passes()
+                        .iter()
+                        .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+                        .collect();
+                    let color = order
+                        .iter()
+                        .position(|name| *name == "forward.color")
+                        .unwrap();
+                    let present = order
+                        .iter()
+                        .position(|name| *name == "forward.present-transition")
+                        .unwrap();
+                    assert!(color < present);
+                    if fxaa {
+                        let fxaa_position = order
+                            .iter()
+                            .position(|name| *name == "forward.fxaa")
+                            .unwrap();
+                        assert!(color < fxaa_position && fxaa_position < present);
+                    }
+                    if present_blit {
+                        let blit = order
+                            .iter()
+                            .position(|name| *name == "forward.present-blit")
+                            .unwrap();
+                        assert!(color < blit && blit < present);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn forward_pipeline_fxaa_runs_on_ldr_scene_color_before_present() {
     for path in [ForwardPath::SinglePass, ForwardPath::DepthPrepass] {
         for hdr_tonemap in [false, true] {
@@ -587,6 +673,115 @@ fn forward_pipeline_fxaa_runs_on_ldr_scene_color_before_present() {
         assert!(pipeline.scene_color_resource().is_none());
         assert_eq!(
             pipeline.graph().pass_count(),
+            if path == ForwardPath::SinglePass {
+                2
+            } else {
+                3
+            }
+        );
+    }
+}
+
+#[test]
+fn forward_pipeline_sky_clears_scene_color_before_forward_color() {
+    for color_pipeline in [
+        ColorPipeline::Hdr,
+        ColorPipeline::LdrTonemapped,
+        ColorPipeline::LdrDirect,
+    ] {
+        for path in [ForwardPath::SinglePass, ForwardPath::DepthPrepass] {
+            for (present_blit, fxaa) in [(false, false), (true, false), (true, true), (false, true)]
+            {
+                let config =
+                    ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+                        .with_path(path)
+                        .with_present_blit(present_blit)
+                        .with_fxaa(fxaa)
+                        .with_color_pipeline(color_pipeline)
+                        .with_sky(true);
+                let pipeline = ForwardPipeline::build(config).unwrap();
+                let graph = pipeline.graph();
+                let sky_pass = pipeline.sky_pass().expect("sky pass must exist");
+                let sky = graph.pass(sky_pass).unwrap();
+                assert_eq!(sky.name, "forward.sky");
+                assert_eq!(sky.kind, PassKind::Graphics);
+                let target = if color_pipeline == ColorPipeline::Hdr {
+                    pipeline
+                        .hdr_scene_color_resource()
+                        .expect("HDR sky writes the HDR scene color")
+                } else {
+                    pipeline
+                        .scene_color_resource()
+                        .unwrap_or(pipeline.present_resource())
+                };
+                assert!(sky.writes.contains(&target));
+                match sky.write_access(target) {
+                    Some(ResourceAccess::ColorAttachmentWrite { load, store }) => {
+                        assert_eq!(load, AttachmentLoadOp::Clear);
+                        assert_eq!(store, AttachmentStoreOp::Store);
+                    }
+                    other => panic!("unexpected sky write access: {other:?}"),
+                }
+                let forward = graph.pass(pipeline.forward_pass()).unwrap();
+                match forward.write_access(target) {
+                    Some(ResourceAccess::ColorAttachmentWrite { load, .. }) => {
+                        assert_eq!(
+                            load,
+                            AttachmentLoadOp::Load,
+                            "forward color must load the sky result"
+                        );
+                    }
+                    other => panic!("unexpected forward write access: {other:?}"),
+                }
+                if color_pipeline != ColorPipeline::Hdr {
+                    assert!(pipeline.hdr_scene_color_resource().is_none());
+                    assert!(pipeline.tonemap_pass().is_none());
+                }
+
+                let viewport = ViewportExtent {
+                    width: 32,
+                    height: 18,
+                };
+                let (plan, _) = pipeline.compile(viewport, &DeviceCaps::null()).unwrap();
+                let order: Vec<_> = plan
+                    .passes()
+                    .iter()
+                    .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+                    .collect();
+                let sky_pos = order
+                    .iter()
+                    .position(|name| *name == "forward.sky")
+                    .unwrap();
+                let color_pos = order
+                    .iter()
+                    .position(|name| *name == "forward.color")
+                    .unwrap();
+                assert!(
+                    sky_pos < color_pos,
+                    "sky must run before forward color ({color_pipeline:?}, {path:?})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn forward_pipeline_without_sky_keeps_forward_color_clear() {
+    for path in [ForwardPath::SinglePass, ForwardPath::DepthPrepass] {
+        let config = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+            .with_path(path);
+        let pipeline = ForwardPipeline::build(config).unwrap();
+        assert!(pipeline.sky_pass().is_none());
+        let graph = pipeline.graph();
+        let forward = graph.pass(pipeline.forward_pass()).unwrap();
+        match forward.write_access(pipeline.present_resource()) {
+            Some(ResourceAccess::ColorAttachmentWrite { load, .. }) => {
+                assert_eq!(load, AttachmentLoadOp::Clear);
+            }
+            other => panic!("unexpected forward write access: {other:?}"),
+        }
+        assert_eq!(
+            graph.pass_count(),
             if path == ForwardPath::SinglePass {
                 2
             } else {

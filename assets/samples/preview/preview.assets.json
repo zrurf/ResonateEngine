@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "jobs": [
+    {
+      "id": "sample.preview.mesh",
+      "type": "mesh",
+      "source": "assets/samples/preview/mesh.mesh.json",
+      "output": "samples/preview/mesh.rasset"
+    },
+    {
+      "id": "sample.preview.texture",
+      "type": "texture",
+      "source": "assets/samples/preview/checkerboard.texture.json",
+      "output": "samples/preview/checkerboard.rasset"
+    }
+  ]
+}

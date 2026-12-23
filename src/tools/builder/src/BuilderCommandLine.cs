@@ -54,6 +54,29 @@ internal sealed record AssetCookCommandLine(
     bool Json,
     bool Events);
 
+internal sealed record AssetCookBatchCommandLine(
+    string Project,
+    IReadOnlyList<string> Manifests,
+    string? OutputDirectory,
+    string? CacheDirectory,
+    string? ContentDirectory,
+    bool NoCache,
+    string? Worker,
+    string? Timeout,
+    bool Json,
+    bool Events);
+
+internal sealed record AssetEmbedCommandLine(
+    string Project,
+    IReadOnlyList<string> Manifests,
+    IReadOnlyList<string> Jobs,
+    string? OutputDirectory,
+    string? ContentDirectory,
+    string? Worker,
+    string? Timeout,
+    bool Json,
+    bool Events);
+
 /// <summary>
 /// System.CommandLine command tree for the Builder CLI. Help, version,
 /// option aliases, recursive common options, required options, and parse
@@ -84,6 +107,21 @@ internal sealed class BuilderCommandLine
     private readonly Option<bool> _assetCookNoCache;
     private readonly Option<string?> _assetCookWorker;
     private readonly Option<string?> _assetCookTimeout;
+    private readonly Option<string> _assetCookAllProject;
+    private readonly Option<string[]?> _assetCookAllManifests;
+    private readonly Option<string?> _assetCookAllOutput;
+    private readonly Option<string?> _assetCookAllCache;
+    private readonly Option<string?> _assetCookAllContent;
+    private readonly Option<bool> _assetCookAllNoCache;
+    private readonly Option<string?> _assetCookAllWorker;
+    private readonly Option<string?> _assetCookAllTimeout;
+    private readonly Option<string> _assetEmbedProject;
+    private readonly Option<string[]?> _assetEmbedManifests;
+    private readonly Option<string[]?> _assetEmbedJobs;
+    private readonly Option<string?> _assetEmbedOutput;
+    private readonly Option<string?> _assetEmbedContent;
+    private readonly Option<string?> _assetEmbedWorker;
+    private readonly Option<string?> _assetEmbedTimeout;
 
     public BuilderCommandLine()
     {
@@ -209,6 +247,85 @@ internal sealed class BuilderCommandLine
         cook.Options.Add(_assetCookWorker);
         cook.Options.Add(_assetCookTimeout);
         assets.Subcommands.Add(cook);
+
+        Command cookAll = new(
+            "cook-all",
+            "Cook every asset manifest discovered under assets/ into one shared content root");
+        _assetCookAllProject = CreateProjectOption();
+        _assetCookAllManifests = new("--manifest")
+        {
+            Description = "Restrict cooking to these manifest paths (repeatable)",
+        };
+        _assetCookAllOutput = new("--out")
+        {
+            Description = "Cooked output directory (default: .build/cooked)",
+        };
+        _assetCookAllCache = new("--cache-dir")
+        {
+            Description = "Cooked asset cache directory",
+        };
+        _assetCookAllContent = new("--content-dir")
+        {
+            Description = "Content and blob root shared by every catalog (default: <out>/content)",
+        };
+        _assetCookAllNoCache = new("--no-cache")
+        {
+            Description = "Disable cooked asset cache reads and writes",
+        };
+        _assetCookAllWorker = new("--worker")
+        {
+            Description = "resonate-cook worker executable path",
+        };
+        _assetCookAllTimeout = new("--timeout")
+        {
+            Description = "Worker command timeout in seconds",
+        };
+        cookAll.Options.Add(_assetCookAllProject);
+        cookAll.Options.Add(_assetCookAllManifests);
+        cookAll.Options.Add(_assetCookAllOutput);
+        cookAll.Options.Add(_assetCookAllCache);
+        cookAll.Options.Add(_assetCookAllContent);
+        cookAll.Options.Add(_assetCookAllNoCache);
+        cookAll.Options.Add(_assetCookAllWorker);
+        cookAll.Options.Add(_assetCookAllTimeout);
+        assets.Subcommands.Add(cookAll);
+
+        Command embed = new(
+            "embed",
+            "Cook the minimal built-in fallback subset (jobs marked \"embedded\": true)");
+        _assetEmbedProject = CreateProjectOption();
+        _assetEmbedManifests = new("--manifest")
+        {
+            Description = "Restrict cooking to these manifest paths (repeatable)",
+        };
+        _assetEmbedJobs = new("--job")
+        {
+            Description = "Explicit job ids to embed instead of manifest \"embedded\" flags (repeatable)",
+        };
+        _assetEmbedOutput = new("--out")
+        {
+            Description = "Embedded content output directory (default: .build/embedded)",
+        };
+        _assetEmbedContent = new("--content-dir")
+        {
+            Description = "Content and blob root (default: <out>/content)",
+        };
+        _assetEmbedWorker = new("--worker")
+        {
+            Description = "resonate-cook worker executable path",
+        };
+        _assetEmbedTimeout = new("--timeout")
+        {
+            Description = "Worker command timeout in seconds",
+        };
+        embed.Options.Add(_assetEmbedProject);
+        embed.Options.Add(_assetEmbedManifests);
+        embed.Options.Add(_assetEmbedJobs);
+        embed.Options.Add(_assetEmbedOutput);
+        embed.Options.Add(_assetEmbedContent);
+        embed.Options.Add(_assetEmbedWorker);
+        embed.Options.Add(_assetEmbedTimeout);
+        assets.Subcommands.Add(embed);
         _root.Subcommands.Add(assets);
 
         Command versionCommand = new("version", "Show Builder version");
@@ -275,6 +392,35 @@ internal sealed class BuilderCommandLine
             parseResult.GetValue(_assetCookNoCache),
             parseResult.GetValue(_assetCookWorker),
             parseResult.GetValue(_assetCookTimeout),
+            JsonEnabled(parseResult),
+            EventsEnabled(parseResult));
+    }
+
+    public AssetCookBatchCommandLine GetAssetCookAllCommand(ParseResult parseResult)
+    {
+        return new AssetCookBatchCommandLine(
+            parseResult.GetValue(_assetCookAllProject) ?? ".",
+            parseResult.GetValue(_assetCookAllManifests) ?? [],
+            parseResult.GetValue(_assetCookAllOutput),
+            parseResult.GetValue(_assetCookAllCache),
+            parseResult.GetValue(_assetCookAllContent),
+            parseResult.GetValue(_assetCookAllNoCache),
+            parseResult.GetValue(_assetCookAllWorker),
+            parseResult.GetValue(_assetCookAllTimeout),
+            JsonEnabled(parseResult),
+            EventsEnabled(parseResult));
+    }
+
+    public AssetEmbedCommandLine GetAssetEmbedCommand(ParseResult parseResult)
+    {
+        return new AssetEmbedCommandLine(
+            parseResult.GetValue(_assetEmbedProject) ?? ".",
+            parseResult.GetValue(_assetEmbedManifests) ?? [],
+            parseResult.GetValue(_assetEmbedJobs) ?? [],
+            parseResult.GetValue(_assetEmbedOutput),
+            parseResult.GetValue(_assetEmbedContent),
+            parseResult.GetValue(_assetEmbedWorker),
+            parseResult.GetValue(_assetEmbedTimeout),
             JsonEnabled(parseResult),
             EventsEnabled(parseResult));
     }

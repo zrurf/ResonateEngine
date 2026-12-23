@@ -24,10 +24,10 @@ use resonate_rhi::{
     TextureOrigin, TextureState, TextureSubresourceRegion, TextureUsage,
 };
 
-const FORWARD_SHADER: &str = include_str!("../../../tools/smoke/assets/preview_forward.slang");
-const SHADOW_SHADER: &str = include_str!("../../../tools/smoke/assets/preview_shadow.slang");
-const BLIT_SHADER: &str = include_str!("../../../tools/smoke/assets/preview_blit.slang");
-const MATERIAL_XML: &str = include_str!("../../../tools/smoke/assets/preview_forward.rmat");
+const FORWARD_SHADER: &str = include_str!("../../../../assets/engine/shaders/forward.slang");
+const SHADOW_SHADER: &str = include_str!("../../../../assets/engine/shaders/shadow.slang");
+const BLIT_SHADER: &str = include_str!("../../../../assets/engine/shaders/blit.slang");
+const MATERIAL_XML: &str = include_str!("../../../../assets/engine/materials/forward.rmat");
 
 #[test]
 fn directional_shadow_darkens_occluded_pixels_on_vulkan() {
@@ -54,7 +54,7 @@ fn directional_shadow_darkens_occluded_pixels_on_vulkan() {
     let vertex = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &source_path,
-            "preview_forward",
+            "forward",
             "vsMain",
             ShaderStageKind::Vertex,
         ))
@@ -62,7 +62,7 @@ fn directional_shadow_darkens_occluded_pixels_on_vulkan() {
     let fragment = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &source_path,
-            "preview_forward",
+            "forward",
             "fsMain",
             ShaderStageKind::Fragment,
         ))
@@ -73,7 +73,7 @@ fn directional_shadow_darkens_occluded_pixels_on_vulkan() {
     let shadow_shader = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &shadow_path,
-            "preview_shadow",
+            "shadow",
             "vsShadow",
             ShaderStageKind::Vertex,
         ))
@@ -142,6 +142,7 @@ fn directional_shadow_darkens_occluded_pixels_on_vulkan() {
         .unwrap();
     let mut renderer = ForwardSceneRenderer::new(
         &device,
+        queue,
         shaders,
         material,
         textures,
@@ -396,7 +397,7 @@ fn render_scale_present_blit_upscales_into_full_size_target_on_vulkan() {
     let vertex = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &forward_path,
-            "preview_forward",
+            "forward",
             "vsMain",
             ShaderStageKind::Vertex,
         ))
@@ -404,7 +405,7 @@ fn render_scale_present_blit_upscales_into_full_size_target_on_vulkan() {
     let fragment = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &forward_path,
-            "preview_forward",
+            "forward",
             "fsMain",
             ShaderStageKind::Fragment,
         ))
@@ -415,7 +416,7 @@ fn render_scale_present_blit_upscales_into_full_size_target_on_vulkan() {
     let blit_vertex = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &blit_path,
-            "preview_blit",
+            "blit",
             "vsBlit",
             ShaderStageKind::Vertex,
         ))
@@ -423,7 +424,7 @@ fn render_scale_present_blit_upscales_into_full_size_target_on_vulkan() {
     let blit_fragment = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &blit_path,
-            "preview_blit",
+            "blit",
             "fsBlit",
             ShaderStageKind::Fragment,
         ))
@@ -433,7 +434,7 @@ fn render_scale_present_blit_upscales_into_full_size_target_on_vulkan() {
     let shadow_shader = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &shadow_path,
-            "preview_shadow",
+            "shadow",
             "vsShadow",
             ShaderStageKind::Vertex,
         ))
@@ -491,6 +492,7 @@ fn render_scale_present_blit_upscales_into_full_size_target_on_vulkan() {
         .unwrap();
     let mut renderer = ForwardSceneRenderer::new(
         &device,
+        queue,
         shaders,
         material,
         textures,

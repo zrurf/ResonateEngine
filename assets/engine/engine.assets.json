@@ -1,0 +1,200 @@
+{
+  "schema": 1,
+  "jobs": [
+    {
+      "id": "engine.shader.forward.vs",
+      "type": "shader",
+      "source": "assets/engine/shaders/forward.slang",
+      "module": "forward",
+      "entry": "vsMain",
+      "stage": "vertex",
+      "embedded": true,
+      "output": "engine/shaders/forward.vs.rasset"
+    },
+    {
+      "id": "engine.shader.forward.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/forward.slang",
+      "module": "forward",
+      "entry": "fsMain",
+      "stage": "fragment",
+      "embedded": true,
+      "output": "engine/shaders/forward.fs.rasset"
+    },
+    {
+      "id": "engine.shader.forward.ldr.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/forward.slang",
+      "module": "forward_ldr",
+      "entry": "fsMainLdr",
+      "stage": "fragment",
+      "embedded": true,
+      "output": "engine/shaders/forward_ldr.fs.rasset"
+    },
+    {
+      "id": "engine.shader.shadow.vs",
+      "type": "shader",
+      "source": "assets/engine/shaders/shadow.slang",
+      "module": "shadow",
+      "entry": "vsShadow",
+      "stage": "vertex",
+      "output": "engine/shaders/shadow.vs.rasset"
+    },
+    {
+      "id": "engine.shader.blit.vs",
+      "type": "shader",
+      "source": "assets/engine/shaders/blit.slang",
+      "module": "blit",
+      "entry": "vsBlit",
+      "stage": "vertex",
+      "output": "engine/shaders/blit.vs.rasset"
+    },
+    {
+      "id": "engine.shader.blit.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/blit.slang",
+      "module": "blit",
+      "entry": "fsBlit",
+      "stage": "fragment",
+      "output": "engine/shaders/blit.fs.rasset"
+    },
+    {
+      "id": "engine.shader.tonemap.vs",
+      "type": "shader",
+      "source": "assets/engine/shaders/tonemap.slang",
+      "module": "tonemap",
+      "entry": "vsTonemap",
+      "stage": "vertex",
+      "output": "engine/shaders/tonemap.vs.rasset"
+    },
+    {
+      "id": "engine.shader.tonemap.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/tonemap.slang",
+      "module": "tonemap",
+      "entry": "fsTonemap",
+      "stage": "fragment",
+      "output": "engine/shaders/tonemap.fs.rasset"
+    },
+    {
+      "id": "engine.shader.fxaa.vs",
+      "type": "shader",
+      "source": "assets/engine/shaders/fxaa.slang",
+      "module": "fxaa",
+      "entry": "vsFxaa",
+      "stage": "vertex",
+      "output": "engine/shaders/fxaa.vs.rasset"
+    },
+    {
+      "id": "engine.shader.fxaa.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/fxaa.slang",
+      "module": "fxaa",
+      "entry": "fsFxaa",
+      "stage": "fragment",
+      "output": "engine/shaders/fxaa.fs.rasset"
+    },
+    {
+      "id": "engine.shader.cluster_build.cs",
+      "type": "shader",
+      "source": "assets/engine/shaders/cluster_build.slang",
+      "module": "cluster_build",
+      "entry": "csBuildClusters",
+      "stage": "compute",
+      "output": "engine/shaders/cluster_build.cs.rasset"
+    },
+    {
+      "id": "engine.shader.visibility_cull.cs",
+      "type": "shader",
+      "source": "assets/engine/shaders/visibility_cull.slang",
+      "module": "visibility_cull",
+      "entry": "csCullInstances",
+      "stage": "compute",
+      "output": "engine/shaders/visibility_cull.cs.rasset"
+    },
+    {
+      "id": "engine.material.forward",
+      "type": "material",
+      "source": "assets/engine/materials/forward.rmat",
+      "embedded": true,
+      "output": "engine/materials/forward.rasset",
+      "dependencies": [
+        "engine.shader.forward.vs",
+        "engine.shader.forward.fs",
+        "engine.shader.forward.ldr.fs"
+      ]
+    },
+    {
+      "id": "engine.shader.sky.vs",
+      "type": "shader",
+      "source": "assets/engine/shaders/sky.slang",
+      "module": "sky",
+      "entry": "vsSky",
+      "stage": "vertex",
+      "embedded": true,
+      "output": "engine/shaders/sky.vs.rasset"
+    },
+    {
+      "id": "engine.shader.sky.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/sky.slang",
+      "module": "sky",
+      "entry": "fsSky",
+      "stage": "fragment",
+      "embedded": true,
+      "output": "engine/shaders/sky.fs.rasset"
+    },
+    {
+      "id": "engine.shader.sky.ldr.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/sky.slang",
+      "module": "sky_ldr",
+      "entry": "fsSkyLdr",
+      "stage": "fragment",
+      "embedded": true,
+      "output": "engine/shaders/sky_ldr.fs.rasset"
+    },
+    {
+      "id": "engine.material.sky",
+      "type": "material",
+      "source": "assets/engine/materials/sky.rmat",
+      "embedded": true,
+      "output": "engine/materials/sky.rasset",
+      "dependencies": [
+        "engine.shader.sky.vs",
+        "engine.shader.sky.fs",
+        "engine.shader.sky.ldr.fs"
+      ]
+    },
+    {
+      "id": "engine.shader.sky.capture.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/sky.slang",
+      "module": "sky_capture",
+      "entry": "fsSkyCapture",
+      "stage": "fragment",
+      "embedded": true,
+      "output": "engine/shaders/sky_capture.fs.rasset"
+    },
+    {
+      "id": "engine.shader.sky_prefilter.vs",
+      "type": "shader",
+      "source": "assets/engine/shaders/sky_prefilter.slang",
+      "module": "sky_prefilter",
+      "entry": "vsSkyPrefilter",
+      "stage": "vertex",
+      "embedded": true,
+      "output": "engine/shaders/sky_prefilter.vs.rasset"
+    },
+    {
+      "id": "engine.shader.sky_prefilter.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/sky_prefilter.slang",
+      "module": "sky_prefilter",
+      "entry": "fsSkyPrefilter",
+      "stage": "fragment",
+      "embedded": true,
+      "output": "engine/shaders/sky_prefilter.fs.rasset"
+    }
+  ]
+}

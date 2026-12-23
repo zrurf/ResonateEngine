@@ -12,10 +12,11 @@
 
 use resonate_math::{Mat4, Vec3, Vec4, look_at_rh_zup, orthographic_rh_reverse_z};
 use resonate_rhi::{
-    AccessFlags, AddressMode, Barrier, BindingLayoutHandle, BindingResource, BindingSetHandle,
-    BindingSetWrite, BufferBarrier, BufferDesc, BufferHandle, BufferState, BufferUsage, CompareOp,
-    ComputeEncoder, Device, FilterMode, MemoryKind, PipelineStage, RenderPassEncoder, RhiError,
-    SamplerDesc, SamplerHandle, TextureAspect, TextureDesc, TextureDimension, TextureFormat,
+    AccessFlags, AddressMode, Barrier, BarrierFlags, BindingLayoutHandle, BindingResource,
+    BindingSetHandle, BindingSetWrite, BufferBarrier, BufferDesc, BufferHandle, BufferState,
+    BufferUsage, CommandPoolDesc, CompareOp, ComputeEncoder, Device, FilterMode, MemoryKind,
+    PipelineStage, QueueHandle, QueueKind, RenderPassEncoder, RhiError, SamplerDesc, SamplerHandle,
+    SubresourceRange, TextureAspect, TextureBarrier, TextureDesc, TextureDimension, TextureFormat,
     TextureHandle, TextureLayout, TextureState, TextureUsage, TextureViewDesc, TextureViewHandle,
     TextureViewType,
 };
@@ -24,7 +25,9 @@ use crate::extract::{RenderLight, RenderView};
 use crate::graph::ViewportExtent;
 
 use super::scene::SceneRendererError;
-use super::scene_bindings::{SceneBindingLayout, SceneStorageBinding, VisibilityCullBindings};
+use super::scene_bindings::{
+    SceneBindingLayout, SceneEnvironmentBindings, SceneStorageBinding, VisibilityCullBindings,
+};
 
 /// Screen-space tile edge in pixels (may be increased for very large viewports).
 pub const FORWARD_CLUSTER_TILE_SIZE: u32 = 32;
@@ -345,11 +348,120 @@ pub(crate) struct PreparedComputeSlot {
     pub instance_count: u32,
 }
 
+/// Group 2 environment resources bound into every pass slot.
+///
+/// The renderer creates the captured environment before the first frame, but
+/// the pass binding sets are created with the renderer. A 1x1 placeholder keeps
+/// every descriptor valid in between, so a failed or skipped capture degrades to
+/// a flat ambient environment instead of an unbound descriptor.
+struct EnvironmentBindingResources {
+    bindings: SceneEnvironmentBindings,
+    sampler: SamplerHandle,
+    placeholder_texture: TextureHandle,
+    /// View currently written into the pass binding sets; owned here.
+    bound_view: TextureViewHandle,
+}
+
+impl EnvironmentBindingResources {
+    fn create(
+        device: &Device,
+        queue: QueueHandle,
+        bindings: SceneEnvironmentBindings,
+    ) -> Result<Self, RhiError> {
+        let placeholder_texture = device.create_texture(TextureDesc {
+            dimension: TextureDimension::D2,
+            width: 1,
+            height: 1,
+            depth_or_layers: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsage::SAMPLED,
+            memory: MemoryKind::DeviceLocal,
+            initial_state: TextureState::new(
+                PipelineStage::NONE,
+                AccessFlags::NONE,
+                TextureLayout::Undefined,
+            ),
+        })?;
+        let view = match device.create_texture_view(TextureViewDesc {
+            texture: placeholder_texture,
+            view_type: TextureViewType::D2,
+            format: None,
+            aspect: TextureAspect::Color,
+            base_mip_level: 0,
+            mip_level_count: 1,
+            base_array_layer: 0,
+            array_layer_count: 1,
+        }) {
+            Ok(view) => view,
+            Err(error) => {
+                let _ = device.destroy_texture(placeholder_texture);
+                return Err(error);
+            }
+        };
+        // The forward shader samples the environment descriptor on every draw,
+        // so the placeholder must already be in a read-only layout before the
+        // first frame even when no capture has completed.
+        if let Err(error) =
+            transition_placeholder_to_shader_read(device, queue, placeholder_texture)
+        {
+            let _ = device.destroy_texture_view(view);
+            let _ = device.destroy_texture(placeholder_texture);
+            return Err(error);
+        }
+        // The environment is an equirectangular map: longitude wraps, latitude
+        // clamps, and linear filtering is required at every mip because the
+        // surface shader selects a continuous roughness LOD.
+        let sampler = match device.create_sampler(SamplerDesc {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Linear,
+            address_u: AddressMode::Repeat,
+            address_v: AddressMode::ClampToEdge,
+            address_w: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
+        }) {
+            Ok(sampler) => sampler,
+            Err(error) => {
+                let _ = device.destroy_texture_view(view);
+                let _ = device.destroy_texture(placeholder_texture);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            bindings,
+            sampler,
+            placeholder_texture,
+            bound_view: view,
+        })
+    }
+
+    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+        let mut first_error = device.destroy_sampler(self.sampler).err();
+        if let Err(error) = device.destroy_texture_view(self.bound_view)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        if let Err(error) = device.destroy_texture(self.placeholder_texture)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Triple-buffered Group 2 storage resources shared by one forward pass.
 pub(crate) struct ScenePassResources {
     slots: [LightingSlot; FORWARD_LIGHTING_SLOTS],
     shadow_maps: Option<[ShadowMapSlot; FORWARD_LIGHTING_SLOTS]>,
     shadow_sampler: Option<SamplerHandle>,
+    environment: Option<EnvironmentBindingResources>,
     pass_group: u32,
     compute_binding_layout: Option<BindingLayoutHandle>,
     cull_binding_layout: Option<BindingLayoutHandle>,
@@ -370,6 +482,7 @@ impl ScenePassResources {
     /// using reflection-resolved binding slots.
     pub fn create(
         device: &Device,
+        queue: QueueHandle,
         binding_layout: BindingLayoutHandle,
         bindings: &SceneBindingLayout,
     ) -> Result<Self, SceneRendererError> {
@@ -382,6 +495,23 @@ impl ScenePassResources {
             (None, None)
         };
         let mut created: Vec<LightingSlot> = Vec::with_capacity(FORWARD_LIGHTING_SLOTS);
+        let environment = match bindings.environment {
+            Some(environment) => {
+                match EnvironmentBindingResources::create(device, queue, environment) {
+                    Ok(resources) => Some(resources),
+                    Err(error) => {
+                        if let Some(maps) = shadow_maps {
+                            destroy_shadow_maps(device, maps)?;
+                        }
+                        if let Some(sampler) = shadow_sampler {
+                            let _ = device.destroy_sampler(sampler);
+                        }
+                        return Err(error.into());
+                    }
+                }
+            }
+            None => None,
+        };
         for (slot_index, _) in (0..FORWARD_LIGHTING_SLOTS).enumerate() {
             match create_slot(
                 device,
@@ -390,6 +520,7 @@ impl ScenePassResources {
                 slot_index,
                 shadow_maps.as_ref(),
                 shadow_sampler,
+                environment.as_ref(),
             ) {
                 Ok(slot) => created.push(slot),
                 Err(error) => {
@@ -402,6 +533,9 @@ impl ScenePassResources {
                     if let Some(sampler) = shadow_sampler {
                         let _ = device.destroy_sampler(sampler);
                     }
+                    if let Some(environment) = environment {
+                        let _ = environment.destroy(device);
+                    }
                     return Err(error.into());
                 }
             }
@@ -413,6 +547,7 @@ impl ScenePassResources {
             slots,
             shadow_maps,
             shadow_sampler,
+            environment,
             pass_group: bindings.pass_group,
             compute_binding_layout: None,
             cull_binding_layout: None,
@@ -441,6 +576,65 @@ impl ScenePassResources {
         self.shadow_maps
             .as_ref()
             .map(|maps| maps[slot_index].texture)
+    }
+
+    /// Point every pass binding set at the captured environment texture.
+    ///
+    /// The renderer owns the texture; this method owns the sampled view and
+    /// destroys the one it replaces. It must not run while recorded work still
+    /// references the binding sets, which the RHI rejects under validation, so
+    /// the initial capture happens before the first submitted frame.
+    pub fn set_environment_texture(
+        &mut self,
+        device: &Device,
+        texture: TextureHandle,
+    ) -> Result<(), RhiError> {
+        let Some(environment) = self.environment.as_mut() else {
+            return Ok(());
+        };
+        let desc = device.texture_desc(texture)?;
+        if desc.dimension != TextureDimension::D2 {
+            return Err(RhiError::InvalidArgument(
+                "captured environment must be a 2D texture".to_string(),
+            ));
+        }
+        if desc.format != TextureFormat::Rgba16Float {
+            return Err(RhiError::InvalidArgument(
+                "captured environment must use Rgba16Float".to_string(),
+            ));
+        }
+        let view = device.create_texture_view(TextureViewDesc {
+            texture,
+            view_type: TextureViewType::D2,
+            format: None,
+            aspect: TextureAspect::Color,
+            base_mip_level: 0,
+            mip_level_count: desc.mip_levels,
+            base_array_layer: 0,
+            array_layer_count: 1,
+        })?;
+        let writes = [
+            BindingSetWrite::new(
+                environment.bindings.map.group,
+                environment.bindings.map.binding,
+                0,
+                BindingResource::TextureView(view),
+            ),
+            BindingSetWrite::new(
+                environment.bindings.sampler.group,
+                environment.bindings.sampler.binding,
+                0,
+                BindingResource::Sampler(environment.sampler),
+            ),
+        ];
+        for slot in &self.slots {
+            if let Err(error) = device.update_binding_set(slot.binding_set, &writes) {
+                let _ = device.destroy_texture_view(view);
+                return Err(error);
+            }
+        }
+        let previous = std::mem::replace(&mut environment.bound_view, view);
+        device.destroy_texture_view(previous)
     }
 
     /// Build cluster/instance data for `view` and upload it into `slot_index`.
@@ -907,6 +1101,12 @@ impl ScenePassResources {
         {
             first_error = Some(error);
         }
+        if let Some(environment) = self.environment
+            && let Err(error) = environment.destroy(device)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -1009,6 +1209,56 @@ fn destroy_shadow_maps(
     }
 }
 
+fn transition_placeholder_to_shader_read(
+    device: &Device,
+    queue: QueueHandle,
+    texture: TextureHandle,
+) -> Result<(), RhiError> {
+    let pool = device.create_command_pool(CommandPoolDesc {
+        queue: QueueKind::Graphics,
+        thread: 0,
+        frame_slot: 0,
+    })?;
+    let list = match device.create_command_list(pool) {
+        Ok(list) => list,
+        Err(error) => {
+            let _ = device.destroy_command_pool(pool);
+            return Err(error);
+        }
+    };
+    let recorded = (|| -> Result<(), RhiError> {
+        device.begin_command_list(list)?;
+        let transfer = device.begin_transfer_encoder(list)?;
+        transfer.barrier(&[Barrier::Texture(TextureBarrier {
+            texture,
+            range: SubresourceRange::new(0, 1, 0, 1),
+            sync_before: PipelineStage::NONE,
+            sync_after: PipelineStage::FRAGMENT_SHADER,
+            access_before: AccessFlags::NONE,
+            access_after: AccessFlags::SHADER_SAMPLED_READ,
+            layout_before: TextureLayout::Undefined,
+            layout_after: TextureLayout::ShaderReadOnlyOptimal,
+            flags: BarrierFlags::DISCARD,
+        })])?;
+        transfer.end()?;
+        device.end_command_list(list)?;
+        Ok(())
+    })();
+    let result = recorded
+        .and_then(|()| {
+            let fence = device.create_fence()?;
+            let submitted = device
+                .submit(queue, &[list], Some(fence))
+                .and_then(|_| device.wait_fence(fence, 1));
+            let _ = device.destroy_fence(fence);
+            submitted
+        })
+        .map(|_| ());
+    let _ = device.destroy_command_list(list);
+    let _ = device.destroy_command_pool(pool);
+    result
+}
+
 fn create_slot(
     device: &Device,
     binding_layout: BindingLayoutHandle,
@@ -1016,6 +1266,7 @@ fn create_slot(
     slot_index: usize,
     shadow_maps: Option<&[ShadowMapSlot; FORWARD_LIGHTING_SLOTS]>,
     shadow_sampler: Option<SamplerHandle>,
+    environment: Option<&EnvironmentBindingResources>,
 ) -> Result<LightingSlot, RhiError> {
     let mut buffers: Vec<BufferHandle> = Vec::with_capacity(6);
     let result = (|| -> Result<LightingSlot, RhiError> {
@@ -1096,6 +1347,20 @@ fn create_slot(
                 shadow.sampler.binding,
                 0,
                 BindingResource::Sampler(sampler),
+            ));
+        }
+        if let Some(environment) = environment {
+            writes.push(BindingSetWrite::new(
+                environment.bindings.map.group,
+                environment.bindings.map.binding,
+                0,
+                BindingResource::TextureView(environment.bound_view),
+            ));
+            writes.push(BindingSetWrite::new(
+                environment.bindings.sampler.group,
+                environment.bindings.sampler.binding,
+                0,
+                BindingResource::Sampler(environment.sampler),
             ));
         }
         if let Err(error) = device.update_binding_set(binding_set, &writes) {

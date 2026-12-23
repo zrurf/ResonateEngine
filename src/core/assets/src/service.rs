@@ -114,6 +114,20 @@ impl AssetService {
         self.mount_catalog_file(content.volume(), catalog, priority)
     }
 
+    /// Mount a catalog snapshot decoded from embedded bytes with an embedded content volume.
+    ///
+    /// Build tools can emit `<catalog>.rscat` bytes plus a chunk volume so a runtime can ship
+    /// built-in fallback content without a cooked content directory on disk.
+    pub fn mount_embedded(
+        &mut self,
+        volume: Arc<dyn ContentVolume>,
+        catalog_bytes: &[u8],
+        priority: i32,
+    ) -> Result<MountId, AssetError> {
+        let catalog = CatalogFile::decode(catalog_bytes)?;
+        self.mount(volume, catalog.to_catalog(), priority)
+    }
+
     /// Mount a raw directory volume and its catalog file.
     pub fn mount_raw_directory(
         &mut self,

@@ -71,6 +71,14 @@ public static class AssetCookService
                 Math.Max(1, (long)Math.Ceiling(timeout.TotalSeconds)).ToString(
                     System.Globalization.CultureInfo.InvariantCulture));
         }
+        if (options.JobFilter is { Count: > 0 })
+        {
+            board.SetGlobal(AssetCookTask.JobFilterKey, string.Join(',', options.JobFilter));
+        }
+        if (options.EmbeddedOnly)
+        {
+            board.SetGlobal(AssetCookTask.EmbeddedOnlyKey, "true");
+        }
         PipelineReport pipelineReport = await AssetCookPipeline
             .Create(progress)
             .ExecuteAsync(board, cancellationToken);
@@ -117,18 +125,23 @@ public static class AssetCookService
             options.CacheDirectory ?? Path.Combine(root, ".build", "cache", "cooked-assets"));
         string contentRoot = Path.GetFullPath(
             options.ContentDirectory ?? Path.Combine(outputRoot, "content"));
-        string derivedCatalogName =
-            Path.GetFileNameWithoutExtension(fullManifestPath) + ".rscat";
-        if (string.IsNullOrWhiteSpace(Path.GetFileNameWithoutExtension(fullManifestPath)))
+        string manifestStem = Path.GetFileNameWithoutExtension(fullManifestPath);
+        // Canonical manifests are named "<catalog>.assets.json"; strip the marker so the
+        // derived catalog stays stable ("engine.assets.json" -> "engine.rscat").
+        if (manifestStem.EndsWith(".assets", StringComparison.OrdinalIgnoreCase))
         {
-            derivedCatalogName = "assets.rscat";
+            manifestStem = manifestStem[..^".assets".Length];
         }
+        string derivedCatalogName = string.IsNullOrWhiteSpace(manifestStem)
+            ? "assets.rscat"
+            : manifestStem + ".rscat";
         string catalogPath = Path.GetFullPath(
             options.CatalogPath ?? Path.Combine(contentRoot, derivedCatalogName));
         IReadOnlyList<AssetCookJobSpec> jobs = LoadManifest(
             root,
             fullManifestPath,
-            outputRoot);
+            outputRoot,
+            options);
         FileCacheStore? cache = options.EnableCache ? new FileCacheStore(cacheRoot) : null;
         string workerExecutable = ResolveWorkerExecutable(options.WorkerExecutable, root);
         string workerFingerprint = File.Exists(workerExecutable)
@@ -258,7 +271,8 @@ public static class AssetCookService
     private static IReadOnlyList<AssetCookJobSpec> LoadManifest(
         string projectRoot,
         string manifestPath,
-        string outputRoot)
+        string outputRoot,
+        AssetCookOptions options)
     {
         if (!File.Exists(manifestPath))
         {
@@ -447,7 +461,8 @@ public static class AssetCookService
                 entry,
                 stage,
                 includeDirs,
-                []);
+                [],
+                job.Embedded);
             pendingDependencies.Add((spec, dependencies));
         }
         foreach ((AssetCookJobSpec spec, List<string> dependencies) in pendingDependencies)
@@ -470,7 +485,68 @@ public static class AssetCookService
             jobs.Add(spec with { DependencyJobIds = dependencies.Distinct(StringComparer.Ordinal).ToList() });
         }
         ValidateDependencyCycles(jobs);
-        return jobs;
+        return ApplyJobFilter(jobs, options);
+    }
+
+    /// <summary>
+    /// Keep only the requested jobs and their dependency closure, preserving manifest order.
+    ///
+    /// An empty selection is reported so callers can skip manifests that own no embedded jobs
+    /// instead of silently publishing an empty catalog.
+    /// </summary>
+    private static IReadOnlyList<AssetCookJobSpec> ApplyJobFilter(
+        IReadOnlyList<AssetCookJobSpec> jobs,
+        AssetCookOptions options)
+    {
+        bool hasExplicitFilter = options.JobFilter is { Count: > 0 };
+        if (!options.EmbeddedOnly && !hasExplicitFilter)
+        {
+            return jobs;
+        }
+        Dictionary<string, AssetCookJobSpec> byId = jobs.ToDictionary(
+            job => job.Id,
+            StringComparer.Ordinal);
+        HashSet<string> selected = new(StringComparer.Ordinal);
+        if (options.EmbeddedOnly)
+        {
+            foreach (AssetCookJobSpec job in jobs)
+            {
+                if (job.Embedded)
+                {
+                    selected.Add(job.Id);
+                }
+            }
+        }
+        if (hasExplicitFilter)
+        {
+            // A batch filter spans manifests, so ids owned by other manifests are ignored here;
+            // the batch reports a global miss when no manifest selects anything.
+            foreach (string id in options.JobFilter!)
+            {
+                if (byId.ContainsKey(id))
+                {
+                    selected.Add(id);
+                }
+            }
+        }
+        if (selected.Count == 0)
+        {
+            throw new BuilderException(
+                "asset-cook.filter-empty",
+                "asset cook job filter selected no jobs; mark manifest jobs with \"embedded\": true or pass --job");
+        }
+        Stack<string> pending = new(selected);
+        while (pending.Count != 0)
+        {
+            foreach (string dependency in byId[pending.Pop()].DependencyJobIds)
+            {
+                if (selected.Add(dependency))
+                {
+                    pending.Push(dependency);
+                }
+            }
+        }
+        return jobs.Where(job => selected.Contains(job.Id)).ToArray();
     }
 
     private static void ValidateDependencyCycles(IReadOnlyList<AssetCookJobSpec> jobs)
@@ -1225,5 +1301,8 @@ public static class AssetCookService
         public string? Stage { get; set; }
         public List<string>? IncludeDirs { get; set; }
         public List<string>? Dependencies { get; set; }
+
+        /// <summary>Include this job in the minimal built-in fallback content set.</summary>
+        public bool Embedded { get; set; }
     }
 }

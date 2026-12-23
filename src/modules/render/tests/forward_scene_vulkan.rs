@@ -26,13 +26,13 @@ use resonate_rhi::{
     TextureOrigin, TextureState, TextureSubresourceRegion, TextureUsage,
 };
 
-const SHADER_SOURCE: &str = include_str!("../../../tools/smoke/assets/preview_forward.slang");
+const SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/forward.slang");
 const CLUSTER_SHADER_SOURCE: &str =
-    include_str!("../../../tools/smoke/assets/preview_cluster_build.slang");
-const SHADOW_SHADER_SOURCE: &str = include_str!("../../../tools/smoke/assets/preview_shadow.slang");
+    include_str!("../../../../assets/engine/shaders/cluster_build.slang");
+const SHADOW_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/shadow.slang");
 const VISIBILITY_CULL_SHADER_SOURCE: &str =
-    include_str!("../../../tools/smoke/assets/preview_visibility_cull.slang");
-const MATERIAL_XML: &str = include_str!("../../../tools/smoke/assets/preview_forward.rmat");
+    include_str!("../../../../assets/engine/shaders/visibility_cull.slang");
+const MATERIAL_XML: &str = include_str!("../../../../assets/engine/materials/forward.rmat");
 
 #[test]
 fn forward_scene_renderer_draws_raw_mesh_on_vulkan() {
@@ -73,7 +73,7 @@ fn run_forward_scene_vulkan_case(
     let vertex = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &source_path,
-            "preview_forward",
+            "forward",
             "vsMain",
             ShaderStageKind::Vertex,
         ))
@@ -81,7 +81,7 @@ fn run_forward_scene_vulkan_case(
     let fragment = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &source_path,
-            "preview_forward",
+            "forward",
             "fsMain",
             ShaderStageKind::Fragment,
         ))
@@ -93,7 +93,7 @@ fn run_forward_scene_vulkan_case(
         let shadow = compiler
             .compile_vulkan_spirv(&SlangCompileRequest::new(
                 &shadow_path,
-                "preview_shadow",
+                "shadow",
                 "vsShadow",
                 ShaderStageKind::Vertex,
             ))
@@ -108,7 +108,7 @@ fn run_forward_scene_vulkan_case(
         let cluster = compiler
             .compile_vulkan_spirv(&SlangCompileRequest::new(
                 &cluster_path,
-                "preview_cluster_build",
+                "cluster_build",
                 "csBuildClusters",
                 ShaderStageKind::Compute,
             ))
@@ -127,7 +127,7 @@ fn run_forward_scene_vulkan_case(
         let cull = compiler
             .compile_vulkan_spirv(&SlangCompileRequest::new(
                 &cull_path,
-                "preview_visibility_cull",
+                "visibility_cull",
                 "csCullInstances",
                 ShaderStageKind::Compute,
             ))
@@ -397,6 +397,7 @@ fn run_forward_scene_vulkan_case(
         .unwrap();
     let mut renderer = ForwardSceneRenderer::new(
         &device,
+        queue,
         shaders,
         material,
         textures,

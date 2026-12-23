@@ -26,13 +26,12 @@ use resonate_rhi::{
     TextureSubresourceRegion, TextureUsage,
 };
 
-const SCENE_SHADER_SOURCE: &str = include_str!("../../../tools/smoke/assets/preview_forward.slang");
-const TONEMAP_SHADER_SOURCE: &str =
-    include_str!("../../../tools/smoke/assets/preview_tonemap.slang");
-const FXAA_SHADER_SOURCE: &str = include_str!("../../../tools/smoke/assets/preview_fxaa.slang");
-const BLIT_SHADER_SOURCE: &str = include_str!("../../../tools/smoke/assets/preview_blit.slang");
-const SHADOW_SHADER_SOURCE: &str = include_str!("../../../tools/smoke/assets/preview_shadow.slang");
-const MATERIAL_XML: &str = include_str!("../../../tools/smoke/assets/preview_forward.rmat");
+const SCENE_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/forward.slang");
+const TONEMAP_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/tonemap.slang");
+const FXAA_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/fxaa.slang");
+const BLIT_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/blit.slang");
+const SHADOW_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/shadow.slang");
+const MATERIAL_XML: &str = include_str!("../../../../assets/engine/materials/forward.rmat");
 
 const EDGE_SIZE: u32 = 8;
 
@@ -161,6 +160,7 @@ fn fxaa_blends_diagonal_edge_and_preserves_flat_regions() {
     // the pass id; this harness has no scene pass, so the FXAA pass owns it.
     let mut renderer = ForwardSceneRenderer::new(
         &device,
+        queue,
         scene_shaders,
         material,
         textures,
@@ -338,6 +338,7 @@ fn hdr_tonemap_fxaa_present_blit_upsamples_antialiased_color() {
         .unwrap();
     let mut renderer = ForwardSceneRenderer::new(
         &device,
+        queue,
         scene_shaders,
         material,
         textures,
@@ -443,7 +444,7 @@ fn compile_scene_shaders(compiler: &SlangCompiler) -> MaterialShaderPair {
     let vertex = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &path,
-            "preview_forward",
+            "forward",
             "vsMain",
             ShaderStageKind::Vertex,
         ))
@@ -451,7 +452,7 @@ fn compile_scene_shaders(compiler: &SlangCompiler) -> MaterialShaderPair {
     let fragment = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &path,
-            "preview_forward",
+            "forward",
             "fsMain",
             ShaderStageKind::Fragment,
         ))
@@ -464,7 +465,7 @@ fn compile_tonemap_shaders(compiler: &SlangCompiler) -> (CookedShader, CookedSha
         compiler,
         TONEMAP_SHADER_SOURCE,
         "tonemap.slang",
-        "preview_tonemap",
+        "tonemap",
         "vsTonemap",
         "fsTonemap",
     )
@@ -475,7 +476,7 @@ fn compile_fxaa_shaders(compiler: &SlangCompiler) -> (CookedShader, CookedShader
         compiler,
         FXAA_SHADER_SOURCE,
         "fxaa.slang",
-        "preview_fxaa",
+        "fxaa",
         "vsFxaa",
         "fsFxaa",
     )
@@ -486,7 +487,7 @@ fn compile_blit_shaders(compiler: &SlangCompiler) -> (CookedShader, CookedShader
         compiler,
         BLIT_SHADER_SOURCE,
         "blit.slang",
-        "preview_blit",
+        "blit",
         "vsBlit",
         "fsBlit",
     )
@@ -529,7 +530,7 @@ fn compile_shadow_shader(compiler: &SlangCompiler) -> CookedShader {
     compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &path,
-            "preview_shadow",
+            "shadow",
             "vsShadow",
             ShaderStageKind::Vertex,
         ))

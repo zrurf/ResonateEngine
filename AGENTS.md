@@ -23,6 +23,18 @@ Rules:
 - Platform wrappers live under `src/sdk/wrapper/<platform>`; cross-language host boundaries use the stable C ABI in `src/sdk/embedding/`.
 - Before adding a top-level or second-level directory, confirm where the responsibility belongs; do not put unrelated content into an existing directory.
 
+## Asset Sources
+
+`assets/` at the repository root is the only source of engine, editor, and sample asset sources.
+`src/**` must not contain asset sources or cooked copies.
+
+- `assets/engine/`: engine default shaders, materials, and reference content, catalogued by `engine.assets.json`.
+- `assets/editor/`: editor-only sources, cooked into a separate catalog and never shipped with runtime content.
+- `assets/samples/<name>/`: sample or project content, catalogued by `<name>.assets.json`; it may override engine asset ids because it mounts at a higher priority.
+- Manifests are `<catalog>.assets.json` with `"schema": 1`; `dotnet run --project src/tools/builder -- assets cook-all` cooks all of them into one content root.
+- Runtime code reads cooked catalogs through `AssetService`; only development source mode may embed `assets/` via `include_str!`/`include_bytes!`.
+- See [assets/README.md](assets/README.md) for layout, commands, embedded fallback flags, and loading rules.
+
 ## Cargo Workspace Conventions
 
 - All workspace members are declared in the root `Cargo.toml`.

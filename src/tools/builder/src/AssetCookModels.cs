@@ -27,6 +27,12 @@ public sealed record AssetCookOptions
     public string WorkerExecutable { get; init; } = "resonate-cook";
     public TimeSpan? CommandTimeout { get; init; }
     public ulong CatalogGeneration { get; init; } = 1;
+
+    /// <summary>Cook only these job ids plus their dependency closure; null cooks every job.</summary>
+    public IReadOnlySet<string>? JobFilter { get; init; }
+
+    /// <summary>Cook only manifest jobs marked with <c>"embedded": true</c>.</summary>
+    public bool EmbeddedOnly { get; init; }
 }
 
 /// <summary>Progress notification emitted after one asset cook job finishes.</summary>
@@ -122,7 +128,8 @@ internal sealed record AssetCookJobSpec(
     string? Entry,
     string? Stage,
     IReadOnlyList<AssetCookIncludeDir> IncludeDirs,
-    IReadOnlyList<string> DependencyJobIds)
+    IReadOnlyList<string> DependencyJobIds,
+    bool Embedded)
 {
     public ulong AssetId => StableAssetIds.ForJob(Id);
 }

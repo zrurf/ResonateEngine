@@ -99,6 +99,16 @@ public static class BuilderCli
                     AssetCookCommandLine options = commandLine.GetAssetCookCommand(parseResult);
                     return await RunAssetCookAsync(options, stdout, cancellationToken, planId);
                 }
+                case "cook-all":
+                {
+                    AssetCookBatchCommandLine options = commandLine.GetAssetCookAllCommand(parseResult);
+                    return await RunAssetCookAllAsync(options, stdout, cancellationToken, planId);
+                }
+                case "embed":
+                {
+                    AssetEmbedCommandLine options = commandLine.GetAssetEmbedCommand(parseResult);
+                    return await RunAssetEmbedAsync(options, stdout, cancellationToken, planId);
+                }
                 default:
                     throw new CliUsageException($"unknown command '{command}'");
             }
@@ -581,6 +591,243 @@ public static class BuilderCli
                     : result.Output;
                 await stdout.WriteLineAsync(
                     $"  [{state}] {result.JobId} id={result.AssetId} kind={result.KindId} format={result.FormatId} v{result.FormatVersion} -> {output} ({result.DurationMilliseconds} ms)");
+            }
+            await WriteDiagnosticsAsync(stdout, report.Diagnostics);
+        }
+        return report.Succeeded ? ExitSuccess : ExitFailure;
+    }
+
+    private static async Task<int> RunAssetCookAllAsync(
+        AssetCookBatchCommandLine commandLine,
+        TextWriter stdout,
+        CancellationToken cancellationToken,
+        string planId)
+    {
+        string projectRoot = ResolveProjectRoot(commandLine.Project);
+        AssetCookOptions options = new()
+        {
+            OutputDirectory = commandLine.OutputDirectory,
+            CacheDirectory = commandLine.CacheDirectory,
+            ContentDirectory = commandLine.ContentDirectory,
+            EnableCache = !commandLine.NoCache,
+            WorkerExecutable = commandLine.Worker ?? "resonate-cook",
+            CommandTimeout = commandLine.Timeout is null
+                ? null
+                : TimeSpan.FromSeconds(ParsePositiveInt(commandLine.Timeout, "--timeout")),
+        };
+        return await RunAssetCookBatchAsync(
+            projectRoot,
+            commandLine.Manifests,
+            options,
+            "assets.cook-all",
+            "assets cook-all",
+            commandLine.Json,
+            commandLine.Events,
+            stdout,
+            cancellationToken,
+            planId);
+    }
+
+    private static async Task<int> RunAssetEmbedAsync(
+        AssetEmbedCommandLine commandLine,
+        TextWriter stdout,
+        CancellationToken cancellationToken,
+        string planId)
+    {
+        string projectRoot = ResolveProjectRoot(commandLine.Project);
+        bool explicitJobs = commandLine.Jobs.Count != 0;
+        AssetCookOptions options = new()
+        {
+            OutputDirectory = commandLine.OutputDirectory
+                ?? Path.Combine(projectRoot, ".build", "embedded"),
+            ContentDirectory = commandLine.ContentDirectory,
+            WorkerExecutable = commandLine.Worker ?? "resonate-cook",
+            CommandTimeout = commandLine.Timeout is null
+                ? null
+                : TimeSpan.FromSeconds(ParsePositiveInt(commandLine.Timeout, "--timeout")),
+            EmbeddedOnly = !explicitJobs,
+            JobFilter = explicitJobs
+                ? new HashSet<string>(commandLine.Jobs, StringComparer.Ordinal)
+                : null,
+        };
+        return await RunAssetCookBatchAsync(
+            projectRoot,
+            commandLine.Manifests,
+            options,
+            "assets.embed",
+            "assets embed",
+            commandLine.Json,
+            commandLine.Events,
+            stdout,
+            cancellationToken,
+            planId);
+    }
+
+    private static async Task<int> RunAssetCookBatchAsync(
+        string projectRoot,
+        IReadOnlyList<string> manifests,
+        AssetCookOptions options,
+        string taskId,
+        string label,
+        bool json,
+        bool events,
+        TextWriter stdout,
+        CancellationToken cancellationToken,
+        string planId)
+    {
+        object eventLock = new();
+        Stopwatch? stopwatch = null;
+        if (events)
+        {
+            WriteProtocolEvent(
+                stdout,
+                eventLock,
+                SubprocessEvent.Started(planId, taskId, $"{label} {projectRoot}"));
+            stopwatch = Stopwatch.StartNew();
+        }
+        AssetCookBatchReport report;
+        try
+        {
+            report = await AssetCookBatchService.CookAllAsync(
+                projectRoot,
+                manifests,
+                options,
+                progress =>
+                {
+                    if (!events)
+                    {
+                        return;
+                    }
+                    string status = progress.Status.ToString().ToLowerInvariant();
+                    string cache = progress.CacheHit ? " cache" : string.Empty;
+                    WriteProtocolEvent(
+                        stdout,
+                        eventLock,
+                        SubprocessEvent.Progress(
+                            progress.Completed,
+                            progress.Total,
+                            $"{progress.JobId} {status}{cache}",
+                            planId,
+                            taskId));
+                },
+                cancellationToken);
+        }
+        catch (BuilderException exception)
+        {
+            if (json)
+            {
+                await stdout.WriteLineAsync(Serialize(new
+                {
+                    Command = taskId,
+                    Succeeded = false,
+                    Diagnostics = new[]
+                    {
+                        new { Code = exception.Code, Severity = "error", Message = exception.Message },
+                    },
+                }));
+            }
+            else
+            {
+                await stdout.WriteLineAsync($"{exception.Code}: {exception.Message}");
+            }
+            if (events)
+            {
+                WriteProtocolEvent(
+                    stdout,
+                    eventLock,
+                    SubprocessEvent.Completed(
+                        false,
+                        ExitFailure,
+                        stopwatch?.ElapsedMilliseconds,
+                        planId,
+                        taskId,
+                        exception.Message));
+            }
+            return ExitFailure;
+        }
+        int succeeded = report.Results.Count(result => result.Succeeded);
+        int failed = report.Results.Count(result => !result.Succeeded);
+        int cacheHits = report.Results.Count(result => result.CacheHit);
+        if (events)
+        {
+            foreach (BuilderDiagnostic diagnostic in report.Diagnostics)
+            {
+                WriteProtocolEvent(
+                    stdout,
+                    eventLock,
+                    SubprocessEvent.FromDiagnostic(diagnostic, planId, taskId));
+            }
+            int exitCode = report.Succeeded ? ExitSuccess : ExitFailure;
+            WriteProtocolEvent(
+                stdout,
+                eventLock,
+                SubprocessEvent.Completed(
+                    report.Succeeded,
+                    exitCode,
+                    stopwatch?.ElapsedMilliseconds,
+                    planId,
+                    taskId,
+                    $"{report.Manifests.Count} manifests, {succeeded} succeeded, {failed} failed, {cacheHits} cache hits"));
+            return exitCode;
+        }
+        if (json)
+        {
+            await stdout.WriteLineAsync(Serialize(new
+            {
+                Command = taskId,
+                Succeeded = report.Succeeded,
+                Project = report.ProjectRoot,
+                Summary = new
+                {
+                    Manifests = report.Manifests.Count,
+                    Skipped = report.SkippedManifests.Count,
+                    Total = report.Results.Count(),
+                    Succeeded = succeeded,
+                    Failed = failed,
+                    CacheHits = cacheHits,
+                },
+                Manifests = report.Manifests.Select(manifestReport => new
+                {
+                    ManifestPath = manifestReport.ManifestPath,
+                    CatalogPath = manifestReport.CatalogPath,
+                    ContentDirectory = manifestReport.ContentDirectory,
+                    manifestReport.Succeeded,
+                    Jobs = manifestReport.Results.Select(result => new
+                    {
+                        result.JobId,
+                        Type = result.Type.ToString().ToLowerInvariant(),
+                        result.KindId,
+                        result.FormatId,
+                        result.FormatVersion,
+                        result.Output,
+                        result.AssetId,
+                        result.CacheHit,
+                        result.ErrorCode,
+                        result.ErrorMessage,
+                    }),
+                }),
+                SkippedManifests = report.SkippedManifests,
+                Diagnostics = report.Diagnostics.Select(DiagnosticJson),
+            }));
+        }
+        else
+        {
+            await stdout.WriteLineAsync(
+                $"{label} {(report.Succeeded ? "succeeded" : "failed")}: {report.Manifests.Count} manifests, {succeeded} succeeded, {failed} failed, {cacheHits} cache hits");
+            foreach (AssetCookReport manifestReport in report.Manifests)
+            {
+                int jobs = manifestReport.Results.Count;
+                int manifestFailed = manifestReport.Results.Count(result => !result.Succeeded);
+                await stdout.WriteLineAsync(
+                    $"  [{(manifestReport.Succeeded ? "ok" : "failed")}] {manifestReport.ManifestPath} -> {manifestReport.CatalogPath} ({jobs} jobs, {manifestFailed} failed)");
+            }
+            foreach (string skipped in report.SkippedManifests)
+            {
+                await stdout.WriteLineAsync($"  [skipped] {skipped} (no matching jobs)");
+            }
+            if (report.Manifests.Count != 0)
+            {
+                await stdout.WriteLineAsync($"Content: {report.Manifests[0].ContentDirectory}");
             }
             await WriteDiagnosticsAsync(stdout, report.Diagnostics);
         }

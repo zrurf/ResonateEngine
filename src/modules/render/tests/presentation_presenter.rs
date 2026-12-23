@@ -232,6 +232,58 @@ fn presenter_feeds_dynamic_resolution_controller_from_frame_times() {
 }
 
 #[test]
+fn presenter_interval_feedback_respects_frame_rate_cap_and_slow_frames() {
+    let device = make_device();
+    let queue = device.create_queue(QueueKind::Graphics).unwrap();
+    let mut presenter = Presenter::new(
+        &device,
+        queue,
+        SurfaceDesc::new(0x4200, 320, 180),
+        make_swapchain_desc(),
+        FramePacerConfig {
+            // Immediate pacing reports a zero effective interval, so the
+            // controller target must come from the 30 fps cap.
+            mode: PacingMode::Immediate,
+            refresh_interval: Duration::from_micros(16_667),
+            target_frame_rate: Some(30.0),
+            max_frames_in_flight: 2,
+        },
+        Some(DynamicResolutionConfig {
+            min_scale: 0.5,
+            max_scale: 1.0,
+            ..DynamicResolutionConfig::default()
+        }),
+    )
+    .unwrap();
+    // The interval equals the capped period, so the interval proxy must report
+    // "on target" instead of treating the cap as a GPU or CPU bound frame.
+    let mut decision = None;
+    for _ in 0..5 {
+        decision = presenter
+            .observe_frame_interval(Duration::from_micros(33_333), Duration::from_millis(5))
+            .unwrap();
+    }
+    let decision = decision.unwrap();
+    assert_eq!(
+        decision.reason,
+        resonate_render::presentation::ResolutionReason::WithinThreshold
+    );
+    assert_eq!(decision.scale, 1.0);
+    assert!(!decision.changed());
+
+    // A stretched interval means the GPU cannot keep up with the target.
+    let mut decision = None;
+    for _ in 0..6 {
+        decision = presenter
+            .observe_frame_interval(Duration::from_millis(60), Duration::from_millis(5))
+            .unwrap();
+    }
+    let decision = decision.unwrap();
+    assert!(decision.changed(), "{decision:?}");
+    assert!(decision.scale < 1.0, "{decision:?}");
+}
+
+#[test]
 fn presenter_scales_against_the_target_frame_rate_not_the_refresh_interval() {
     let device = make_device();
     let queue = device.create_queue(QueueKind::Graphics).unwrap();

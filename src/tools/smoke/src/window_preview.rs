@@ -5,6 +5,8 @@ use std::error::Error;
 /// Screen-space antialiasing mode requested for the preview output chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AntialiasMode {
+    /// Pick from the device class and quality tier.
+    Auto,
     None,
     Fxaa,
 }
@@ -12,10 +14,83 @@ pub enum AntialiasMode {
 impl AntialiasMode {
     fn parse(value: &str) -> Result<Self, String> {
         match value {
+            "auto" => Ok(Self::Auto),
             "none" => Ok(Self::None),
             "fxaa" => Ok(Self::Fxaa),
             other => Err(format!(
-                "invalid --aa mode '{other}', expected none or fxaa"
+                "invalid --aa mode '{other}', expected auto, none or fxaa"
+            )),
+        }
+    }
+}
+
+/// Requested color output path for the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorPipelineRequest {
+    /// Pick from the device class and quality tier.
+    Auto,
+    /// Half-float HDR scene color with a separate tonemap pass.
+    Hdr,
+    /// LDR scene color with exposure and tone mapping applied inline.
+    Ldr,
+    /// LDR scene color with no tone mapping; highlights clip.
+    LdrDirect,
+}
+
+impl ColorPipelineRequest {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "hdr" => Ok(Self::Hdr),
+            "ldr" | "ldr-tonemapped" => Ok(Self::Ldr),
+            "ldr-direct" => Ok(Self::LdrDirect),
+            other => Err(format!(
+                "invalid --color-pipeline value '{other}', expected hdr, ldr or ldr-direct"
+            )),
+        }
+    }
+}
+
+/// Requested procedural-sky mode for the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkyMode {
+    /// Enable the procedural sky when its assets are available.
+    Auto,
+    /// Require the procedural sky; fall back to off when unsupported.
+    Basic,
+    /// Keep the previous clear-colour background.
+    Off,
+}
+
+impl SkyMode {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "basic" => Ok(Self::Basic),
+            "off" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid --sky value '{other}', expected auto, basic or off"
+            )),
+        }
+    }
+}
+
+/// Requested capture-based environment lighting mode for the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IblMode {
+    /// Capture the procedural sky into an environment map when supported.
+    Auto,
+    /// Keep the analytic environment fallback and skip the capture.
+    Off,
+}
+
+impl IblMode {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "off" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid --ibl value '{other}', expected auto or off"
             )),
         }
     }
@@ -31,9 +106,13 @@ pub struct PreviewOptions {
     pub immediate: bool,
     pub validation: bool,
     pub pipeline_cache: Option<String>,
+    pub content_dir: Option<String>,
     pub render_scale: f32,
     pub exposure: f32,
     pub antialias: AntialiasMode,
+    pub color_pipeline: ColorPipelineRequest,
+    pub sky: SkyMode,
+    pub ibl: IblMode,
     pub dynamic_resolution: bool,
     pub target_fps: f32,
     pub min_render_scale: f32,
@@ -49,9 +128,13 @@ impl Default for PreviewOptions {
             immediate: false,
             validation: false,
             pipeline_cache: None,
+            content_dir: None,
             render_scale: 1.0,
             exposure: 1.0,
-            antialias: AntialiasMode::Fxaa,
+            antialias: AntialiasMode::Auto,
+            color_pipeline: ColorPipelineRequest::Auto,
+            sky: SkyMode::Auto,
+            ibl: IblMode::Auto,
             dynamic_resolution: false,
             target_fps: 60.0,
             min_render_scale: 0.5,
@@ -113,6 +196,16 @@ impl PreviewOptions {
                     }
                     options.pipeline_cache = Some(value.clone());
                 }
+                "--content-dir" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--content-dir requires a value".to_string())?;
+                    if value.is_empty() {
+                        return Err("--content-dir path must not be empty".to_string());
+                    }
+                    options.content_dir = Some(value.clone());
+                }
                 "--render-scale" => {
                     index += 1;
                     let value = args
@@ -147,6 +240,27 @@ impl PreviewOptions {
                         .get(index)
                         .ok_or_else(|| "--aa requires a value".to_string())?;
                     options.antialias = AntialiasMode::parse(value)?;
+                }
+                "--color-pipeline" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--color-pipeline requires a value".to_string())?;
+                    options.color_pipeline = ColorPipelineRequest::parse(value)?;
+                }
+                "--sky" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--sky requires a value".to_string())?;
+                    options.sky = SkyMode::parse(value)?;
+                }
+                "--ibl" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--ibl requires a value".to_string())?;
+                    options.ibl = IblMode::parse(value)?;
                 }
                 "--dynamic-resolution" => options.dynamic_resolution = true,
                 "--target-fps" => {
@@ -230,16 +344,18 @@ pub(crate) mod renderer {
     use resonate_render::extract::{
         CameraComponent, DirectionalLightComponent, MESH_INSTANCE_CAST_SHADOW,
         MESH_INSTANCE_VISIBLE, MeshInstanceComponent, PointLightComponent, RenderExtractRequest,
-        RenderExtractor,
+        RenderExtractor, RenderLight, RenderView,
     };
     use resonate_render::frame_loop::{FrameOutcome, PlatformFrameWait, RenderFrameLoop};
     use resonate_render::graph::{RenderGraph, ResourceId, ViewportExtent};
     use resonate_render::material::{
-        CookedMaterial, MaterialInstance, MaterialShaderPair, parse_material_str,
+        CookedMaterial, MaterialDefinition, MaterialInstance, MaterialShaderPair, MaterialValue,
+        parse_material_str,
     };
     use resonate_render::mesh::{RawMesh, parse_raw_mesh_json};
     use resonate_render::pipeline::{
-        ForwardPipeline, ForwardPipelineConfig, ForwardQuality, ForwardSceneRenderer,
+        ColorPipeline, ForwardPipeline, ForwardPipelineConfig, ForwardQuality,
+        ForwardSceneRenderer, SkyEnvironmentCapture, SkyEnvironmentDesc, SkyParameters,
     };
     use resonate_render::pipeline_cache::PipelineCacheBlob;
     use resonate_render::presentation::{
@@ -254,7 +370,15 @@ pub(crate) mod renderer {
         TextureState, TextureUsage,
     };
 
-    use super::{AntialiasMode, PreviewOptions};
+    use super::{AntialiasMode, ColorPipelineRequest, IblMode, PreviewOptions, SkyMode};
+
+    /// Cooked shaders used by the one-shot environment capture and prefilter.
+    struct SkyEnvironmentShaders {
+        vertex: CookedShader,
+        capture_fragment: CookedShader,
+        prefilter_vertex: CookedShader,
+        prefilter_fragment: CookedShader,
+    }
 
     /// Shader/material inputs for the preview pipeline. Desktop previews
     /// compile Slang source at development time; Android previews load cooked
@@ -269,6 +393,9 @@ pub(crate) mod renderer {
             blit_shader_source: &'a str,
             tonemap_shader_source: &'a str,
             fxaa_shader_source: &'a str,
+            sky_shader_source: &'a str,
+            sky_prefilter_shader_source: &'a str,
+            sky_material_xml: &'a str,
             material_xml: &'a str,
             mesh_json: &'a str,
             texture_json: &'a str,
@@ -277,6 +404,7 @@ pub(crate) mod renderer {
         Cooked {
             vertex: Box<CookedShader>,
             fragment: Box<CookedShader>,
+            forward_ldr_fragment: Option<Box<CookedShader>>,
             cluster_shader: Option<Box<CookedShader>>,
             visibility_cull_shader: Option<Box<CookedShader>>,
             shadow_shader: Option<Box<CookedShader>>,
@@ -286,6 +414,13 @@ pub(crate) mod renderer {
             tonemap_fragment_shader: Option<Box<CookedShader>>,
             fxaa_vertex_shader: Option<Box<CookedShader>>,
             fxaa_fragment_shader: Option<Box<CookedShader>>,
+            sky_vertex_shader: Option<Box<CookedShader>>,
+            sky_fragment_shader: Option<Box<CookedShader>>,
+            sky_ldr_fragment_shader: Option<Box<CookedShader>>,
+            sky_capture_fragment_shader: Option<Box<CookedShader>>,
+            sky_prefilter_vertex_shader: Option<Box<CookedShader>>,
+            sky_prefilter_fragment_shader: Option<Box<CookedShader>>,
+            sky_material: Option<Box<CookedMaterial>>,
             material: Box<CookedMaterial>,
             mesh: RawMesh,
             texture: RawTexture,
@@ -461,32 +596,81 @@ pub(crate) mod renderer {
         if client_width == 0 || client_height == 0 {
             return Err("window client area has zero size".into());
         }
+        let assets = match options.content_dir.as_deref() {
+            Some(root) => load_cooked_preview_assets(std::path::Path::new(root))?,
+            None => PreviewAssets::SlangSource {
+                shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/forward.slang"
+                )),
+                cluster_shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/cluster_build.slang"
+                )),
+                visibility_cull_shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/visibility_cull.slang"
+                )),
+                shadow_shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/shadow.slang"
+                )),
+                blit_shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/blit.slang"
+                )),
+                tonemap_shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/tonemap.slang"
+                )),
+                fxaa_shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/fxaa.slang"
+                )),
+                sky_shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/sky.slang"
+                )),
+                sky_prefilter_shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/sky_prefilter.slang"
+                )),
+                sky_material_xml: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/materials/sky.rmat"
+                )),
+                material_xml: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/materials/forward.rmat"
+                )),
+                mesh_json: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/samples/preview/mesh.mesh.json"
+                )),
+                texture_json: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/samples/preview/checkerboard.texture.json"
+                )),
+                texture_pixels: include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/samples/preview/checkerboard.rgba"
+                )),
+            },
+        };
         run_with_platform(
             window.backend(),
             window.native_handle(),
             client_width,
             client_height,
             options,
-            PreviewAssets::SlangSource {
-                shader_source: include_str!("../assets/preview_forward.slang"),
-                cluster_shader_source: include_str!("../assets/preview_cluster_build.slang"),
-                visibility_cull_shader_source: include_str!(
-                    "../assets/preview_visibility_cull.slang"
-                ),
-                shadow_shader_source: include_str!("../assets/preview_shadow.slang"),
-                blit_shader_source: include_str!("../assets/preview_blit.slang"),
-                tonemap_shader_source: include_str!("../assets/preview_tonemap.slang"),
-                fxaa_shader_source: include_str!("../assets/preview_fxaa.slang"),
-                material_xml: include_str!("../assets/preview_forward.rmat"),
-                mesh_json: include_str!("../assets/preview_mesh.mesh.json"),
-                texture_json: include_str!("../assets/preview_checkerboard.texture.json"),
-                texture_pixels: include_bytes!("../assets/preview_checkerboard.rgba"),
-            },
+            assets,
         )
     }
 
-    /// Load cooked preview assets from a packaged content directory through AssetService.
-    #[cfg(target_os = "android")]
+    /// Load cooked preview assets from a content directory through AssetService.
+    ///
+    /// The engine catalog is mounted below the preview catalog, so sample or project
+    /// content can override engine defaults that share the same asset id.
     pub(crate) fn load_cooked_preview_assets(
         content_root: &std::path::Path,
     ) -> Result<PreviewAssets<'static>, Box<dyn Error>> {
@@ -500,23 +684,42 @@ pub(crate) mod renderer {
         use resonate_render::shader::{COOKED_SHADER_FORMAT, ShaderStageKind};
         use resonate_render::texture::{COOKED_TEXTURE_RAW_FORMAT, RawTexture};
 
+        const ENGINE_CATALOG_NAME: &str = "engine.rscat";
+        const PREVIEW_CATALOG_NAME: &str = "preview.rscat";
+
         let content_dir = if content_root.join("content").is_dir() {
             content_root.join("content")
         } else {
             content_root.to_path_buf()
         };
-        let catalog_path = content_dir.join("preview.rscat");
-        let catalog = CatalogFile::read_from_path(&catalog_path)?;
+        let engine_catalog_path = content_dir.join(ENGINE_CATALOG_NAME);
+        let preview_catalog_path = content_dir.join(PREVIEW_CATALOG_NAME);
+        let engine_catalog =
+            CatalogFile::read_from_path(&engine_catalog_path).map_err(|error| {
+                format!(
+                    "failed to load engine catalog '{}': {error}",
+                    engine_catalog_path.display()
+                )
+            })?;
+        let preview_catalog =
+            CatalogFile::read_from_path(&preview_catalog_path).map_err(|error| {
+                format!(
+                    "failed to load preview catalog '{}': {error}",
+                    preview_catalog_path.display()
+                )
+            })?;
         let store = BlobStore::open(&content_dir)?;
         let mut kinds = AssetKindRegistry::new();
         let mut formats = AssetFormatRegistry::new();
         resonate_render::register_builtin_asset_types(&mut kinds, &mut formats)?;
         register_raw_file_types(&mut kinds, &mut formats)?;
         let mut service = AssetService::new(kinds, formats);
-        service.mount_content(&store, &catalog_path, 0)?;
+        service.mount(store.volume(), engine_catalog.to_catalog(), 0)?;
+        service.mount(store.volume(), preview_catalog.to_catalog(), 1)?;
 
         let mut vertex = None;
         let mut fragment = None;
+        let mut forward_ldr_fragment = None;
         let mut cluster = None;
         let mut visibility_cull = None;
         let mut shadow = None;
@@ -526,10 +729,21 @@ pub(crate) mod renderer {
         let mut tonemap_fragment = None;
         let mut fxaa_vertex = None;
         let mut fxaa_fragment = None;
+        let mut sky_vertex = None;
+        let mut sky_fragment = None;
+        let mut sky_ldr_fragment = None;
+        let mut sky_capture_fragment = None;
+        let mut sky_prefilter_vertex = None;
+        let mut sky_prefilter_fragment = None;
+        let mut sky_material = None;
         let mut material = None;
         let mut mesh = None;
         let mut texture = None;
-        for record in &catalog.records {
+        for record in engine_catalog
+            .records
+            .iter()
+            .chain(preview_catalog.records.iter())
+        {
             let decoded = service.load_decoded(record.id)?;
             match record.format.as_str() {
                 COOKED_SHADER_FORMAT => {
@@ -544,6 +758,10 @@ pub(crate) mod renderer {
                                 tonemap_vertex = Some(shader);
                             } else if shader.entry_point == "vsFxaa" {
                                 fxaa_vertex = Some(shader);
+                            } else if shader.entry_point == "vsSky" {
+                                sky_vertex = Some(shader);
+                            } else if shader.entry_point == "vsSkyPrefilter" {
+                                sky_prefilter_vertex = Some(shader);
                             } else {
                                 vertex = Some(shader);
                             }
@@ -555,6 +773,16 @@ pub(crate) mod renderer {
                                 tonemap_fragment = Some(shader);
                             } else if shader.entry_point == "fsFxaa" {
                                 fxaa_fragment = Some(shader);
+                            } else if shader.entry_point == "fsMainLdr" {
+                                forward_ldr_fragment = Some(shader);
+                            } else if shader.entry_point == "fsSky" {
+                                sky_fragment = Some(shader);
+                            } else if shader.entry_point == "fsSkyLdr" {
+                                sky_ldr_fragment = Some(shader);
+                            } else if shader.entry_point == "fsSkyCapture" {
+                                sky_capture_fragment = Some(shader);
+                            } else if shader.entry_point == "fsSkyPrefilter" {
+                                sky_prefilter_fragment = Some(shader);
                             } else {
                                 fragment = Some(shader);
                             }
@@ -569,7 +797,12 @@ pub(crate) mod renderer {
                     }
                 }
                 COOKED_MATERIAL_KIND => {
-                    material = Some(decoded.into_value::<CookedMaterial>()?);
+                    let cooked = decoded.into_value::<CookedMaterial>()?;
+                    if cooked.definition.shader.model == "sky" {
+                        sky_material = Some(Box::new(cooked));
+                    } else {
+                        material = Some(cooked);
+                    }
                 }
                 COOKED_MESH_FORMAT => {
                     mesh = Some(decoded.into_value::<RawMesh>()?);
@@ -589,6 +822,7 @@ pub(crate) mod renderer {
         Ok(PreviewAssets::Cooked {
             vertex: Box::new(vertex),
             fragment: Box::new(fragment),
+            forward_ldr_fragment: forward_ldr_fragment.map(Box::new),
             cluster_shader: cluster.map(Box::new),
             visibility_cull_shader: visibility_cull.map(Box::new),
             shadow_shader: shadow.map(Box::new),
@@ -598,6 +832,13 @@ pub(crate) mod renderer {
             tonemap_fragment_shader: tonemap_fragment.map(Box::new),
             fxaa_vertex_shader: fxaa_vertex.map(Box::new),
             fxaa_fragment_shader: fxaa_fragment.map(Box::new),
+            sky_vertex_shader: sky_vertex.map(Box::new),
+            sky_fragment_shader: sky_fragment.map(Box::new),
+            sky_ldr_fragment_shader: sky_ldr_fragment.map(Box::new),
+            sky_capture_fragment_shader: sky_capture_fragment.map(Box::new),
+            sky_prefilter_vertex_shader: sky_prefilter_vertex.map(Box::new),
+            sky_prefilter_fragment_shader: sky_prefilter_fragment.map(Box::new),
+            sky_material,
             material: Box::new(material),
             mesh,
             texture,
@@ -796,6 +1037,64 @@ pub(crate) mod renderer {
                 ..
             } => fxaa_vertex_shader.is_some() && fxaa_fragment_shader.is_some(),
         };
+        let has_forward_ldr = match &assets {
+            // The inline LDR variant is another entry point in forward.slang, so
+            // it is always available when source shaders are compiled.
+            PreviewAssets::SlangSource { .. } => true,
+            PreviewAssets::Cooked {
+                forward_ldr_fragment,
+                ..
+            } => forward_ldr_fragment.is_some(),
+        };
+        let has_sky = match &assets {
+            PreviewAssets::SlangSource {
+                sky_shader_source,
+                sky_material_xml,
+                ..
+            } => !sky_shader_source.trim().is_empty() && !sky_material_xml.trim().is_empty(),
+            PreviewAssets::Cooked {
+                sky_vertex_shader,
+                sky_fragment_shader,
+                sky_ldr_fragment_shader,
+                sky_material,
+                ..
+            } => {
+                sky_vertex_shader.is_some()
+                    && (sky_fragment_shader.is_some() || sky_ldr_fragment_shader.is_some())
+                    && sky_material.is_some()
+            }
+        };
+        let has_sky_environment = match &assets {
+            PreviewAssets::SlangSource {
+                sky_shader_source,
+                sky_prefilter_shader_source,
+                ..
+            } => {
+                !sky_shader_source.trim().is_empty()
+                    && !sky_prefilter_shader_source.trim().is_empty()
+            }
+            PreviewAssets::Cooked {
+                sky_vertex_shader,
+                sky_capture_fragment_shader,
+                sky_prefilter_vertex_shader,
+                sky_prefilter_fragment_shader,
+                ..
+            } => {
+                sky_vertex_shader.is_some()
+                    && sky_capture_fragment_shader.is_some()
+                    && sky_prefilter_vertex_shader.is_some()
+                    && sky_prefilter_fragment_shader.is_some()
+            }
+        };
+        // The capture writes a half-float color attachment that the surface
+        // shader samples with linear filtering and explicit LOD.
+        let environment_format_supported = {
+            let features = device
+                .caps()
+                .format_features
+                .get(TextureFormat::Rgba16Float);
+            features.color_attachment && features.sampled && features.linear_filter
+        };
         let render_scale = options.render_scale;
         let dynamic_resolution = options.dynamic_resolution;
         // Dynamic resolution only rebuilds external targets and the resolution
@@ -805,19 +1104,42 @@ pub(crate) mod renderer {
         if present_blit && !has_blit {
             return Err("render scale below 1.0 requires the present blit shader assets".into());
         }
-        let hdr_tonemap = resolve_hdr_tonemap(&device, format, has_tonemap);
-        let fxaa = resolve_fxaa(&device, format, has_fxaa, options.antialias);
+        let color_pipeline = resolve_color_pipeline(
+            &device,
+            format,
+            adapter.device_type,
+            quality,
+            has_tonemap,
+            has_forward_ldr,
+            options.color_pipeline,
+        );
+        let fxaa = resolve_fxaa(
+            &device,
+            format,
+            has_fxaa,
+            options.antialias,
+            adapter.device_type,
+            quality,
+        );
+        let sky_enabled = resolve_sky(has_sky, options.sky);
+        let ibl_enabled = resolve_ibl(
+            sky_enabled,
+            options.ibl,
+            has_sky_environment,
+            environment_format_supported,
+        );
         let forward = ForwardPipeline::build(
             ForwardPipelineConfig::for_quality(format, depth_format, quality)
                 .with_cluster_build_compute(has_cluster_compute)
                 .with_visibility_cull(has_visibility_cull)
                 .with_directional_shadow(has_shadow)
                 .with_present_blit(present_blit)
-                .with_hdr_tonemap(hdr_tonemap)
-                .with_fxaa(fxaa),
+                .with_color_pipeline(color_pipeline)
+                .with_fxaa(fxaa)
+                .with_sky(sky_enabled),
         )?;
-        println!(
-            "forward pipeline: {:?} (depth {:?}, {} passes, cluster compute {}, visibility cull {}, directional shadow {}, present blit {}, hdr tonemap {}, fxaa {}, render scale {:.2}, exposure {:.2})",
+        log_startup(&format!(
+            "forward pipeline: {:?} (depth {:?}, {} passes, cluster compute {}, visibility cull {}, directional shadow {}, present blit {}, color pipeline {:?}, fxaa {}, sky {}, render scale {:.2}, exposure {:.2})",
             forward.path(),
             depth_format,
             forward.graph().pass_count(),
@@ -825,11 +1147,12 @@ pub(crate) mod renderer {
             if has_visibility_cull { "on" } else { "off" },
             if has_shadow { "on" } else { "off" },
             if present_blit { "on" } else { "off" },
-            if hdr_tonemap { "on" } else { "off" },
+            color_pipeline,
             if fxaa { "on" } else { "off" },
+            if sky_enabled { "on" } else { "off" },
             render_scale,
             options.exposure
-        );
+        ));
         if dynamic_resolution {
             println!(
                 "dynamic resolution: on (target {:.1} fps, scale [{:.2}, {:.2}])",
@@ -873,7 +1196,9 @@ pub(crate) mod renderer {
             }
         }
         let (
-            shaders,
+            vertex_shader,
+            fragment_shader,
+            forward_ldr_fragment,
             material,
             mesh,
             texture,
@@ -883,6 +1208,9 @@ pub(crate) mod renderer {
             blit_shaders,
             tonemap_shaders,
             fxaa_shaders,
+            sky_shaders,
+            sky_environment_shaders,
+            sky_parameters,
         ) = match assets {
             PreviewAssets::SlangSource {
                 shader_source,
@@ -892,6 +1220,9 @@ pub(crate) mod renderer {
                 blit_shader_source,
                 tonemap_shader_source,
                 fxaa_shader_source,
+                sky_shader_source,
+                sky_prefilter_shader_source,
+                sky_material_xml,
                 material_xml,
                 mesh_json,
                 texture_json,
@@ -901,23 +1232,35 @@ pub(crate) mod renderer {
                     .map_err(|error| format!("Slang preview pipeline requires slangc: {error}"))?;
                 let vertex_shader = slangc.compile_vulkan_spirv_source(
                     shader_source,
-                    "preview_forward",
+                    "forward",
                     "vsMain",
                     ShaderStageKind::Vertex,
                 )?;
                 let fragment_shader = slangc.compile_vulkan_spirv_source(
                     shader_source,
-                    "preview_forward",
+                    "forward",
                     "fsMain",
                     ShaderStageKind::Fragment,
                 )?;
-                let shaders = MaterialShaderPair::new(vertex_shader, fragment_shader)?;
+                // Only compile the inline LDR variant when the selected color
+                // pipeline needs it; Slang compilation is the slowest preview
+                // startup cost.
+                let forward_ldr_fragment = if color_pipeline == ColorPipeline::LdrTonemapped {
+                    Some(slangc.compile_vulkan_spirv_source(
+                        shader_source,
+                        "forward_ldr",
+                        "fsMainLdr",
+                        ShaderStageKind::Fragment,
+                    )?)
+                } else {
+                    None
+                };
                 let cluster_shader = if cluster_shader_source.trim().is_empty() {
                     None
                 } else {
                     Some(slangc.compile_vulkan_spirv_source(
                         cluster_shader_source,
-                        "preview_cluster_build",
+                        "cluster_build",
                         "csBuildClusters",
                         ShaderStageKind::Compute,
                     )?)
@@ -927,7 +1270,7 @@ pub(crate) mod renderer {
                 } else {
                     Some(slangc.compile_vulkan_spirv_source(
                         visibility_cull_shader_source,
-                        "preview_visibility_cull",
+                        "visibility_cull",
                         "csCullInstances",
                         ShaderStageKind::Compute,
                     )?)
@@ -937,7 +1280,7 @@ pub(crate) mod renderer {
                 } else {
                     Some(slangc.compile_vulkan_spirv_source(
                         shadow_shader_source,
-                        "preview_shadow",
+                        "shadow",
                         "vsShadow",
                         ShaderStageKind::Vertex,
                     )?)
@@ -947,13 +1290,13 @@ pub(crate) mod renderer {
                 } else {
                     let vs = slangc.compile_vulkan_spirv_source(
                         blit_shader_source,
-                        "preview_blit",
+                        "blit",
                         "vsBlit",
                         ShaderStageKind::Vertex,
                     )?;
                     let fs = slangc.compile_vulkan_spirv_source(
                         blit_shader_source,
-                        "preview_blit",
+                        "blit",
                         "fsBlit",
                         ShaderStageKind::Fragment,
                     )?;
@@ -964,13 +1307,13 @@ pub(crate) mod renderer {
                 } else {
                     let vs = slangc.compile_vulkan_spirv_source(
                         tonemap_shader_source,
-                        "preview_tonemap",
+                        "tonemap",
                         "vsTonemap",
                         ShaderStageKind::Vertex,
                     )?;
                     let fs = slangc.compile_vulkan_spirv_source(
                         tonemap_shader_source,
-                        "preview_tonemap",
+                        "tonemap",
                         "fsTonemap",
                         ShaderStageKind::Fragment,
                     )?;
@@ -984,20 +1327,91 @@ pub(crate) mod renderer {
                 } else {
                     let vs = slangc.compile_vulkan_spirv_source(
                         fxaa_shader_source,
-                        "preview_fxaa",
+                        "fxaa",
                         "vsFxaa",
                         ShaderStageKind::Vertex,
                     )?;
                     let fs = slangc.compile_vulkan_spirv_source(
                         fxaa_shader_source,
-                        "preview_fxaa",
+                        "fxaa",
                         "fsFxaa",
                         ShaderStageKind::Fragment,
                     )?;
                     Some((vs, fs))
                 };
+                let sky_parameters = if sky_enabled {
+                    let definition = parse_material_str("sky.rmat", sky_material_xml)?;
+                    Some(sky_parameters_from_material(&definition)?)
+                } else {
+                    None
+                };
+                let sky_shaders = if !sky_enabled {
+                    None
+                } else {
+                    let vs = slangc.compile_vulkan_spirv_source(
+                        sky_shader_source,
+                        "sky",
+                        "vsSky",
+                        ShaderStageKind::Vertex,
+                    )?;
+                    // The sky mirrors the forward variant: the inline LDR path
+                    // uses the tone-mapped entry point, every other path keeps
+                    // linear HDR radiance.
+                    let fs = if color_pipeline == ColorPipeline::LdrTonemapped {
+                        slangc.compile_vulkan_spirv_source(
+                            sky_shader_source,
+                            "sky_ldr",
+                            "fsSkyLdr",
+                            ShaderStageKind::Fragment,
+                        )?
+                    } else {
+                        slangc.compile_vulkan_spirv_source(
+                            sky_shader_source,
+                            "sky",
+                            "fsSky",
+                            ShaderStageKind::Fragment,
+                        )?
+                    };
+                    Some((vs, fs))
+                };
+                // The environment capture reuses the sky vertex entry point, so
+                // it never compiles a second copy of the fullscreen triangle.
+                let sky_environment_shaders = if !ibl_enabled {
+                    None
+                } else {
+                    let vertex = sky_shaders
+                        .as_ref()
+                        .map(|(vertex, _)| vertex.clone())
+                        .ok_or("environment capture requires the procedural sky shaders")?;
+                    let capture_fragment = slangc.compile_vulkan_spirv_source(
+                        sky_shader_source,
+                        "sky_capture",
+                        "fsSkyCapture",
+                        ShaderStageKind::Fragment,
+                    )?;
+                    let prefilter_vertex = slangc.compile_vulkan_spirv_source(
+                        sky_prefilter_shader_source,
+                        "sky_prefilter",
+                        "vsSkyPrefilter",
+                        ShaderStageKind::Vertex,
+                    )?;
+                    let prefilter_fragment = slangc.compile_vulkan_spirv_source(
+                        sky_prefilter_shader_source,
+                        "sky_prefilter",
+                        "fsSkyPrefilter",
+                        ShaderStageKind::Fragment,
+                    )?;
+                    Some(SkyEnvironmentShaders {
+                        vertex,
+                        capture_fragment,
+                        prefilter_vertex,
+                        prefilter_fragment,
+                    })
+                };
                 (
-                    shaders,
+                    vertex_shader,
+                    fragment_shader,
+                    forward_ldr_fragment,
                     MaterialInstance::new(material_definition)?,
                     mesh,
                     texture,
@@ -1007,11 +1421,15 @@ pub(crate) mod renderer {
                     blit_shaders,
                     tonemap_shaders,
                     fxaa_shaders,
+                    sky_shaders,
+                    sky_environment_shaders,
+                    sky_parameters,
                 )
             }
             PreviewAssets::Cooked {
                 vertex,
                 fragment,
+                forward_ldr_fragment,
                 cluster_shader,
                 visibility_cull_shader,
                 shadow_shader,
@@ -1021,11 +1439,20 @@ pub(crate) mod renderer {
                 tonemap_fragment_shader,
                 fxaa_vertex_shader,
                 fxaa_fragment_shader,
+                sky_vertex_shader,
+                sky_fragment_shader,
+                sky_ldr_fragment_shader,
+                sky_capture_fragment_shader,
+                sky_prefilter_vertex_shader,
+                sky_prefilter_fragment_shader,
+                sky_material,
                 material,
                 mesh,
                 texture,
             } => {
-                let shaders = MaterialShaderPair::new(*vertex, *fragment)?;
+                // The LDR variant reuses the HDR vertex artifact: both entry
+                // points reflect the same vertex contract and frame-view block.
+                let forward_ldr_fragment = forward_ldr_fragment.map(|shader| *shader);
                 let material = MaterialInstance::from_cooked(&material)?;
                 let blit_shaders = match (blit_vertex_shader, blit_fragment_shader) {
                     (Some(vertex), Some(fragment)) => Some((*vertex, *fragment)),
@@ -1039,8 +1466,47 @@ pub(crate) mod renderer {
                     (Some(vertex), Some(fragment)) => Some((*vertex, *fragment)),
                     _ => None,
                 };
+                let sky_parameters = match (sky_enabled, sky_material.as_deref()) {
+                    (true, Some(material)) => {
+                        Some(sky_parameters_from_material(&material.definition)?)
+                    }
+                    _ => None,
+                };
+                let sky_fragment = if color_pipeline == ColorPipeline::LdrTonemapped {
+                    sky_ldr_fragment_shader
+                } else {
+                    sky_fragment_shader
+                };
+                let sky_shaders = match (sky_vertex_shader, sky_fragment) {
+                    (Some(vertex), Some(fragment)) if sky_material.is_some() => {
+                        Some((*vertex, *fragment))
+                    }
+                    _ => None,
+                };
+                let sky_environment_shaders = if !ibl_enabled {
+                    None
+                } else {
+                    match (
+                        sky_shaders.as_ref().map(|(vertex, _)| vertex.clone()),
+                        sky_capture_fragment_shader,
+                        sky_prefilter_vertex_shader,
+                        sky_prefilter_fragment_shader,
+                    ) {
+                        (Some(vertex), Some(capture), Some(prefilter_vs), Some(prefilter_fs)) => {
+                            Some(SkyEnvironmentShaders {
+                                vertex,
+                                capture_fragment: *capture,
+                                prefilter_vertex: *prefilter_vs,
+                                prefilter_fragment: *prefilter_fs,
+                            })
+                        }
+                        _ => None,
+                    }
+                };
                 (
-                    shaders,
+                    *vertex,
+                    *fragment,
+                    forward_ldr_fragment,
                     material,
                     mesh,
                     texture,
@@ -1050,13 +1516,28 @@ pub(crate) mod renderer {
                     blit_shaders,
                     tonemap_shaders,
                     fxaa_shaders,
+                    sky_shaders,
+                    sky_environment_shaders,
+                    sky_parameters,
                 )
             }
+        };
+        let shaders = match (color_pipeline, forward_ldr_fragment) {
+            (ColorPipeline::LdrTonemapped, Some(fragment)) => {
+                MaterialShaderPair::new(vertex_shader, fragment)?
+            }
+            (ColorPipeline::LdrTonemapped, None) => {
+                return Err(
+                    "the ldr color pipeline requires the cooked inline LDR fragment shader".into(),
+                );
+            }
+            _ => MaterialShaderPair::new(vertex_shader, fragment_shader)?,
         };
         let mut textures = GpuTextureCache::new();
         textures.upload(&device, graphics_queue, PREVIEW_TEXTURE_ASSET_ID, &texture)?;
         let mut recorder = ForwardSceneRenderer::new(
             &device,
+            graphics_queue,
             shaders,
             material,
             textures,
@@ -1081,16 +1562,69 @@ pub(crate) mod renderer {
             recorder.set_present_blit_shader(&device, blit_vertex, blit_fragment)?;
             recorder.set_present_blit_pass(forward.present_blit_pass());
         }
-        if let Some((tonemap_vertex, tonemap_fragment)) = tonemap_shaders {
+        if forward.tonemap_pass().is_some()
+            && let Some((tonemap_vertex, tonemap_fragment)) = tonemap_shaders
+        {
             recorder.set_tonemap_shader(&device, tonemap_vertex, tonemap_fragment)?;
             recorder.set_tonemap_pass(forward.tonemap_pass());
             recorder.set_tonemap_exposure(options.exposure);
         }
+        // The inline LDR variant reads exposure from the frame-view block, so the
+        // value must be uploaded even when no tonemap pass exists.
+        recorder.set_scene_exposure(options.exposure);
         if let Some((fxaa_vertex, fxaa_fragment)) = fxaa_shaders {
             recorder.set_fxaa_shader(&device, fxaa_vertex, fxaa_fragment)?;
             recorder.set_fxaa_pass(forward.fxaa_pass());
         }
-        if has_compute_shader || has_shadow || present_blit || fxaa {
+        if sky_enabled && let Some((sky_vertex, sky_fragment)) = sky_shaders {
+            if let Some(parameters) = sky_parameters {
+                log_startup(&format!("sky parameters: {parameters:?}"));
+                recorder.set_sky_parameters(parameters);
+            }
+            recorder.set_sky_shader(&device, sky_vertex, sky_fragment)?;
+            recorder.set_sky_pass(forward.sky_pass());
+            log_startup("sky: pass configured");
+        } else if sky_enabled {
+            log_startup("sky: pipeline enabled but the shader pair is unavailable");
+        }
+        // Capture the sky into an environment map once, before the first frame
+        // is recorded, so the surface shader never samples uninitialized data.
+        // A failed capture leaves the analytic environment fallback enabled.
+        let mut sky_environment = None;
+        if let Some(shaders) = sky_environment_shaders {
+            let desc = SkyEnvironmentDesc::for_quality(quality);
+            match SkyEnvironmentCapture::new(
+                &device,
+                &shaders.vertex,
+                &shaders.capture_fragment,
+                &shaders.prefilter_vertex,
+                &shaders.prefilter_fragment,
+                desc,
+            ) {
+                Ok(mut capture) => {
+                    capture.set_parameters(recorder.sky_parameters());
+                    let environment_view =
+                        environment_capture_view(render_extent.width, render_extent.height)?;
+                    match capture.capture(&device, graphics_queue, &environment_view) {
+                        Ok(environment) => {
+                            recorder.set_sky_environment(&device, environment.texture)?;
+                            log_startup(&format!(
+                                "ibl: on (equirect {}x{}, {} mips, startup capture)",
+                                environment.width, environment.height, environment.mip_levels
+                            ));
+                        }
+                        Err(error) => log_startup(&format!(
+                            "ibl: off (environment capture failed: {error}); analytic environment fallback"
+                        )),
+                    }
+                    sky_environment = Some(capture);
+                }
+                Err(error) => log_startup(&format!(
+                    "ibl: off (environment capture setup failed: {error}); analytic environment fallback"
+                )),
+            }
+        }
+        if has_compute_shader || has_shadow || present_blit || fxaa || sky_enabled {
             recorder.set_scene_viewport(render_extent);
         }
         recorder.upload_mesh(&device, PREVIEW_MESH_ASSET_ID, &mesh)?;
@@ -1111,18 +1645,15 @@ pub(crate) mod renderer {
             target_bindings,
             forward.present_resource(),
         )?;
-        let mut dynamic_resolution = dynamic_resolution;
         if dynamic_resolution {
-            // Dynamic resolution needs completed GPU frame times; devices
-            // without timestamp queries keep the static render scale.
+            // Timestamp queries give the best feedback, but devices that never
+            // publish a sample still get interval-based feedback instead of a
+            // permanently static render scale.
             match frame_loop.enable_gpu_timing(&device, 2) {
                 Ok(()) => println!("gpu timing: on ({render_scale:.2} render scale feedback)"),
-                Err(error) => {
-                    println!(
-                        "gpu timing: off ({error}); dynamic resolution disabled, keeping render scale {render_scale:.2}"
-                    );
-                    dynamic_resolution = false;
-                }
+                Err(error) => println!(
+                    "gpu timing: off ({error}); dynamic resolution falls back to frame intervals"
+                ),
             }
         }
         let mut data_recorder = NoopDataRecorder;
@@ -1181,6 +1712,15 @@ pub(crate) mod renderer {
                 .destroy(&device)
                 .map_err(|error| Box::new(error) as Box<dyn Error>),
         );
+        // The environment texture is still referenced by the surface binding
+        // sets, so it is released only after the recorder destroyed them.
+        if let Some(capture) = sky_environment {
+            record_cleanup(
+                capture
+                    .destroy(&device)
+                    .map_err(|error| Box::new(error) as Box<dyn Error>),
+            );
+        }
         record_cleanup(targets.destroy(&device));
         record_cleanup(
             device
@@ -1242,48 +1782,312 @@ pub(crate) mod renderer {
         })?)
     }
 
-    /// Decide whether the HDR scene-color + tonemap variant can run on this
-    /// device and output chain. The scene color needs a half-float attachment
-    /// that can also be sampled with linear filtering, and the tonemap pass
-    /// relies on the swapchain format's sRGB encoding for the final OETF.
-    fn resolve_hdr_tonemap(device: &Device, format: TextureFormat, has_tonemap: bool) -> bool {
-        if !has_tonemap {
-            println!("hdr tonemap: off (tonemap shader assets unavailable)");
-            return false;
-        }
+    /// Cheap capability probe for each color path.
+    ///
+    /// `Hdr` needs a half-float attachment that is also sampleable with linear
+    /// filtering plus an sRGB output format, because the tonemap pass relies on
+    /// the swapchain encoding for the final OETF. `LdrTonemapped` needs the
+    /// inline LDR shader variant and an sRGB output (same OETF reason). `LdrDirect`
+    /// only needs a color attachment.
+    fn color_pipeline_supported(
+        device: &Device,
+        format: TextureFormat,
+        has_tonemap: bool,
+        has_forward_ldr: bool,
+        pipeline: ColorPipeline,
+    ) -> bool {
         let srgb_output = matches!(
             format,
             TextureFormat::Bgra8UnormSrgb | TextureFormat::Rgba8UnormSrgb
         );
-        if !srgb_output {
-            println!("hdr tonemap: off (swapchain format {format:?} is not sRGB encoded)");
-            return false;
+        match pipeline {
+            ColorPipeline::Hdr => {
+                let features = device
+                    .caps()
+                    .format_features
+                    .get(TextureFormat::Rgba16Float);
+                has_tonemap
+                    && srgb_output
+                    && features.color_attachment
+                    && features.sampled
+                    && features.linear_filter
+            }
+            ColorPipeline::LdrTonemapped => has_forward_ldr && srgb_output,
+            ColorPipeline::LdrDirect => true,
         }
-        let features = device
-            .caps()
-            .format_features
-            .get(TextureFormat::Rgba16Float);
-        if !(features.color_attachment && features.sampled && features.linear_filter) {
-            println!(
-                "hdr tonemap: off (Rgba16Float unsupported: attachment={}, sampled={}, linear_filter={})",
-                features.color_attachment, features.sampled, features.linear_filter
-            );
-            return false;
+    }
+
+    /// Pick the color output path and explain the choice in the log.
+    ///
+    /// `Auto` keeps discrete GPUs on the HDR path and low-end device classes on
+    /// the inline LDR path; explicit requests fall back along the same ladder
+    /// instead of silently changing behaviour.
+    fn resolve_color_pipeline(
+        device: &Device,
+        format: TextureFormat,
+        device_type: DeviceType,
+        quality: ForwardQuality,
+        has_tonemap: bool,
+        has_forward_ldr: bool,
+        requested: ColorPipelineRequest,
+    ) -> ColorPipeline {
+        let supported = |pipeline| {
+            color_pipeline_supported(device, format, has_tonemap, has_forward_ldr, pipeline)
+        };
+        let preferred = if device_type == DeviceType::DiscreteGpu && quality == ForwardQuality::Main
+        {
+            ColorPipeline::Hdr
+        } else {
+            ColorPipeline::LdrTonemapped
+        };
+        let ladder = if preferred == ColorPipeline::Hdr {
+            [
+                ColorPipeline::Hdr,
+                ColorPipeline::LdrTonemapped,
+                ColorPipeline::LdrDirect,
+            ]
+        } else {
+            [
+                ColorPipeline::LdrTonemapped,
+                ColorPipeline::Hdr,
+                ColorPipeline::LdrDirect,
+            ]
+        };
+        let requested_pipeline = match requested {
+            ColorPipelineRequest::Auto => preferred,
+            ColorPipelineRequest::Hdr => ColorPipeline::Hdr,
+            ColorPipelineRequest::Ldr => ColorPipeline::LdrTonemapped,
+            ColorPipelineRequest::LdrDirect => ColorPipeline::LdrDirect,
+        };
+        let start = ladder
+            .iter()
+            .position(|candidate| *candidate == requested_pipeline)
+            .unwrap_or(0);
+        let selected = ladder[start..]
+            .iter()
+            .copied()
+            .find(|candidate| supported(*candidate))
+            .unwrap_or(ColorPipeline::LdrDirect);
+        let reason = if selected == requested_pipeline {
+            if requested == ColorPipelineRequest::Auto {
+                format!("auto, {device_type:?} {quality:?}")
+            } else {
+                "requested".to_string()
+            }
+        } else {
+            format!(
+                "{requested_pipeline:?} unsupported, fell back from {device_type:?} {quality:?}"
+            )
+        };
+        let note = if selected == ColorPipeline::LdrDirect {
+            "; no tone mapping, highlights clip"
+        } else {
+            ""
+        };
+        log_startup(&format!(
+            "color pipeline: {} ({reason}{note})",
+            color_name(selected)
+        ));
+        selected
+    }
+
+    fn color_name(pipeline: ColorPipeline) -> &'static str {
+        match pipeline {
+            ColorPipeline::Hdr => "hdr",
+            ColorPipeline::LdrTonemapped => "ldr-tonemapped",
+            ColorPipeline::LdrDirect => "ldr-direct",
         }
-        true
+    }
+
+    /// Convert the sky material definition into renderer sky tunables.
+    ///
+    /// Parameters not present in the material keep the renderer defaults so a
+    /// minimal `.rmat` remains valid; malformed values are rejected instead of
+    /// silently falling back.
+    pub(super) fn sky_parameters_from_material(
+        definition: &MaterialDefinition,
+    ) -> Result<SkyParameters, String> {
+        if definition.shader.model != "sky" {
+            return Err(format!(
+                "sky material must use shader model 'sky', found '{}'",
+                definition.shader.model
+            ));
+        }
+        let scalar = |name: &str, default: f32| -> Result<f32, String> {
+            match definition.parameters.get(name) {
+                None => Ok(default),
+                Some(parameter) => match &parameter.value {
+                    MaterialValue::Scalar(value) if value.is_finite() => Ok(*value),
+                    _ => Err(format!(
+                        "sky material parameter '{name}' must be a finite scalar"
+                    )),
+                },
+            }
+        };
+        let color = |name: &str, default: [f32; 3]| -> Result<[f32; 3], String> {
+            match definition.parameters.get(name) {
+                None => Ok(default),
+                Some(parameter) => match &parameter.value {
+                    MaterialValue::Color([r, g, b, _])
+                    | MaterialValue::Float4([r, g, b, _])
+                    | MaterialValue::Float3([r, g, b])
+                        if r.is_finite() && g.is_finite() && b.is_finite() =>
+                    {
+                        Ok([*r, *g, *b])
+                    }
+                    _ => Err(format!(
+                        "sky material parameter '{name}' must be a finite color"
+                    )),
+                },
+            }
+        };
+        let defaults = SkyParameters::default();
+        Ok(SkyParameters {
+            sun_angular_radius: scalar("sunAngularRadius", defaults.sun_angular_radius)?,
+            sun_disk_intensity: scalar("sunDiskIntensity", defaults.sun_disk_intensity)?,
+            glow_intensity: scalar("glowIntensity", defaults.glow_intensity)?,
+            glow_exponent: scalar("glowExponent", defaults.glow_exponent)?,
+            wide_glow_intensity: scalar("wideGlowIntensity", defaults.wide_glow_intensity)?,
+            wide_glow_exponent: scalar("wideGlowExponent", defaults.wide_glow_exponent)?,
+            star_intensity: scalar("starIntensity", defaults.star_intensity)?,
+            intensity: scalar("intensity", defaults.intensity)?,
+            zenith_multiplier: color("zenithMultiplier", defaults.zenith_multiplier)?,
+            horizon_multiplier: color("horizonMultiplier", defaults.horizon_multiplier)?,
+            ground_multiplier: color("groundMultiplier", defaults.ground_multiplier)?,
+        })
+    }
+
+    /// Emit a startup line to stdout and Android logcat so device runs show
+    /// the selected pipeline, sky and IBL paths even without a console.
+    fn log_startup(message: &str) {
+        println!("{message}");
+        #[cfg(target_os = "android")]
+        resonate_platform::android_log(
+            resonate_platform::ANDROID_LOG_INFO,
+            "ResonateSmoke",
+            message,
+        );
+    }
+
+    /// Decide whether the procedural-sky pass runs.
+    ///
+    /// `Auto` and `Basic` require the sky shader assets; an explicit off keeps
+    /// the previous clear-colour background for A/B comparison.
+    fn resolve_sky(has_sky: bool, requested: SkyMode) -> bool {
+        match requested {
+            SkyMode::Off => {
+                log_startup("sky: off (--sky off)");
+                false
+            }
+            SkyMode::Auto | SkyMode::Basic if !has_sky => {
+                log_startup(&format!(
+                    "sky: off (sky shader/material assets unavailable, requested {requested:?})"
+                ));
+                false
+            }
+            SkyMode::Auto => {
+                log_startup("sky: basic (auto, procedural gradient + solar disk)");
+                true
+            }
+            SkyMode::Basic => {
+                log_startup("sky: basic (requested, procedural gradient + solar disk)");
+                true
+            }
+        }
+    }
+
+    /// Build the view used by the one-shot environment capture.
+    ///
+    /// Only the sun and the camera position reach the captured radiance, so the
+    /// view does not need scene items. Reusing the preview camera transform and
+    /// directional light keeps the environment consistent with the visible sky.
+    fn environment_capture_view(width: u32, height: u32) -> Result<RenderView, Box<dyn Error>> {
+        let aspect = width.max(1) as f32 / height.max(1) as f32;
+        let view = look_at_rh_zup(
+            Vec3::new(0.0, 0.0, 3.4),
+            Vec3::ZERO,
+            Vec3::new(0.0, 1.0, 0.0),
+        )?;
+        let projection = perspective_rh_reverse_z(45.0f32.to_radians(), aspect, 0.1, Some(100.0))?;
+        Ok(RenderView {
+            view_id: 0,
+            view_proj: projection * view,
+            world_position: Vec3::new(0.0, 0.0, 3.4),
+            clear_color: [0.0; 4],
+            layer_mask: u32::MAX,
+            items: Vec::new(),
+            lights: vec![RenderLight::Directional {
+                direction: Vec3::new(0.4, 0.8, 0.6),
+                color: Vec3::new(1.0, 0.95, 0.9),
+                intensity: 1.25,
+            }],
+        })
+    }
+
+    /// Decide whether the captured-environment IBL path runs.
+    ///
+    /// The capture reuses the procedural sky, so IBL requires the sky pass to
+    /// be on. A missing capture/prefilter shader or a device that cannot render
+    /// and filter a half-float attachment falls back to the analytic
+    /// environment inside the surface shader.
+    fn resolve_ibl(
+        sky_enabled: bool,
+        requested: IblMode,
+        has_capture_assets: bool,
+        format_supported: bool,
+    ) -> bool {
+        match requested {
+            IblMode::Off => {
+                log_startup("ibl: off (--ibl off, analytic environment fallback)");
+                false
+            }
+            IblMode::Auto if !sky_enabled => {
+                log_startup("ibl: off (procedural sky is disabled)");
+                false
+            }
+            IblMode::Auto if !has_capture_assets => {
+                log_startup(
+                    "ibl: off (environment capture or prefilter shader assets unavailable)",
+                );
+                false
+            }
+            IblMode::Auto if !format_supported => {
+                log_startup(
+                    "ibl: off (Rgba16Float capture needs color attachment + sampled + linear filtering)",
+                );
+                false
+            }
+            IblMode::Auto => true,
+        }
     }
 
     /// Decide whether LDR antialiasing can run on this device and output
     /// chain. FXAA samples the LDR target with linear filtering, so the
     /// swapchain format must be filterable.
+    ///
+    /// `Auto` disables FXAA on the low-end tier: the fullscreen multi-tap pass
+    /// costs more than the tier's remaining budget and the scaled render target
+    /// already hides some aliasing behind the present blit.
     fn resolve_fxaa(
         device: &Device,
         format: TextureFormat,
         has_fxaa: bool,
         requested: AntialiasMode,
+        device_type: DeviceType,
+        quality: ForwardQuality,
     ) -> bool {
+        let requested = match requested {
+            AntialiasMode::Auto => {
+                if device_type == DeviceType::DiscreteGpu && quality == ForwardQuality::Main {
+                    AntialiasMode::Fxaa
+                } else {
+                    AntialiasMode::None
+                }
+            }
+            explicit => explicit,
+        };
         if requested == AntialiasMode::None {
-            println!("fxaa: off (--aa none)");
+            println!("fxaa: off (auto for {device_type:?} {quality:?} or --aa none)");
             return false;
         }
         if !has_fxaa {
@@ -1298,6 +2102,7 @@ pub(crate) mod renderer {
             );
             return false;
         }
+        println!("fxaa: on");
         true
     }
 
@@ -1544,6 +2349,12 @@ pub(crate) mod renderer {
         let mut sum_total = Duration::ZERO;
         let mut sum_late = Duration::ZERO;
         let mut sum_missed = 0u64;
+        // Frame-start timestamps give the wall-clock interval used as the
+        // GPU-time proxy when timestamp queries are unavailable.
+        let mut last_frame_now: Option<Duration> = None;
+        let mut last_resolution_note = String::from("-");
+        let mut last_gpu_ratio = 0.0f32;
+        let mut last_cpu_ratio = 0.0f32;
         loop {
             let mut quit = false;
             let mut resized = None;
@@ -1611,26 +2422,52 @@ pub(crate) mod renderer {
                         sum_total += timings.total;
                         sum_late += timings.late_by;
                         sum_missed += u64::from(timings.missed_periods);
+                        let frame_interval =
+                            last_frame_now.map(|previous| now.saturating_sub(previous));
+                        last_frame_now = Some(now);
+                        // Interval feedback must exclude the pacer's own sleep;
+                        // otherwise a frame-rate cap makes every frame look exactly
+                        // as expensive as the target and prevents upscaling.
+                        let busy_interval =
+                            frame_interval.map(|interval| interval.saturating_sub(timings.wait));
+                        // CPU busy excludes the pacing wait and the driver
+                        // acquire/present calls; feeding the full frame time
+                        // here made a frame-rate cap look CPU bound.
+                        let cpu_busy =
+                            timings.drain + timings.prepare_data + timings.plan + timings.execute;
                         if dynamic_resolution
-                            && let Some(decision) =
-                                frame_loop.observe_gpu_timing(device, timings.total)?
-                            && decision.changed()
+                            && let Some(decision) = frame_loop.observe_frame_feedback(
+                                device,
+                                cpu_busy,
+                                busy_interval,
+                            )?
                         {
-                            scale = decision.scale;
-                            let info = frame_loop.presenter().info();
-                            extent = rebuild_targets(
-                                device, frame_loop, graph, recorder, scene, targets, info, scale,
-                            )?;
-                            println!(
-                                "dynamic resolution: scale {:.2} -> {:.2} ({:?}, gpu {:.2}x cpu {:.2}x target, render {}x{})",
-                                decision.previous_scale,
-                                decision.scale,
-                                decision.reason,
-                                decision.gpu_ratio,
-                                decision.cpu_ratio,
-                                extent.width,
-                                extent.height
-                            );
+                            last_resolution_note = format!("{:?}", decision.reason);
+                            last_gpu_ratio = decision.gpu_ratio;
+                            last_cpu_ratio = decision.cpu_ratio;
+                            if decision.changed() {
+                                scale = decision.scale;
+                                let info = frame_loop.presenter().info();
+                                extent = rebuild_targets(
+                                    device, frame_loop, graph, recorder, scene, targets, info,
+                                    scale,
+                                )?;
+                                // Rebuilding targets waits for in-flight frames
+                                // and must not be attributed to the next frame's
+                                // interval feedback or it would immediately
+                                // trigger a compensating downscale.
+                                last_frame_now = None;
+                                println!(
+                                    "dynamic resolution: scale {:.2} -> {:.2} ({:?}, gpu {:.2}x cpu {:.2}x target, render {}x{})",
+                                    decision.previous_scale,
+                                    decision.scale,
+                                    decision.reason,
+                                    decision.gpu_ratio,
+                                    decision.cpu_ratio,
+                                    extent.width,
+                                    extent.height
+                                );
+                            }
                         }
                     }
                     if result != PresentResult::Presented || frame_loop.presenter().needs_recreate()
@@ -1650,7 +2487,7 @@ pub(crate) mod renderer {
                         let frames = report_frames.max(1) as f64;
                         let avg_ms = |duration: Duration| duration.as_secs_f64() * 1000.0 / frames;
                         let message = format!(
-                            "frame={} fps={:.1} image={} size={}x{} format={:?} drain={:.2}ms plan={:.2}ms wait={:.2}ms prep={:.2}ms acq={:.2}ms exec={:.2}ms present={:.2}ms total={:.2}ms late={:.2}ms missed={} stalls={} scale={:.2} render={}x{}",
+                            "frame={} fps={:.1} image={} size={}x{} format={:?} drain={:.2}ms plan={:.2}ms wait={:.2}ms prep={:.2}ms acq={:.2}ms exec={:.2}ms present={:.2}ms total={:.2}ms late={:.2}ms missed={} stalls={} scale={:.2} reason={} gpu={:.2}x cpu={:.2}x render={}x{}",
                             presented,
                             report_frames as f32 / elapsed,
                             frame.image_index,
@@ -1669,6 +2506,9 @@ pub(crate) mod renderer {
                             sum_missed,
                             report_stalls,
                             scale,
+                            last_resolution_note,
+                            last_gpu_ratio,
+                            last_cpu_ratio,
                             extent.width,
                             extent.height
                         );
@@ -1711,5 +2551,125 @@ pub(crate) mod renderer {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AntialiasMode, ColorPipelineRequest, IblMode, PreviewOptions, SkyMode};
+
+    fn parse(args: &[&str]) -> Result<PreviewOptions, String> {
+        let args: Vec<String> = args.iter().map(|value| value.to_string()).collect();
+        PreviewOptions::parse(&args)
+    }
+
+    #[test]
+    fn preview_options_default_to_auto_color_path_and_antialiasing() {
+        let options = parse(&["--window"]).unwrap();
+        assert_eq!(options.color_pipeline, ColorPipelineRequest::Auto);
+        assert_eq!(options.antialias, AntialiasMode::Auto);
+        assert_eq!(options.sky, SkyMode::Auto);
+        assert_eq!(options.ibl, IblMode::Auto);
+        assert_eq!(options.render_scale, 1.0);
+    }
+
+    #[test]
+    fn preview_options_parse_ibl_modes() {
+        assert_eq!(parse(&["--ibl", "auto"]).unwrap().ibl, IblMode::Auto);
+        assert_eq!(parse(&["--ibl", "off"]).unwrap().ibl, IblMode::Off);
+        assert!(parse(&["--ibl", "on"]).is_err());
+        assert!(parse(&["--ibl"]).is_err());
+    }
+
+    #[test]
+    fn preview_options_parse_sky_modes() {
+        assert_eq!(parse(&["--sky", "auto"]).unwrap().sky, SkyMode::Auto);
+        assert_eq!(parse(&["--sky", "basic"]).unwrap().sky, SkyMode::Basic);
+        assert_eq!(parse(&["--sky", "off"]).unwrap().sky, SkyMode::Off);
+        assert!(parse(&["--sky", "clouds"]).is_err());
+        assert!(parse(&["--sky"]).is_err());
+    }
+
+    #[test]
+    fn sky_material_parameters_map_to_renderer_parameters() {
+        let text = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../assets/engine/materials/sky.rmat"
+        ));
+        let definition = resonate_render::material::parse_material_str("sky.rmat", text).unwrap();
+        let parameters = super::renderer::sky_parameters_from_material(&definition).unwrap();
+        assert_eq!(
+            parameters,
+            resonate_render::pipeline::SkyParameters::default()
+        );
+
+        let custom = r#"<material name="sky" version="1">
+  <shader model="sky" module="sky"/>
+  <parameters>
+    <parameter name="sunAngularRadius" type="scalar" value="0.02"/>
+    <parameter name="sunDiskIntensity" type="scalar" value="0.8"/>
+    <parameter name="glowIntensity" type="scalar" value="0.45"/>
+    <parameter name="glowExponent" type="scalar" value="64"/>
+    <parameter name="wideGlowIntensity" type="scalar" value="0.03"/>
+    <parameter name="wideGlowExponent" type="scalar" value="4"/>
+    <parameter name="starIntensity" type="scalar" value="0.25"/>
+    <parameter name="intensity" type="scalar" value="1.5"/>
+    <parameter name="zenithMultiplier" type="color" value="1.2 1.3 1.4 1"/>
+    <parameter name="horizonMultiplier" type="color" value="0.7 0.8 0.9 1"/>
+    <parameter name="groundMultiplier" type="color" value="0.3 0.2 0.1 1"/>
+  </parameters>
+  <render_state blend="opaque" cull="none" depth_test="false" depth_write="false"/>
+</material>"#;
+        let definition =
+            resonate_render::material::parse_material_str("custom-sky.rmat", custom).unwrap();
+        let parameters = super::renderer::sky_parameters_from_material(&definition).unwrap();
+        assert_f32_eq(parameters.sun_angular_radius, 0.02);
+        assert_f32_eq(parameters.sun_disk_intensity, 0.8);
+        assert_f32_eq(parameters.glow_intensity, 0.45);
+        assert_f32_eq(parameters.glow_exponent, 64.0);
+        assert_f32_eq(parameters.wide_glow_intensity, 0.03);
+        assert_f32_eq(parameters.wide_glow_exponent, 4.0);
+        assert_f32_eq(parameters.star_intensity, 0.25);
+        assert_f32_eq(parameters.intensity, 1.5);
+        assert_eq!(parameters.zenith_multiplier, [1.2, 1.3, 1.4]);
+        assert_eq!(parameters.horizon_multiplier, [0.7, 0.8, 0.9]);
+        assert_eq!(parameters.ground_multiplier, [0.3, 0.2, 0.1]);
+    }
+
+    fn assert_f32_eq(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1.0e-6,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn preview_options_parse_color_pipeline_overrides() {
+        assert_eq!(
+            parse(&["--color-pipeline", "hdr"]).unwrap().color_pipeline,
+            ColorPipelineRequest::Hdr
+        );
+        assert_eq!(
+            parse(&["--color-pipeline", "ldr"]).unwrap().color_pipeline,
+            ColorPipelineRequest::Ldr
+        );
+        assert_eq!(
+            parse(&["--color-pipeline", "ldr-direct"])
+                .unwrap()
+                .color_pipeline,
+            ColorPipelineRequest::LdrDirect
+        );
+        assert_eq!(
+            parse(&["--aa", "none"]).unwrap().antialias,
+            AntialiasMode::None
+        );
+    }
+
+    #[test]
+    fn preview_options_reject_unknown_color_pipeline_and_antialias() {
+        assert!(parse(&["--color-pipeline", "aces"]).is_err());
+        assert!(parse(&["--color-pipeline"]).is_err());
+        assert!(parse(&["--aa", "taa"]).is_err());
+        assert!(parse(&["--aa"]).is_err());
     }
 }

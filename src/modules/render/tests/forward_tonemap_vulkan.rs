@@ -13,7 +13,7 @@ use resonate_render::graph::{
 use resonate_render::material::{MaterialInstance, MaterialShaderPair, parse_material_str};
 use resonate_render::mesh::{RawMesh, RawVertex};
 use resonate_render::pipeline::{
-    ForwardPath, ForwardPipeline, ForwardPipelineConfig, ForwardSceneRenderer,
+    ColorPipeline, ForwardPath, ForwardPipeline, ForwardPipelineConfig, ForwardSceneRenderer,
 };
 use resonate_render::shader::{
     CookedShader, ShaderCompileError, ShaderStageKind, SlangCompileRequest, SlangCompiler,
@@ -27,12 +27,11 @@ use resonate_rhi::{
     TextureSubresourceRegion, TextureUsage,
 };
 
-const SCENE_SHADER_SOURCE: &str = include_str!("../../../tools/smoke/assets/preview_forward.slang");
-const TONEMAP_SHADER_SOURCE: &str =
-    include_str!("../../../tools/smoke/assets/preview_tonemap.slang");
-const BLIT_SHADER_SOURCE: &str = include_str!("../../../tools/smoke/assets/preview_blit.slang");
-const SHADOW_SHADER_SOURCE: &str = include_str!("../../../tools/smoke/assets/preview_shadow.slang");
-const MATERIAL_XML: &str = include_str!("../../../tools/smoke/assets/preview_forward.rmat");
+const SCENE_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/forward.slang");
+const TONEMAP_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/tonemap.slang");
+const BLIT_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/blit.slang");
+const SHADOW_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/shadow.slang");
+const MATERIAL_XML: &str = include_str!("../../../../assets/engine/materials/forward.rmat");
 
 /// The tonemap pass must compress HDR scene color without hard clipping, so
 /// 0.05 / 0.18 / 1.0 / 4.0 inputs stay ordered and strictly below 1.0.
@@ -195,6 +194,7 @@ fn forward_hdr_tonemap_present_blit_upsamples_scene_color() {
         .unwrap();
     let mut renderer = ForwardSceneRenderer::new(
         &device,
+        queue,
         scene_shaders,
         material,
         textures,
@@ -376,6 +376,7 @@ fn hdr_tonemap_present_blit_rebuilds_targets_for_dynamic_scale() {
         .unwrap();
     let mut renderer = ForwardSceneRenderer::new(
         &device,
+        queue,
         scene_shaders,
         material,
         textures,
@@ -632,6 +633,7 @@ impl TonemapHarness {
 
         let mut renderer = ForwardSceneRenderer::new(
             &device,
+            queue,
             scene_shaders,
             material,
             textures,
@@ -746,13 +748,19 @@ impl TonemapHarness {
 }
 
 fn compile_scene_shaders(compiler: &SlangCompiler) -> MaterialShaderPair {
+    compile_scene_shaders_for(compiler, "fsMain")
+}
+
+/// Compile the forward pair with a selectable fragment entry point so tests can
+/// exercise the inline LDR variant from the same source file.
+fn compile_scene_shaders_for(compiler: &SlangCompiler, fragment_entry: &str) -> MaterialShaderPair {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("forward.slang");
     std::fs::write(&path, SCENE_SHADER_SOURCE).unwrap();
     let vertex = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &path,
-            "preview_forward",
+            "forward",
             "vsMain",
             ShaderStageKind::Vertex,
         ))
@@ -760,8 +768,8 @@ fn compile_scene_shaders(compiler: &SlangCompiler) -> MaterialShaderPair {
     let fragment = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &path,
-            "preview_forward",
-            "fsMain",
+            "forward",
+            fragment_entry,
             ShaderStageKind::Fragment,
         ))
         .unwrap();
@@ -775,7 +783,7 @@ fn compile_tonemap_shaders(compiler: &SlangCompiler) -> (CookedShader, CookedSha
     let vertex = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &path,
-            "preview_tonemap",
+            "tonemap",
             "vsTonemap",
             ShaderStageKind::Vertex,
         ))
@@ -783,7 +791,7 @@ fn compile_tonemap_shaders(compiler: &SlangCompiler) -> (CookedShader, CookedSha
     let fragment = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &path,
-            "preview_tonemap",
+            "tonemap",
             "fsTonemap",
             ShaderStageKind::Fragment,
         ))
@@ -798,7 +806,7 @@ fn compile_shadow_shader(compiler: &SlangCompiler) -> CookedShader {
     compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &path,
-            "preview_shadow",
+            "shadow",
             "vsShadow",
             ShaderStageKind::Vertex,
         ))
@@ -812,7 +820,7 @@ fn compile_blit_shaders(compiler: &SlangCompiler) -> (CookedShader, CookedShader
     let vertex = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &path,
-            "preview_blit",
+            "blit",
             "vsBlit",
             ShaderStageKind::Vertex,
         ))
@@ -820,7 +828,7 @@ fn compile_blit_shaders(compiler: &SlangCompiler) -> (CookedShader, CookedShader
     let fragment = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &path,
-            "preview_blit",
+            "blit",
             "fsBlit",
             ShaderStageKind::Fragment,
         ))
@@ -1213,4 +1221,184 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
         sign | (((exponent - 15 + 127) as u32) << 23) | (mantissa << 13)
     };
     f32::from_bits(out)
+}
+
+/// Inline LDR tone mapping must land on the same mid-tone values as the HDR
+/// resolve pass; a second tonemap or a second sRGB encode would darken it.
+#[test]
+fn ldr_tonemapped_forward_matches_hdr_midtone_and_clips_only_in_direct_mode() {
+    let Some((instance, device, compiler)) = create_device() else {
+        return;
+    };
+    let queue = device.create_queue(QueueKind::Graphics).unwrap();
+    let hdr = render_pipeline_pixel(&device, queue, &compiler, ColorPipeline::Hdr, 1.0);
+    let ldr = render_pipeline_pixel(&device, queue, &compiler, ColorPipeline::LdrTonemapped, 1.0);
+    let direct = render_pipeline_pixel(&device, queue, &compiler, ColorPipeline::LdrDirect, 1.0);
+    for channel in 0..3 {
+        let difference = i32::from(hdr[channel]) - i32::from(ldr[channel]);
+        assert!(
+            difference.abs() <= 3,
+            "channel {channel}: HDR {hdr:?} and inline LDR {ldr:?} must agree within dither + rounding"
+        );
+    }
+    assert!(
+        ldr[0] > 0,
+        "inline LDR output must keep the lit surface visible: {ldr:?}"
+    );
+    assert_eq!(
+        direct[0], 255,
+        "direct LDR path clips the HDR highlight instead of tone mapping: {direct:?}"
+    );
+    assert!(
+        direct[0] > ldr[0],
+        "direct LDR output must be brighter than the compressed highlight: {direct:?} vs {ldr:?}"
+    );
+    device.destroy_queue(queue).unwrap();
+    assert_validation_clean(&instance);
+}
+
+/// Render one offscreen frame through `color_pipeline` and return the present
+/// pixel covering the lit half of the preview quad.
+fn render_pipeline_pixel(
+    device: &Device,
+    queue: QueueHandle,
+    compiler: &SlangCompiler,
+    color_pipeline: ColorPipeline,
+    exposure: f32,
+) -> [u8; 4] {
+    let render_extent = ViewportExtent {
+        width: 32,
+        height: 32,
+    };
+    let present_extent = 32u32;
+    let config = ForwardPipelineConfig::new(TextureFormat::Rgba8UnormSrgb, TextureFormat::D32Float)
+        .with_path(ForwardPath::DepthPrepass)
+        .with_directional_shadow(true)
+        .with_present_blit(true)
+        .with_color_pipeline(color_pipeline);
+    let pipeline = ForwardPipeline::build(config).unwrap();
+    let (plan, resolution) = pipeline.compile(render_extent, &device.caps()).unwrap();
+    let material =
+        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    let mut textures = GpuTextureCache::new();
+    textures
+        .upload(
+            device,
+            queue,
+            2,
+            &RawTexture::new(1, 1, RawTextureFormat::Rgba8Unorm, vec![255, 255, 255, 255]).unwrap(),
+        )
+        .unwrap();
+    let scene_shaders = match color_pipeline {
+        ColorPipeline::LdrTonemapped => compile_scene_shaders_for(compiler, "fsMainLdr"),
+        _ => compile_scene_shaders(compiler),
+    };
+    let shadow_shader = compile_shadow_shader(compiler);
+    let (blit_vertex, blit_fragment) = compile_blit_shaders(compiler);
+    let mut renderer = ForwardSceneRenderer::new(
+        device,
+        queue,
+        scene_shaders,
+        material,
+        textures,
+        Vec::new(),
+        pipeline.forward_pass(),
+    )
+    .unwrap();
+    renderer.set_depth_prepass_pass(pipeline.depth_prepass_pass());
+    renderer.set_shadow_shader(device, shadow_shader).unwrap();
+    renderer.set_shadow_pass(pipeline.shadow_pass());
+    renderer
+        .set_present_blit_shader(device, blit_vertex, blit_fragment)
+        .unwrap();
+    renderer.set_present_blit_pass(pipeline.present_blit_pass());
+    renderer.set_scene_exposure(exposure);
+    renderer.upload_mesh(device, 1, &left_half_quad()).unwrap();
+    renderer.set_frame_packet(scene_packet());
+    renderer.set_scene_viewport(render_extent);
+
+    let present_target = create_target(
+        device,
+        ViewportExtent {
+            width: present_extent,
+            height: present_extent,
+        },
+        TextureFormat::Rgba8UnormSrgb,
+        TextureUsage::COLOR_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+    );
+    let scene_color_resource = pipeline
+        .scene_color_resource()
+        .expect("present blit requires the LDR intermediate");
+    let scene_color_target = create_target(
+        device,
+        render_extent,
+        TextureFormat::Rgba8UnormSrgb,
+        TextureUsage::COLOR_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+    );
+    renderer
+        .set_present_blit_target(device, Some(scene_color_target))
+        .unwrap();
+    let mut external = BTreeMap::new();
+    external.insert(
+        pipeline.present_resource(),
+        GpuResource::Texture(present_target),
+    );
+    external.insert(
+        scene_color_resource,
+        GpuResource::Texture(scene_color_target),
+    );
+    let shadow_resource = pipeline
+        .shadow_map_resource()
+        .expect("directional shadow must expose the shadow atlas");
+    external.insert(
+        shadow_resource,
+        GpuResource::Texture(renderer.shadow_map_texture().unwrap()),
+    );
+    let hdr_target = pipeline.hdr_scene_color_resource().map(|_| {
+        create_target(
+            device,
+            render_extent,
+            TextureFormat::Rgba16Float,
+            TextureUsage::COLOR_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+        )
+    });
+    if let (Some(hdr_resource), Some(hdr_target)) =
+        (pipeline.hdr_scene_color_resource(), hdr_target)
+    {
+        let (tonemap_vertex, tonemap_fragment) = compile_tonemap_shaders(compiler);
+        renderer
+            .set_tonemap_shader(device, tonemap_vertex, tonemap_fragment)
+            .unwrap();
+        renderer.set_tonemap_pass(pipeline.tonemap_pass());
+        renderer
+            .set_tonemap_source(device, Some(hdr_target))
+            .unwrap();
+        renderer.set_tonemap_exposure(exposure);
+        external.insert(hdr_resource, GpuResource::Texture(hdr_target));
+    }
+
+    let frame = RenderExecutor::execute(
+        device,
+        RenderQueues::new(queue),
+        pipeline.graph(),
+        &plan,
+        &resolution,
+        &external,
+        &mut renderer,
+    )
+    .unwrap();
+    if let Some((fence, value)) = frame.completion_fence() {
+        device.wait_fence(fence, value).unwrap();
+    }
+    frame.destroy(device).unwrap();
+    let row = read_present(device, queue, present_target, present_extent);
+    let pixel = pixel_rgba_u8(&row, present_extent, 4, 8, 16);
+
+    renderer.destroy(device).unwrap();
+    device.destroy_texture(scene_color_target).unwrap();
+    device.destroy_texture(present_target).unwrap();
+    if let Some(hdr_target) = hdr_target {
+        device.destroy_texture(hdr_target).unwrap();
+    }
+    pixel
 }

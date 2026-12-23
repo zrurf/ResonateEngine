@@ -12,6 +12,7 @@ use resonate_render::material::{
 use resonate_render::mesh::{RawMesh, RawVertex};
 use resonate_render::pipeline::{
     ForwardPath, ForwardPipeline, ForwardPipelineConfig, ForwardSceneRenderer,
+    SkyEnvironmentCapture, SkyEnvironmentDesc,
 };
 use resonate_render::shader::{
     CookedShader, ShaderCompileError, ShaderStageKind, SlangCompileRequest, SlangCompiler,
@@ -25,9 +26,12 @@ use resonate_rhi::{
     TextureSubresourceRegion, TextureUsage,
 };
 
-const SCENE_SHADER_SOURCE: &str = include_str!("../../../tools/smoke/assets/preview_forward.slang");
-const SHADOW_SHADER_SOURCE: &str = include_str!("../../../tools/smoke/assets/preview_shadow.slang");
-const MATERIAL_XML: &str = include_str!("../../../tools/smoke/assets/preview_forward.rmat");
+const SCENE_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/forward.slang");
+const SKY_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/sky.slang");
+const SKY_PREFILTER_SHADER_SOURCE: &str =
+    include_str!("../../../../assets/engine/shaders/sky_prefilter.slang");
+const SHADOW_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/shadow.slang");
+const MATERIAL_XML: &str = include_str!("../../../../assets/engine/materials/forward.rmat");
 
 /// A metal and a dielectric must not share the same response: the dielectric
 /// keeps a broad diffuse term while the metal drops diffuse and returns a
@@ -123,6 +127,77 @@ fn pbr_scene_color_has_no_nan_or_negative_values() {
     harness.finish();
 }
 
+/// Captured sky environment must feed the metal environment term: the surface
+/// colour changes compared to the analytic fallback, stays non-black, and does
+/// not explode, all without validation errors during capture or rendering.
+#[test]
+fn pbr_captured_environment_feeds_metal_reflection() {
+    let Some(mut harness) = PbrHarness::new() else {
+        return;
+    };
+    let mut metal = harness.material();
+    metal
+        .set_override("metallic", MaterialValue::Scalar(1.0))
+        .unwrap();
+    metal
+        .set_override("roughness", MaterialValue::Scalar(0.6))
+        .unwrap();
+    harness.set_right_material(metal);
+    let analytic = harness.render();
+
+    let environment = harness
+        .capture_environment()
+        .expect("captured sky environment must be available");
+    harness
+        .renderer
+        .set_sky_environment(&harness.device, environment.texture)
+        .unwrap();
+    // The renderer caches its prepared frame slots per frame number, so the
+    // follow-up frame must advance the packet before capturing the new state.
+    let mut packet = scene_packet();
+    packet.frame_number = 2;
+    harness.renderer.set_frame_packet(packet);
+    let ibl = harness.render();
+
+    assert_ne!(
+        analytic.pixel(32, 32),
+        ibl.pixel(32, 32),
+        "the captured environment must change the shaded result"
+    );
+
+    let lit = ibl.pixel(32, 32);
+    assert!(
+        lit[0] > 4,
+        "metal must not go black with a captured environment: {lit:?}"
+    );
+    assert!(
+        lit[0] < 250,
+        "captured environment must not blow the metal out: {lit:?}"
+    );
+    let mut differs = false;
+    for y in (0..64).step_by(7) {
+        for x in (0..64).step_by(7) {
+            let before = analytic.pixel(x, y);
+            let after = ibl.pixel(x, y);
+            assert_eq!(after[3], 255, "scene color must stay opaque at ({x}, {y})");
+            if before[..3]
+                .iter()
+                .zip(after[..3].iter())
+                .any(|(a, b)| a.abs_diff(*b) >= 2)
+            {
+                differs = true;
+            }
+        }
+    }
+    assert!(
+        differs,
+        "the captured environment must visibly change the reflection compared to the analytic fallback: analytic={:?} ibl={:?}",
+        analytic.pixel(32, 32),
+        ibl.pixel(32, 32)
+    );
+    harness.finish();
+}
+
 struct PbrHarness {
     instance: Instance,
     device: Device,
@@ -133,6 +208,7 @@ struct PbrHarness {
     resolution: ResolutionPlan,
     target: TextureHandle,
     primary: MaterialInstance,
+    sky_capture: Option<SkyEnvironmentCapture>,
 }
 
 struct Readback {
@@ -230,6 +306,7 @@ impl PbrHarness {
             .unwrap();
         let mut renderer = ForwardSceneRenderer::new(
             &device,
+            queue,
             shaders,
             primary.clone(),
             textures,
@@ -257,7 +334,28 @@ impl PbrHarness {
             resolution,
             target,
             primary,
+            sky_capture: None,
         })
+    }
+
+    /// Capture the procedural sky with the same sun as the scene packet.
+    fn capture_environment(&mut self) -> Option<resonate_render::pipeline::SkyEnvironment> {
+        let compiler = SlangCompiler::discover().ok()?;
+        let (vertex, capture, prefilter_vertex, prefilter_fragment) =
+            compile_sky_shaders(&compiler);
+        let mut capture = SkyEnvironmentCapture::new(
+            &self.device,
+            &vertex,
+            &capture,
+            &prefilter_vertex,
+            &prefilter_fragment,
+            SkyEnvironmentDesc::new(32, 16, 4),
+        )
+        .unwrap();
+        let view = scene_packet().views.remove(0);
+        let environment = capture.capture(&self.device, self.queue, &view).unwrap();
+        self.sky_capture = Some(capture);
+        Some(environment)
     }
 
     fn material(&self) -> MaterialInstance {
@@ -321,9 +419,13 @@ impl PbrHarness {
             queue,
             renderer,
             target,
+            sky_capture,
             ..
         } = self;
         renderer.destroy(&device).unwrap();
+        if let Some(capture) = sky_capture {
+            capture.destroy(&device).unwrap();
+        }
         device.destroy_texture(target).unwrap();
         device.destroy_queue(queue).unwrap();
         if let Some(vulkan) = resonate_rhi_vulkan::vulkan_instance(&instance)
@@ -346,7 +448,7 @@ fn compile_scene_shaders(compiler: &SlangCompiler) -> MaterialShaderPair {
     let vertex = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &path,
-            "preview_forward",
+            "forward",
             "vsMain",
             ShaderStageKind::Vertex,
         ))
@@ -354,12 +456,55 @@ fn compile_scene_shaders(compiler: &SlangCompiler) -> MaterialShaderPair {
     let fragment = compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &path,
-            "preview_forward",
+            "forward",
             "fsMain",
             ShaderStageKind::Fragment,
         ))
         .unwrap();
     MaterialShaderPair::new(vertex, fragment).unwrap()
+}
+
+fn compile_sky_shaders(
+    compiler: &SlangCompiler,
+) -> (CookedShader, CookedShader, CookedShader, CookedShader) {
+    let temp = tempfile::tempdir().unwrap();
+    let sky_path = temp.path().join("sky.slang");
+    std::fs::write(&sky_path, SKY_SHADER_SOURCE).unwrap();
+    let prefilter_path = temp.path().join("sky_prefilter.slang");
+    std::fs::write(&prefilter_path, SKY_PREFILTER_SHADER_SOURCE).unwrap();
+    let vertex = compiler
+        .compile_vulkan_spirv(&SlangCompileRequest::new(
+            &sky_path,
+            "sky",
+            "vsSky",
+            ShaderStageKind::Vertex,
+        ))
+        .unwrap();
+    let capture = compiler
+        .compile_vulkan_spirv(&SlangCompileRequest::new(
+            &sky_path,
+            "sky_capture",
+            "fsSkyCapture",
+            ShaderStageKind::Fragment,
+        ))
+        .unwrap();
+    let prefilter_vertex = compiler
+        .compile_vulkan_spirv(&SlangCompileRequest::new(
+            &prefilter_path,
+            "sky_prefilter",
+            "vsSkyPrefilter",
+            ShaderStageKind::Vertex,
+        ))
+        .unwrap();
+    let prefilter_fragment = compiler
+        .compile_vulkan_spirv(&SlangCompileRequest::new(
+            &prefilter_path,
+            "sky_prefilter",
+            "fsSkyPrefilter",
+            ShaderStageKind::Fragment,
+        ))
+        .unwrap();
+    (vertex, capture, prefilter_vertex, prefilter_fragment)
 }
 
 fn compile_shadow_shader(compiler: &SlangCompiler) -> CookedShader {
@@ -369,7 +514,7 @@ fn compile_shadow_shader(compiler: &SlangCompiler) -> CookedShader {
     compiler
         .compile_vulkan_spirv(&SlangCompileRequest::new(
             &path,
-            "preview_shadow",
+            "shadow",
             "vsShadow",
             ShaderStageKind::Vertex,
         ))

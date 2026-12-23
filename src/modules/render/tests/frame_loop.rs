@@ -182,7 +182,7 @@ fn frame_loop_presents_successive_frames_and_cleans_up() {
         } => {
             assert_eq!(frame.image_index, 0);
             assert_eq!(result, PresentResult::Presented);
-            assert_eq!(submissions, 3);
+            assert_eq!(submissions, 1);
             assert_eq!(render_scale, Some(1.0));
             assert_eq!(plan.wait, Duration::ZERO);
             assert_eq!(started_at, Duration::ZERO);
@@ -217,7 +217,7 @@ fn frame_loop_presents_successive_frames_and_cleans_up() {
         } => {
             assert_eq!(frame.image_index, 1);
             assert_eq!(result, PresentResult::Presented);
-            assert_eq!(submissions, 3);
+            assert_eq!(submissions, 1);
         }
         other => panic!("unexpected frame outcome {other:?}"),
     }
@@ -802,6 +802,119 @@ fn frame_loop_feeds_completed_gpu_timing_into_dynamic_resolution() {
         .unwrap()
         .expect("one new sample per completed timing frame");
     assert_eq!(next.reason, ResolutionReason::CpuBound);
+    frame_loop.destroy(&device, &mut pass_recorder).unwrap();
+}
+
+#[test]
+fn frame_loop_falls_back_to_frame_intervals_without_gpu_timing() {
+    use resonate_render::presentation::ResolutionReason;
+
+    let device = make_device();
+    let graphics_queue = device.create_queue(QueueKind::Graphics).unwrap();
+    let mut graph = RenderGraph::new();
+    let present_resource = graph
+        .create_resource(
+            ResourceDesc::new(
+                "PresentImage",
+                ResourceKind::Texture2D,
+                ResourceLifetime::External,
+            )
+            .with_size(SizeExpr::FixedExtent {
+                width: 32,
+                height: 32,
+                depth: 1,
+            })
+            .with_formats([TextureFormat::Bgra8Unorm])
+            .with_initial_state(ResourceState::Present),
+        )
+        .unwrap();
+    graph
+        .add_pass(
+            PassDesc::new("present-color", PassKind::Graphics)
+                .write_with(
+                    present_resource,
+                    ResourceAccess::ColorAttachmentWrite {
+                        load: AttachmentLoadOp::Clear,
+                        store: AttachmentStoreOp::Store,
+                    },
+                )
+                .side_effect(),
+        )
+        .unwrap();
+    graph
+        .add_pass(
+            PassDesc::new("present-transition", PassKind::Transfer)
+                .read_with(present_resource, ResourceAccess::Present)
+                .side_effect(),
+        )
+        .unwrap();
+    let plan = graph.compile().unwrap();
+    let resolution = graph
+        .resolve(ViewportExtent {
+            width: 32,
+            height: 32,
+        })
+        .unwrap();
+    let presenter = Presenter::new(
+        &device,
+        graphics_queue,
+        SurfaceDesc::new(0x9400, 32, 32),
+        SwapchainDesc::new(SurfaceHandle::INVALID)
+            .with_format(TextureFormat::Bgra8Unorm)
+            .with_image_count(2),
+        FramePacerConfig {
+            mode: PacingMode::Immediate,
+            refresh_interval: Duration::from_millis(16),
+            target_frame_rate: None,
+            max_frames_in_flight: 2,
+        },
+        Some(DynamicResolutionConfig {
+            min_scale: 0.5,
+            ..DynamicResolutionConfig::default()
+        }),
+    )
+    .unwrap();
+    let mut frame_loop = RenderFrameLoop::new(
+        &device,
+        presenter,
+        &graph,
+        &plan,
+        &resolution,
+        BTreeMap::new(),
+        present_resource,
+    )
+    .unwrap();
+    let mut data_recorder = EmptyDataRecorder;
+    let mut pass_recorder = NoopRecorder;
+    let mut last_decision = None;
+    for frame_index in 0..6 {
+        let outcome = frame_loop
+            .render_frame(
+                &device,
+                RenderQueues::new(graphics_queue),
+                &graph,
+                Duration::from_millis(frame_index),
+                &mut data_recorder,
+                &mut pass_recorder,
+            )
+            .unwrap();
+        assert!(matches!(outcome, FrameOutcome::Presented { .. }));
+        // No timestamp pool exists, so the controller must consume the measured
+        // interval: 60 ms against a 16 ms target is a slow frame.
+        let decision = frame_loop
+            .observe_frame_feedback(
+                &device,
+                Duration::from_millis(5),
+                Some(Duration::from_millis(60)),
+            )
+            .unwrap()
+            .expect("interval feedback must produce a decision");
+        last_decision = Some(decision);
+    }
+    let decision = last_decision.unwrap();
+    assert_eq!(decision.reason, ResolutionReason::ScaleDown);
+    assert!(decision.changed(), "{decision:?}");
+    assert!(decision.scale < 1.0, "{decision:?}");
     frame_loop.destroy(&device, &mut pass_recorder).unwrap();
 }
 

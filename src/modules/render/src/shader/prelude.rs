@@ -26,11 +26,73 @@ pub fn vulkan_core_prelude() -> String {
     text.push_str("#define RESONATE_PASS_STORAGE_5 [vk::binding(6, 2)]\n");
     text.push_str("#define RESONATE_PASS_TEXTURE_0 [vk::binding(7, 2)]\n");
     text.push_str("#define RESONATE_PASS_SAMPLER_0 [vk::binding(8, 2)]\n");
+    text.push_str("#define RESONATE_PASS_TEXTURE_1 [vk::binding(9, 2)]\n");
+    text.push_str("#define RESONATE_PASS_SAMPLER_1 [vk::binding(10, 2)]\n");
     text.push_str("#define RESONATE_MATERIAL_BLOCK [vk::binding(0, 3)]\n");
     text.push_str("#define RESONATE_MATERIAL_DRAW_BLOCK [vk::binding(0, 3)]\n");
     text.push_str("#define RESONATE_PUSH_CONSTANT [vk::push_constant]\n");
+    text.push_str(SHARED_COLOR_HELPERS);
     text
 }
+
+/// Color output helpers shared by the HDR resolve pass and the inline LDR
+/// forward variant.
+///
+/// They live in the generated prelude so both paths compile the exact same
+/// curve and dither implementation. Two independent copies would drift and
+/// make the LDR tier disagree with the HDR tier on mid-tone brightness.
+const SHARED_COLOR_HELPERS: &str = r#"
+// Khronos PBR Neutral tone mapper: keeps mid-tones close to linear, rolls
+// highlights off smoothly toward white and desaturates only the compressed
+// range, so HDR values above 1.0 never hard clip.
+float3 resonateNeutralTonemap(float3 color)
+{
+    const float startCompression = 0.8 - 0.04;
+    const float desaturation = 0.15;
+
+    float x = min(color.r, min(color.g, color.b));
+    float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+    color -= float3(offset, offset, offset);
+
+    float peak = max(color.r, max(color.g, color.b));
+    if (peak < startCompression)
+    {
+        return color;
+    }
+
+    const float d = 1.0 - startCompression;
+    float newPeak = 1.0 - d * d / (peak + d - startCompression);
+    color *= newPeak / peak;
+
+    float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
+    return lerp(color, float3(newPeak, newPeak, newPeak), g);
+}
+
+// Interleaved gradient noise (Jimenez) in [0, 1). One dot product and two
+// frac operations keep the dither free of texture fetches and trigonometric
+// instructions, which matters on tile-based mobile GPUs.
+float resonateInterleavedGradientNoise(float2 pixel)
+{
+    return frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
+}
+
+// Dither amplitude that corresponds to roughly one 8-bit sRGB code step.
+//
+// The target is an sRGB attachment, so hardware encodes after this shader.
+// Adding a constant offset in linear space would be invisible near white and
+// violently noisy near black; scaling by the derivative of the inverse sRGB
+// transfer curve keeps the offset at one code step across the whole range.
+float3 resonateSrgbQuantizationDither(float3 linearColor, float2 pixel)
+{
+    float noise = resonateInterleavedGradientNoise(pixel) - 0.5;
+    // d(linear)/d(srgb) is 1/12.92 in the linear toe and close to
+    // 2.275 * pow(linear, 0.583) above it; the sqrt form is the cheap
+    // approximation that stays within a factor of ~1.2 of the real step.
+    float3 codeStep = max(float3(0.0774, 0.0774, 0.0774),
+        float3(2.275, 2.275, 2.275) * sqrt(max(linearColor, float3(0.0, 0.0, 0.0))));
+    return (noise * codeStep) / 255.0;
+}
+"#;
 
 /// Write the generated core prelude into `directory` and return its path.
 pub fn write_vulkan_core_prelude(directory: &Path) -> io::Result<PathBuf> {
