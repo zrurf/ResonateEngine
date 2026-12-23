@@ -15,14 +15,16 @@ use resonate_rhi::{
     ComputePipelineDesc, ComputePipelineHandle, CullMode, DepthStencilState, Device, DynamicState,
     GraphicsPipelineDesc, GraphicsPipelineHandle, IndexFormat, MemoryKind, PipelineLayoutHandle,
     PipelineStage, QueueHandle, Rect2D, RenderPassEncoder, RenderPassHandle, RhiError, SamplerDesc,
-    SamplerHandle, ShaderModuleHandle, ShaderStageFlags, TextureHandle, TextureViewHandle,
-    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode, Viewport,
+    SamplerHandle, ShaderModuleHandle, ShaderStageFlags, TextureAspect, TextureDesc,
+    TextureDimension, TextureFormat, TextureHandle, TextureLayout, TextureState, TextureUsage,
+    TextureViewDesc, TextureViewHandle, TextureViewType, VertexAttribute, VertexBufferLayout,
+    VertexFormat, VertexStepMode, Viewport,
 };
 use thiserror::Error;
 
 use crate::execution::{ComputeRecordContext, PassRecorder, RenderPassRecordContext};
 use crate::extract::{MESH_INSTANCE_CAST_SHADOW, RenderFramePacket};
-use crate::graph::{PassId, ViewportExtent};
+use crate::graph::{PassId, ResourceId, ViewportExtent};
 use crate::material::{
     GpuMaterial, MaterialError, MaterialGpuError, MaterialInstance, MaterialShaderPair,
     PackedMaterialParameters, create_material_graphics_pipeline_with_depth_compare,
@@ -38,7 +40,8 @@ use crate::texture::GpuTextureCache;
 
 use super::lighting::{
     ClusterGrid, FORWARD_CLUSTER_BUILD_PUSH_BYTES, FORWARD_INDIRECT_COMMAND_BYTES,
-    FORWARD_MAX_SCENE_INSTANCES, FORWARD_SHADOW_ATLAS_WIDTH, FORWARD_SHADOW_MAP_SIZE,
+    FORWARD_MAX_POINT_LIGHTS, FORWARD_MAX_SCENE_INSTANCES, FORWARD_POINT_SHADOW_DATA_BYTES,
+    FORWARD_POINT_SHADOW_ENTRY_BYTES, FORWARD_SHADOW_ATLAS_WIDTH, FORWARD_SHADOW_MAP_SIZE,
     FORWARD_SHADOW_PUSH_BYTES, FORWARD_VISIBILITY_CULL_PUSH_BYTES, ScenePassResources,
     build_shadow_cascades, encode_cluster_build_push, encode_shadow_push,
     encode_visibility_cull_push,
@@ -68,11 +71,25 @@ pub const FXAA_SAMPLER_BINDING: &str = "fxaaSampler";
 /// Byte size of the FXAA push constant block: source texel size plus reserved
 /// space.
 pub const FXAA_PUSH_BYTES: u32 = 16;
+/// Reflected fragment binding names used by the SSAO generation shader.
+pub const SSAO_DEPTH_TEXTURE_BINDING: &str = "ssaoDepth";
+pub const SSAO_DEPTH_SAMPLER_BINDING: &str = "ssaoDepthSampler";
+/// Reflected fragment binding names used by the SSAO blur shader. The depth
+/// source reuses the generation names; the raw AO source is the second pair.
+pub const SSAO_BLUR_SOURCE_TEXTURE_BINDING: &str = "ssaoSource";
+pub const SSAO_BLUR_SOURCE_SAMPLER_BINDING: &str = "ssaoSourceSampler";
 /// Reflected material-block name used by the procedural sky shader.
 pub const SKY_PARAMS_BLOCK: &str = "skyParams";
 const TONEMAP_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
 const FXAA_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
 const SKY_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
+const SSAO_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
+/// Reflected binding names used by the HDR bloom chain. Single-source stages
+/// use the coarse pair; upsample and composite add the detail pair.
+pub const BLOOM_SOURCE_TEXTURE_BINDING: &str = "bloomSource";
+pub const BLOOM_SOURCE_SAMPLER_BINDING: &str = "bloomSampler";
+pub const BLOOM_DETAIL_TEXTURE_BINDING: &str = "bloomDetail";
+pub const BLOOM_DETAIL_SAMPLER_BINDING: &str = "bloomDetailSampler";
 
 /// Tunable parameters of the procedural sky pass.
 ///
@@ -105,6 +122,34 @@ pub struct SkyParameters {
     pub horizon_multiplier: [f32; 3],
     /// Ground band multiplier on the ambient colour.
     pub ground_multiplier: [f32; 3],
+    /// Whether the 2.5D cloud layer is evaluated at all.
+    pub cloud_enabled: bool,
+    /// Fraction of the sky covered by clouds in [0, 1]; zero disables them.
+    pub cloud_coverage: f32,
+    /// Extinction applied to the covered area.
+    pub cloud_density: f32,
+    /// Height of the cloud layer above the camera in world units.
+    pub cloud_layer_height: f32,
+    /// Thickness of the cloud layer in world units.
+    pub cloud_layer_thickness: f32,
+    /// Horizontal wind offset applied per time unit in noise space.
+    pub cloud_wind: [f32; 2],
+    /// Animation time fed to the wind offset.
+    pub cloud_time: f32,
+    /// Scale applied to world positions before the noise lookup.
+    pub cloud_noise_scale: f32,
+    /// Octave persistence of the fractal noise in [0, 1].
+    pub cloud_detail: f32,
+    /// Albedo tint of the cloud volume.
+    pub cloud_color: [f32; 3],
+    /// Strength of the forward-scattering lobe toward the sun.
+    pub cloud_sun_scatter: f32,
+    /// View-direction fade band above the horizon in radians.
+    pub cloud_horizon_fade: f32,
+    /// Opacity of the directional-light cloud shadow in [0, 1].
+    pub cloud_shadow_strength: f32,
+    /// World-space size of the region covered by the cloud shadow map.
+    pub cloud_shadow_region: f32,
 }
 
 impl Default for SkyParameters {
@@ -121,8 +166,242 @@ impl Default for SkyParameters {
             zenith_multiplier: [1.35, 1.35, 1.35],
             horizon_multiplier: [0.85, 0.85, 0.85],
             ground_multiplier: [0.32, 0.32, 0.32],
+            cloud_enabled: false,
+            cloud_coverage: 0.45,
+            cloud_density: 1.0,
+            cloud_layer_height: 900.0,
+            cloud_layer_thickness: 320.0,
+            cloud_wind: [0.004, 0.0015],
+            cloud_time: 0.0,
+            cloud_noise_scale: 0.0012,
+            cloud_detail: 0.45,
+            cloud_color: [0.86, 0.89, 0.94],
+            cloud_sun_scatter: 0.65,
+            cloud_horizon_fade: 0.12,
+            cloud_shadow_strength: 0.7,
+            cloud_shadow_region: 320.0,
         }
     }
+}
+
+/// Tunable parameters of the half-resolution screen-space ambient occlusion
+/// pair.
+///
+/// Distances are view-space units (metres in the default scene), so the radius
+/// and bias follow the same scale as the geometry rather than a normalized
+/// depth range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SsaoParameters {
+    /// Sampling radius around each reconstructed surface point.
+    pub radius: f32,
+    /// Depth bias before a sample counts as an occluder.
+    pub bias: f32,
+    /// Strength of the occlusion applied to the environment term.
+    pub intensity: f32,
+    /// View-space depth difference at which the blur stops mixing neighbours.
+    pub blur_depth_threshold: f32,
+}
+
+impl Default for SsaoParameters {
+    fn default() -> Self {
+        Self {
+            radius: 0.5,
+            bias: 0.06,
+            intensity: 1.0,
+            blur_depth_threshold: 0.5,
+        }
+    }
+}
+
+/// Tunable parameters of the HDR bloom chain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BloomParameters {
+    /// Luminance threshold above which highlights contribute to bloom.
+    pub threshold: f32,
+    /// Soft-knee width that fades the threshold transition.
+    pub knee: f32,
+    /// Composite strength added on top of the HDR scene color.
+    pub intensity: f32,
+    /// Weight of the tent-filtered coarse mip during upsampling.
+    pub upsample_weight: f32,
+}
+
+impl Default for BloomParameters {
+    fn default() -> Self {
+        Self {
+            threshold: 1.0,
+            knee: 0.5,
+            intensity: 0.25,
+            upsample_weight: 1.0,
+        }
+    }
+}
+
+/// Point-light shadow settings owned by the renderer.
+///
+/// The pipeline config carries the same limits for graph topology; these
+/// values drive the per-frame light selection and atlas tiling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointShadowSettings {
+    pub enabled: bool,
+    /// Number of point lights that receive an atlas slot, clamped to 1..=4.
+    pub max_lights: u32,
+    /// Square face resolution, clamped to 128 or 256.
+    pub face_resolution: u32,
+}
+
+impl Default for PointShadowSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_lights: 2,
+            face_resolution: 256,
+        }
+    }
+}
+
+impl PointShadowSettings {
+    /// Clamp the settings to the supported range.
+    pub fn normalized(mut self) -> Self {
+        self.max_lights = self.max_lights.clamp(1, 4);
+        self.face_resolution = if self.face_resolution <= 128 {
+            128
+        } else {
+            256
+        };
+        self
+    }
+}
+
+/// One selected point light with its six face matrices.
+#[derive(Debug, Clone, Copy)]
+struct PointShadowLight {
+    matrices: [resonate_math::Mat4; 6],
+}
+
+/// Selected point lights for the current frame.
+#[derive(Debug, Default)]
+struct PointShadowFrame {
+    lights: Vec<PointShadowLight>,
+    bytes: Vec<u8>,
+}
+
+const POINT_SHADOW_NEAR: f32 = 0.05;
+const POINT_SHADOW_DEPTH_BIAS: f32 = 0.0015;
+const POINT_SHADOW_FACE_DIRECTIONS: [resonate_math::Vec3; 6] = [
+    resonate_math::Vec3::new(1.0, 0.0, 0.0),
+    resonate_math::Vec3::new(-1.0, 0.0, 0.0),
+    resonate_math::Vec3::new(0.0, 1.0, 0.0),
+    resonate_math::Vec3::new(0.0, -1.0, 0.0),
+    resonate_math::Vec3::new(0.0, 0.0, 1.0),
+    resonate_math::Vec3::new(0.0, 0.0, -1.0),
+];
+const POINT_SHADOW_FACE_UPS: [resonate_math::Vec3; 6] = [
+    resonate_math::Vec3::new(0.0, 1.0, 0.0),
+    resonate_math::Vec3::new(0.0, 1.0, 0.0),
+    resonate_math::Vec3::new(0.0, 0.0, -1.0),
+    resonate_math::Vec3::new(0.0, 0.0, 1.0),
+    resonate_math::Vec3::new(0.0, 1.0, 0.0),
+    resonate_math::Vec3::new(0.0, 1.0, 0.0),
+];
+
+/// Select the point lights with the largest on-screen influence and build
+/// their six shadow face matrices plus the forward-shader data block.
+fn build_point_shadow_frame(
+    view: &crate::extract::RenderView,
+    settings: PointShadowSettings,
+) -> PointShadowFrame {
+    let mut frame = PointShadowFrame {
+        lights: Vec::new(),
+        bytes: vec![0u8; FORWARD_POINT_SHADOW_DATA_BYTES as usize],
+    };
+    let settings = settings.normalized();
+    if !settings.enabled {
+        return frame;
+    }
+    // Buffer indices must match encode_point_lights: only the first
+    // FORWARD_MAX_POINT_LIGHTS point lights are uploaded for the frame.
+    let mut candidates: Vec<(usize, resonate_math::Vec3, f32, f32)> = Vec::new();
+    let mut buffer_index = 0usize;
+    for light in &view.lights {
+        if let crate::extract::RenderLight::Point {
+            position,
+            radius,
+            intensity,
+            ..
+        } = *light
+        {
+            if buffer_index >= FORWARD_MAX_POINT_LIGHTS {
+                break;
+            }
+            let radius = radius.max(1.0e-4);
+            let distance = (position - view.world_position).length();
+            let influence = intensity.max(0.0) / (distance - radius).max(0.1);
+            candidates.push((buffer_index, position, radius, influence));
+            buffer_index += 1;
+        }
+    }
+    candidates.sort_by(|left, right| {
+        right
+            .3
+            .total_cmp(&left.3)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    candidates.truncate(settings.max_lights as usize);
+    for (slot, (_, position, radius, _)) in candidates.iter().enumerate() {
+        let far = radius.max(POINT_SHADOW_NEAR + 0.1);
+        let projection = resonate_math::perspective_rh_reverse_z(
+            std::f32::consts::FRAC_PI_2,
+            1.0,
+            POINT_SHADOW_NEAR,
+            Some(far),
+        )
+        .unwrap_or(resonate_math::Mat4::IDENTITY);
+        let mut matrices = [resonate_math::Mat4::IDENTITY; 6];
+        for face in 0..6 {
+            let target = *position + POINT_SHADOW_FACE_DIRECTIONS[face];
+            let view_matrix =
+                resonate_math::look_at_rh_zup(*position, target, POINT_SHADOW_FACE_UPS[face])
+                    .unwrap_or(resonate_math::Mat4::IDENTITY);
+            matrices[face] = projection * view_matrix;
+        }
+        let base = slot * FORWARD_POINT_SHADOW_ENTRY_BYTES as usize;
+        for (face, matrix) in matrices.iter().enumerate() {
+            for (column, value) in matrix.cols.iter().enumerate() {
+                let offset = base + (face * 4 + column) * 16;
+                for (component, scalar) in
+                    [value.x, value.y, value.z, value.w].into_iter().enumerate()
+                {
+                    frame.bytes[offset + component * 4..offset + component * 4 + 4]
+                        .copy_from_slice(&scalar.to_le_bytes());
+                }
+            }
+        }
+        let params_offset = base + 384;
+        // params = [face resolution, atlas tile rows, depth bias, enabled].
+        for (index, value) in [
+            settings.face_resolution as f32,
+            (settings.max_lights * 2) as f32,
+            POINT_SHADOW_DEPTH_BIAS,
+            1.0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            frame.bytes[params_offset + index * 4..params_offset + index * 4 + 4]
+                .copy_from_slice(&value.to_le_bytes());
+        }
+        let position_offset = base + 400;
+        for (index, value) in [position.x, position.y, position.z, *radius]
+            .into_iter()
+            .enumerate()
+        {
+            frame.bytes[position_offset + index * 4..position_offset + index * 4 + 4]
+                .copy_from_slice(&value.to_le_bytes());
+        }
+        frame.lights.push(PointShadowLight { matrices });
+    }
+    frame
 }
 
 /// Errors from constructing or updating the forward scene renderer.
@@ -154,6 +433,12 @@ pub enum SceneRendererError {
     Fxaa(String),
     #[error("sky error: {0}")]
     Sky(String),
+    #[error("cloud shadow error: {0}")]
+    CloudShadow(String),
+    #[error("ssao error: {0}")]
+    Ssao(String),
+    #[error("bloom error: {0}")]
+    Bloom(String),
     #[error("sky environment error: {0}")]
     Environment(String),
 }
@@ -194,6 +479,12 @@ pub(super) struct FrameViewResources {
     /// `[ibl enabled, max prefiltered mip, 0, 0]` written when the shader
     /// declares the optional captured-environment field.
     environment: [f32; 4],
+    /// `[cloud shadows enabled, 0, shadow region, 0]` written when the shader
+    /// declares the optional cloud field.
+    cloud: [f32; 4],
+    /// `[ssao enabled, radius, intensity, 0]` written when the shader declares
+    /// the optional SSAO field.
+    ssao: [f32; 4],
 }
 
 impl FrameViewResources {
@@ -243,6 +534,8 @@ impl FrameViewResources {
             layout,
             cursor: 0,
             environment: [0.0; 4],
+            cloud: [0.0; 4],
+            ssao: [0.0; 4],
         })
     }
 
@@ -262,6 +555,46 @@ impl FrameViewResources {
         ];
     }
 
+    /// Enable the cloud shadow sample for every following frame-view encode.
+    /// `region` is the world-space extent covered by the shadow map; a disabled
+    /// state writes zero so the shader keeps the factor at 1.0.
+    pub(super) fn set_cloud_shadows(&mut self, enabled: bool, strength: f32, region: f32) {
+        self.cloud = [
+            if enabled { 1.0 } else { 0.0 },
+            if strength.is_finite() {
+                strength.max(0.0)
+            } else {
+                0.0
+            },
+            if region.is_finite() {
+                region.max(1.0)
+            } else {
+                1.0
+            },
+            0.0,
+        ];
+    }
+
+    /// Enable the blurred-AO sample for every following frame-view encode.
+    /// Disabled writes zero so the forward shader keeps the factor at 1.0 and
+    /// never samples the placeholder descriptor.
+    pub(super) fn set_ssao(&mut self, enabled: bool, radius: f32, intensity: f32) {
+        self.ssao = [
+            if enabled { 1.0 } else { 0.0 },
+            if radius.is_finite() {
+                radius.max(0.0)
+            } else {
+                0.0
+            },
+            if intensity.is_finite() {
+                intensity.max(0.0)
+            } else {
+                0.0
+            },
+            0.0,
+        ];
+    }
+
     pub(super) fn prepare_next(
         &mut self,
         device: &Device,
@@ -274,9 +607,16 @@ impl FrameViewResources {
         let slot = self.cursor;
         self.cursor = (self.cursor + 1) % self.slots.len();
         let packed = PackedMaterialParameters {
-            data: self
-                .layout
-                .encode(view, grid, viewport, tint, exposure, self.environment),
+            data: self.layout.encode(
+                view,
+                grid,
+                viewport,
+                tint,
+                exposure,
+                self.environment,
+                self.cloud,
+                self.ssao,
+            ),
             resources: Vec::new(),
         };
         self.slots[slot]
@@ -370,6 +710,392 @@ impl FullscreenShaderState {
     fn destroy(self, device: &Device) -> Result<(), RhiError> {
         destroy_blit_slots(device, &self.slots, Some(self.sampler))
     }
+
+    /// Point every rotated binding set at `view` and the pass sampler.
+    fn write_source(&self, device: &Device, view: TextureViewHandle) -> Result<(), RhiError> {
+        let writes = [
+            BindingSetWrite::new(
+                self.texture_group,
+                self.texture_binding,
+                0,
+                BindingResource::TextureView(view),
+            ),
+            BindingSetWrite::new(
+                self.sampler_group,
+                self.sampler_binding,
+                0,
+                BindingResource::Sampler(self.sampler),
+            ),
+        ];
+        for slot in &self.slots {
+            device.update_binding_set(slot.set, &writes)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct DualSourceBindingSlot {
+    set: BindingSetHandle,
+}
+
+/// Fullscreen sampled-pass shader state with two sampled sources, used by the
+/// depth-aware SSAO blur. Each source keeps its own sampler: the raw AO source
+/// is filtered linearly while the depth source is point-sampled so a blur tap
+/// never interpolates across a depth discontinuity.
+struct DualSourceShaderState {
+    vertex_module: ShaderModuleHandle,
+    fragment_module: ShaderModuleHandle,
+    pipeline_layout: PipelineLayoutHandle,
+    textures: [(u32, u32); 2],
+    samplers: [(u32, u32); 2],
+    sampler_handles: [SamplerHandle; 2],
+    push_stages: ShaderStageFlags,
+    push_bytes: u32,
+    slots: Vec<DualSourceBindingSlot>,
+}
+
+impl DualSourceShaderState {
+    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+        let mut first_error = None;
+        for slot in self.slots {
+            if let Err(error) = device.destroy_binding_set(slot.set)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        for sampler in self.sampler_handles {
+            if let Err(error) = device.destroy_sampler(sampler)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Point every rotated binding set of one source at `view` and its sampler.
+    fn write_source(
+        &self,
+        device: &Device,
+        source: usize,
+        view: TextureViewHandle,
+    ) -> Result<(), RhiError> {
+        let writes = [
+            BindingSetWrite::new(
+                self.textures[source].0,
+                self.textures[source].1,
+                0,
+                BindingResource::TextureView(view),
+            ),
+            BindingSetWrite::new(
+                self.samplers[source].0,
+                self.samplers[source].1,
+                0,
+                BindingResource::Sampler(self.sampler_handles[source]),
+            ),
+        ];
+        for slot in &self.slots {
+            device.update_binding_set(slot.set, &writes)?;
+        }
+        Ok(())
+    }
+}
+
+/// One fullscreen single-source stage of the bloom chain.
+///
+/// Each stage owns its shader state, lazily created source view and pipeline
+/// for the current render pass. Sources are transient graph textures whose
+/// handles only change after a resolution change, so rebinding happens outside
+/// the steady-state frame path.
+struct FullscreenStage {
+    shader: Option<FullscreenShaderState>,
+    pass: Option<PassId>,
+    pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    resource: Option<ResourceId>,
+    texture: Option<TextureHandle>,
+    view: Option<TextureViewHandle>,
+}
+
+impl FullscreenStage {
+    fn new() -> Self {
+        Self {
+            shader: None,
+            pass: None,
+            pipeline: None,
+            resource: None,
+            texture: None,
+            view: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.pipeline = None;
+        self.texture = None;
+    }
+
+    fn set_source(&mut self, device: &Device, texture: TextureHandle) -> Result<(), RhiError> {
+        if self.texture == Some(texture) && self.view.is_some() {
+            return Ok(());
+        }
+        let view = create_sampled_source_view(device, texture)?;
+        let Some(state) = self.shader.as_ref() else {
+            device.destroy_texture_view(view)?;
+            return Ok(());
+        };
+        if let Err(error) = state.write_source(device, view) {
+            let _ = device.destroy_texture_view(view);
+            return Err(error);
+        }
+        self.texture = Some(texture);
+        if let Some(previous) = self.view.replace(view) {
+            device.destroy_texture_view(previous)?;
+        }
+        Ok(())
+    }
+
+    fn refresh(
+        &mut self,
+        device: &Device,
+        resources: &crate::execution::RenderResources,
+    ) -> Result<(), RhiError> {
+        if let Some(resource) = self.resource
+            && let Some(texture) = resources.get(resource).and_then(|gpu| gpu.as_texture())
+        {
+            self.set_source(device, texture)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_pipeline(
+        &mut self,
+        cache: &mut RenderPipelineCache,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        let state = self
+            .shader
+            .as_ref()
+            .ok_or_else(|| RhiError::InvalidArgument("fullscreen stage has no shader".into()))?;
+        let render_pass_desc = device.render_pass_desc(render_pass)?;
+        let mut desc =
+            GraphicsPipelineDesc::new(state.pipeline_layout, state.vertex_module, render_pass);
+        desc.fragment_shader = Some(state.fragment_module);
+        desc.color_targets = render_pass_desc
+            .color_attachments
+            .iter()
+            .map(|attachment| ColorTargetState::new(attachment.format))
+            .collect();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = cache.graphics_pipeline(device, desc)?;
+        self.pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    fn record(
+        &self,
+        encoder: &RenderPassEncoder<'_>,
+        pipeline: GraphicsPipelineHandle,
+        slot_index: usize,
+        area: Rect2D,
+        push: &[u8],
+    ) -> Result<(), RhiError> {
+        let state = self
+            .shader
+            .as_ref()
+            .ok_or_else(|| RhiError::InvalidArgument("fullscreen stage has no shader".into()))?;
+        encoder.set_graphics_pipeline(pipeline)?;
+        encoder.bind_binding_set(state.texture_group, state.slots[slot_index].set, &[])?;
+        if state.sampler_group != state.texture_group {
+            encoder.bind_binding_set(state.sampler_group, state.slots[slot_index].set, &[])?;
+        }
+        encoder.push_constants(state.push_stages, 0, push)?;
+        set_scene_viewport(encoder, area)?;
+        encoder.draw(3, 1, 0, 0)
+    }
+
+    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+        let mut first_error = None;
+        // Binding sets reference the source views, so release them first.
+        if let Some(shader) = self.shader
+            && let Err(error) = shader.destroy(device)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        if let Some(view) = self.view
+            && let Err(error) = device.destroy_texture_view(view)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// One fullscreen dual-source stage (tent upsample or composite).
+struct DualSourceStage {
+    shader: Option<DualSourceShaderState>,
+    pass: Option<PassId>,
+    pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    resources: [Option<ResourceId>; 2],
+    textures: [Option<TextureHandle>; 2],
+    views: [Option<TextureViewHandle>; 2],
+}
+
+impl DualSourceStage {
+    fn new() -> Self {
+        Self {
+            shader: None,
+            pass: None,
+            pipeline: None,
+            resources: [None, None],
+            textures: [None, None],
+            views: [None, None],
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.pipeline = None;
+        self.textures = [None, None];
+    }
+
+    fn set_source(
+        &mut self,
+        device: &Device,
+        index: usize,
+        texture: TextureHandle,
+    ) -> Result<(), RhiError> {
+        if self.textures[index] == Some(texture) && self.views[index].is_some() {
+            return Ok(());
+        }
+        let view = create_sampled_source_view(device, texture)?;
+        let Some(state) = self.shader.as_ref() else {
+            device.destroy_texture_view(view)?;
+            return Ok(());
+        };
+        if let Err(error) = state.write_source(device, index, view) {
+            let _ = device.destroy_texture_view(view);
+            return Err(error);
+        }
+        self.textures[index] = Some(texture);
+        if let Some(previous) = self.views[index].replace(view) {
+            device.destroy_texture_view(previous)?;
+        }
+        Ok(())
+    }
+
+    fn refresh(
+        &mut self,
+        device: &Device,
+        resources: &crate::execution::RenderResources,
+    ) -> Result<(), RhiError> {
+        for index in 0..2 {
+            if let Some(resource) = self.resources[index]
+                && let Some(texture) = resources.get(resource).and_then(|gpu| gpu.as_texture())
+            {
+                self.set_source(device, index, texture)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_pipeline(
+        &mut self,
+        cache: &mut RenderPipelineCache,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        let state = self
+            .shader
+            .as_ref()
+            .ok_or_else(|| RhiError::InvalidArgument("dual-source stage has no shader".into()))?;
+        let render_pass_desc = device.render_pass_desc(render_pass)?;
+        let mut desc =
+            GraphicsPipelineDesc::new(state.pipeline_layout, state.vertex_module, render_pass);
+        desc.fragment_shader = Some(state.fragment_module);
+        desc.color_targets = render_pass_desc
+            .color_attachments
+            .iter()
+            .map(|attachment| ColorTargetState::new(attachment.format))
+            .collect();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = cache.graphics_pipeline(device, desc)?;
+        self.pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    fn record(
+        &self,
+        encoder: &RenderPassEncoder<'_>,
+        pipeline: GraphicsPipelineHandle,
+        slot_index: usize,
+        area: Rect2D,
+        push: &[u8],
+    ) -> Result<(), RhiError> {
+        let state = self
+            .shader
+            .as_ref()
+            .ok_or_else(|| RhiError::InvalidArgument("dual-source stage has no shader".into()))?;
+        encoder.set_graphics_pipeline(pipeline)?;
+        let group = state.textures[0].0;
+        encoder.bind_binding_set(group, state.slots[slot_index].set, &[])?;
+        if state.textures[1].0 != group {
+            encoder.bind_binding_set(state.textures[1].0, state.slots[slot_index].set, &[])?;
+        }
+        encoder.push_constants(state.push_stages, 0, push)?;
+        set_scene_viewport(encoder, area)?;
+        encoder.draw(3, 1, 0, 0)
+    }
+
+    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+        let mut first_error = None;
+        if let Some(shader) = self.shader
+            && let Err(error) = shader.destroy(device)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        for view in self.views.into_iter().flatten() {
+            if let Err(error) = device.destroy_texture_view(view)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Reflection contract for a fullscreen pass with two sampled sources.
+struct DualSourcePassSpec {
+    label: &'static str,
+    sources: [(&'static str, &'static str); 2],
+    filters: [resonate_rhi::FilterMode; 2],
+    push_bytes: u32,
+    error: fn(String) -> SceneRendererError,
 }
 
 /// Reflection contract for a fullscreen sampled pass.
@@ -380,6 +1106,7 @@ struct FullscreenPassSpec {
     /// Minimum push-constant bytes the shader must declare; `None` rejects any
     /// push constants.
     push_bytes: Option<u32>,
+    sampler_filter: resonate_rhi::FilterMode,
     error: fn(String) -> SceneRendererError,
 }
 
@@ -408,8 +1135,53 @@ fn destroy_blit_slots(
     }
 }
 
+/// Create a single-mip sampled view for a color or depth texture. The SSAO
+/// passes sample prepass depth, which needs the depth aspect.
+fn create_sampled_source_view(
+    device: &Device,
+    texture: TextureHandle,
+) -> Result<TextureViewHandle, RhiError> {
+    let desc = device.texture_desc(texture)?;
+    if desc.dimension != TextureDimension::D2 {
+        return Err(RhiError::InvalidArgument(
+            "SSAO sources must be 2D textures".to_string(),
+        ));
+    }
+    device.create_texture_view(TextureViewDesc {
+        texture,
+        view_type: TextureViewType::D2,
+        format: None,
+        aspect: if desc.format.is_depth_stencil() {
+            TextureAspect::Depth
+        } else {
+            TextureAspect::Color
+        },
+        base_mip_level: 0,
+        mip_level_count: 1,
+        base_array_layer: 0,
+        array_layer_count: 1,
+    })
+}
+
+/// Copy a `float4` into a little-endian push-constant buffer.
+fn write_vec4(bytes: &mut [u8], offset: usize, values: [f32; 4]) {
+    for (index, value) in values.iter().enumerate() {
+        let start = offset + index * 4;
+        bytes[start..start + 4].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// Build the 64-byte bloom push block: `texel` then one parameter vector.
+fn bloom_push(size: u32, texel: [f32; 2], params0: [f32; 4]) -> Vec<u8> {
+    let mut push = vec![0u8; size as usize];
+    write_vec4(&mut push, 0, [texel[0], texel[1], 0.0, 0.0]);
+    write_vec4(&mut push, 16, params0);
+    push
+}
+
 /// Point every rotated binding set of a fullscreen pass at `texture` and drop
 /// the previously sampled view. `None` leaves the current binding untouched.
+#[allow(clippy::too_many_arguments)]
 fn set_fullscreen_source(
     device: &Device,
     shader: &mut Option<FullscreenShaderState>,
@@ -417,6 +1189,7 @@ fn set_fullscreen_source(
     bound_view: &mut Option<TextureViewHandle>,
     texture: Option<TextureHandle>,
     label: &str,
+    allow_depth: bool,
     error: fn(String) -> SceneRendererError,
 ) -> Result<(), SceneRendererError> {
     let Some(texture) = texture else {
@@ -429,14 +1202,19 @@ fn set_fullscreen_source(
     if texture_desc.dimension != resonate_rhi::TextureDimension::D2 {
         return Err(error(format!("{label} source must be a 2D texture")));
     }
-    if texture_desc.format.is_depth_stencil() {
+    let is_depth = texture_desc.format.is_depth_stencil();
+    if is_depth && !allow_depth {
         return Err(error(format!("{label} source must be a color texture")));
     }
     let new_view = device.create_texture_view(resonate_rhi::TextureViewDesc {
         texture,
         view_type: resonate_rhi::TextureViewType::D2,
         format: None,
-        aspect: resonate_rhi::TextureAspect::Color,
+        aspect: if is_depth {
+            resonate_rhi::TextureAspect::Depth
+        } else {
+            resonate_rhi::TextureAspect::Color
+        },
         base_mip_level: 0,
         mip_level_count: 1,
         base_array_layer: 0,
@@ -578,6 +1356,36 @@ pub struct ForwardSceneRenderer {
     sky_shader: Option<SkyShaderState>,
     sky_pass: Option<PassId>,
     sky_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    cloud_shadow_shader: Option<SkyShaderState>,
+    cloud_shadow_pass: Option<PassId>,
+    cloud_shadow_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    cloud_shadow_texture: Option<TextureHandle>,
+    ssao_shader: Option<FullscreenShaderState>,
+    ssao_pass: Option<PassId>,
+    ssao_blur_shader: Option<DualSourceShaderState>,
+    ssao_blur_pass: Option<PassId>,
+    ssao_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    ssao_blur_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    ssao_depth_resource: Option<ResourceId>,
+    ssao_raw_resource: Option<ResourceId>,
+    ssao_resource: Option<ResourceId>,
+    ssao_depth_texture: Option<TextureHandle>,
+    ssao_depth_view: Option<TextureViewHandle>,
+    ssao_raw_texture: Option<TextureHandle>,
+    ssao_raw_view: Option<TextureViewHandle>,
+    ssao_bound_texture: Option<TextureHandle>,
+    ssao_parameters: SsaoParameters,
+    point_shadow_settings: PointShadowSettings,
+    point_shadow_pass: Option<PassId>,
+    point_shadow_resource: Option<ResourceId>,
+    point_shadow_bound_texture: Option<TextureHandle>,
+    point_shadow_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    bloom_prefilter: FullscreenStage,
+    bloom_down: [FullscreenStage; 2],
+    bloom_up: [DualSourceStage; 2],
+    bloom_composite: DualSourceStage,
+    bloom_parameters: BloomParameters,
+    tonemap_resource: Option<ResourceId>,
     sky_parameters: SkyParameters,
     scene_viewport: Option<ViewportExtent>,
     scene_exposure: f32,
@@ -751,6 +1559,36 @@ impl ForwardSceneRenderer {
             sky_shader: None,
             sky_pass: None,
             sky_pipeline: None,
+            cloud_shadow_shader: None,
+            cloud_shadow_pass: None,
+            cloud_shadow_pipeline: None,
+            cloud_shadow_texture: None,
+            ssao_shader: None,
+            ssao_pass: None,
+            ssao_blur_shader: None,
+            ssao_blur_pass: None,
+            ssao_pipeline: None,
+            ssao_blur_pipeline: None,
+            ssao_depth_resource: None,
+            ssao_raw_resource: None,
+            ssao_resource: None,
+            ssao_depth_texture: None,
+            ssao_depth_view: None,
+            ssao_raw_texture: None,
+            ssao_raw_view: None,
+            ssao_bound_texture: None,
+            ssao_parameters: SsaoParameters::default(),
+            point_shadow_settings: PointShadowSettings::default(),
+            point_shadow_pass: None,
+            point_shadow_resource: None,
+            point_shadow_bound_texture: None,
+            point_shadow_pipeline: None,
+            bloom_prefilter: FullscreenStage::new(),
+            bloom_down: [FullscreenStage::new(), FullscreenStage::new()],
+            bloom_up: [DualSourceStage::new(), DualSourceStage::new()],
+            bloom_composite: DualSourceStage::new(),
+            bloom_parameters: BloomParameters::default(),
+            tonemap_resource: None,
             sky_parameters: SkyParameters::default(),
             scene_viewport: None,
             scene_exposure: 1.0,
@@ -1014,6 +1852,7 @@ impl ForwardSceneRenderer {
             texture_binding: PRESENT_BLIT_TEXTURE_BINDING,
             sampler_binding: PRESENT_BLIT_SAMPLER_BINDING,
             push_bytes: None,
+            sampler_filter: resonate_rhi::FilterMode::Linear,
             error: SceneRendererError::PresentBlit,
         };
         let state = self.create_fullscreen_shader_state(
@@ -1050,6 +1889,7 @@ impl ForwardSceneRenderer {
             &mut self.present_blit_view,
             texture,
             "present blit",
+            false,
             SceneRendererError::PresentBlit,
         )
     }
@@ -1069,6 +1909,7 @@ impl ForwardSceneRenderer {
             texture_binding: TONEMAP_TEXTURE_BINDING,
             sampler_binding: TONEMAP_SAMPLER_BINDING,
             push_bytes: Some(TONEMAP_PUSH_BYTES),
+            sampler_filter: resonate_rhi::FilterMode::Linear,
             error: SceneRendererError::Tonemap,
         };
         let state =
@@ -1095,6 +1936,7 @@ impl ForwardSceneRenderer {
             texture_binding: FXAA_TEXTURE_BINDING,
             sampler_binding: FXAA_SAMPLER_BINDING,
             push_bytes: Some(FXAA_PUSH_BYTES),
+            sampler_filter: resonate_rhi::FilterMode::Linear,
             error: SceneRendererError::Fxaa,
         };
         let state =
@@ -1205,11 +2047,11 @@ impl ForwardSceneRenderer {
         let fragment_module = self
             .pipeline_cache
             .shader_module(device, fragment.to_rhi_shader_module_desc()?)?;
-        // The source is sampled with a clamped linear sampler so the fullscreen
+        // The source is sampled with a clamped sampler so the fullscreen
         // triangle maps it without bleeding at the target edges.
         let sampler_handle = device.create_sampler(SamplerDesc {
-            mag_filter: resonate_rhi::FilterMode::Linear,
-            min_filter: resonate_rhi::FilterMode::Linear,
+            mag_filter: spec.sampler_filter,
+            min_filter: spec.sampler_filter,
             mipmap_filter: resonate_rhi::FilterMode::Nearest,
             address_u: resonate_rhi::AddressMode::ClampToEdge,
             address_v: resonate_rhi::AddressMode::ClampToEdge,
@@ -1242,6 +2084,149 @@ impl ForwardSceneRenderer {
             sampler_binding: sampler.binding,
             sampler: sampler_handle,
             push_stages,
+            push_bytes,
+            slots,
+        })
+    }
+
+    /// Configure the fullscreen pass with two sampled sources used by the SSAO
+    /// blur. Each source has its own sampler filter; the layout must declare
+    /// exactly the two sampled textures and two samplers named in the spec.
+    fn create_dual_source_shader_state(
+        &mut self,
+        device: &Device,
+        vertex: CookedShader,
+        fragment: CookedShader,
+        spec: &DualSourcePassSpec,
+        slot_count: usize,
+    ) -> Result<DualSourceShaderState, SceneRendererError> {
+        let error = spec.error;
+        let label = spec.label;
+        if vertex.stage != ShaderStageKind::Vertex || fragment.stage != ShaderStageKind::Fragment {
+            return Err(error(format!(
+                "{label} shader pair must contain vertex and fragment stages"
+            )));
+        }
+        let merged = ShaderLayoutArtifact::merge(&[&vertex.layout, &fragment.layout])?;
+        let stages = merged.push_constant_stages(0, spec.push_bytes);
+        if stages.is_empty() {
+            return Err(error(format!(
+                "{label} shader push constants must cover {} bytes",
+                spec.push_bytes
+            )));
+        }
+        let push_bytes = merged
+            .push_constants
+            .iter()
+            .filter(|range| range.offset == 0)
+            .map(|range| range.size)
+            .max()
+            .unwrap_or(spec.push_bytes)
+            .max(spec.push_bytes);
+        if merged.bindings.len() != 4 {
+            return Err(error(format!(
+                "{label} shader must declare exactly four bindings, found {}",
+                merged.bindings.len()
+            )));
+        }
+        let mut textures = [(0u32, 0u32); 2];
+        let mut samplers = [(0u32, 0u32); 2];
+        for (index, (texture_name, sampler_name)) in spec.sources.iter().enumerate() {
+            let texture = merged
+                .bindings
+                .iter()
+                .find(|binding| binding.name == *texture_name)
+                .ok_or_else(|| {
+                    error(format!(
+                        "{label} shader is missing texture binding '{texture_name}'"
+                    ))
+                })?;
+            let sampler = merged
+                .bindings
+                .iter()
+                .find(|binding| binding.name == *sampler_name)
+                .ok_or_else(|| {
+                    error(format!(
+                        "{label} shader is missing sampler binding '{sampler_name}'"
+                    ))
+                })?;
+            if texture.kind != BindingKindArtifact::SampledTexture
+                || texture.count != 1
+                || texture.dynamic_offset
+            {
+                return Err(error(format!(
+                    "{label} texture binding '{}' must be a single sampled texture",
+                    texture.name
+                )));
+            }
+            if sampler.kind != BindingKindArtifact::Sampler
+                || sampler.count != 1
+                || sampler.dynamic_offset
+            {
+                return Err(error(format!(
+                    "{label} sampler binding '{}' must be a single sampler",
+                    sampler.name
+                )));
+            }
+            textures[index] = (texture.group, texture.binding);
+            samplers[index] = (sampler.group, sampler.binding);
+        }
+        let binding_layout = self
+            .pipeline_cache
+            .binding_layout(device, merged.to_rhi_binding_layout())?;
+        let pipeline_layout = self
+            .pipeline_cache
+            .pipeline_layout(device, merged.to_rhi_pipeline_layout(binding_layout))?;
+        let vertex_module = self
+            .pipeline_cache
+            .shader_module(device, vertex.to_rhi_shader_module_desc()?)?;
+        let fragment_module = self
+            .pipeline_cache
+            .shader_module(device, fragment.to_rhi_shader_module_desc()?)?;
+        let mut sampler_handles = Vec::with_capacity(2);
+        for filter in spec.filters.iter() {
+            match device.create_sampler(SamplerDesc {
+                mag_filter: *filter,
+                min_filter: *filter,
+                mipmap_filter: resonate_rhi::FilterMode::Nearest,
+                address_u: resonate_rhi::AddressMode::ClampToEdge,
+                address_v: resonate_rhi::AddressMode::ClampToEdge,
+                address_w: resonate_rhi::AddressMode::ClampToEdge,
+                ..SamplerDesc::default()
+            }) {
+                Ok(sampler) => sampler_handles.push(sampler),
+                Err(cause) => {
+                    for sampler in sampler_handles {
+                        let _ = device.destroy_sampler(sampler);
+                    }
+                    return Err(cause.into());
+                }
+            }
+        }
+        let sampler_handles = [sampler_handles[0], sampler_handles[1]];
+        let mut slots = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
+            match device.create_binding_set(binding_layout) {
+                Ok(set) => slots.push(DualSourceBindingSlot { set }),
+                Err(cause) => {
+                    for slot in slots {
+                        let _ = device.destroy_binding_set(slot.set);
+                    }
+                    for sampler in sampler_handles {
+                        let _ = device.destroy_sampler(sampler);
+                    }
+                    return Err(cause.into());
+                }
+            }
+        }
+        Ok(DualSourceShaderState {
+            vertex_module,
+            fragment_module,
+            pipeline_layout,
+            textures,
+            samplers,
+            sampler_handles,
+            push_stages: stages,
             push_bytes,
             slots,
         })
@@ -1377,11 +2362,545 @@ impl ForwardSceneRenderer {
     /// Override the procedural-sky tunables. Ignored until a sky shader is set.
     pub fn set_sky_parameters(&mut self, parameters: SkyParameters) {
         self.sky_parameters = parameters;
+        // The cloud shadow strength and region live in the frame-view block, so
+        // an override applied after the cloud pass was configured must refresh
+        // them before the next recorded frame.
+        if self.cloud_shadow_shader.is_some() {
+            self.frame_view.set_cloud_shadows(
+                true,
+                parameters.cloud_shadow_strength,
+                parameters.cloud_shadow_region,
+            );
+        }
     }
 
     /// Current procedural-sky tunables.
     pub fn sky_parameters(&self) -> SkyParameters {
         self.sky_parameters
+    }
+
+    /// Configure the fullscreen cloud shadow map shader.
+    ///
+    /// The shader must declare the same `frameView` and `skyParams` blocks as
+    /// the sky shader, and the forward shader must expose the cloud shadow
+    /// binding pair. The renderer creates and owns the 128x128 R8Unorm map that
+    /// this pass writes; the preview binds it as the external graph resource.
+    pub fn set_cloud_shadow_shader(
+        &mut self,
+        device: &Device,
+        vertex: CookedShader,
+        fragment: CookedShader,
+    ) -> Result<(), SceneRendererError> {
+        let error = SceneRendererError::CloudShadow;
+        if self.scene_bindings.cloud.is_none() {
+            return Err(error(format!(
+                "forward shader does not declare the '{}'/'{}' cloud shadow bindings",
+                self.binding_names.cloud_shadow_map, self.binding_names.cloud_shadow_sampler
+            )));
+        }
+        if vertex.stage != ShaderStageKind::Vertex || fragment.stage != ShaderStageKind::Fragment {
+            return Err(error(
+                "cloud shadow shader pair must contain vertex and fragment stages".to_string(),
+            ));
+        }
+        let merged = ShaderLayoutArtifact::merge(&[&vertex.layout, &fragment.layout])?;
+        let frame_view_block = merged
+            .parameter_blocks
+            .iter()
+            .find(|block| block.name == SCENE_FRAME_VIEW_BLOCK)
+            .cloned()
+            .ok_or_else(|| {
+                error(format!(
+                    "cloud shadow shader is missing the '{SCENE_FRAME_VIEW_BLOCK}' frame-view block"
+                ))
+            })?;
+        let frame_view_layout = FrameViewLayout::from_block(&frame_view_block)?;
+        let params_block = merged
+            .parameter_blocks
+            .iter()
+            .find(|block| block.name == SKY_PARAMS_BLOCK)
+            .cloned()
+            .ok_or_else(|| {
+                error(format!(
+                    "cloud shadow shader is missing the '{SKY_PARAMS_BLOCK}' parameter block"
+                ))
+            })?;
+        if merged
+            .parameter_block_uniform_binding(&params_block)
+            .is_none()
+        {
+            return Err(error(format!(
+                "cloud shadow parameter block '{SKY_PARAMS_BLOCK}' has no reflected uniform binding"
+            )));
+        }
+        validate_sky_parameter_block(&params_block)?;
+        let binding_layout = self
+            .pipeline_cache
+            .binding_layout(device, merged.to_rhi_binding_layout())?;
+        let pipeline_layout = self
+            .pipeline_cache
+            .pipeline_layout(device, merged.to_rhi_pipeline_layout(binding_layout))?;
+        let vertex_module = self
+            .pipeline_cache
+            .shader_module(device, vertex.to_rhi_shader_module_desc()?)?;
+        let fragment_module = self
+            .pipeline_cache
+            .shader_module(device, fragment.to_rhi_shader_module_desc()?)?;
+        let frame_view = FrameViewResources::create(
+            device,
+            binding_layout,
+            &merged,
+            &frame_view_block,
+            frame_view_layout,
+        )?;
+        let empty = PackedMaterialParameters {
+            data: vec![0u8; params_block.size_bytes as usize],
+            resources: Vec::new(),
+        };
+        let mut params_slots = Vec::with_capacity(SKY_SLOTS);
+        for _ in 0..SKY_SLOTS {
+            match GpuMaterial::create(
+                device,
+                binding_layout,
+                &merged,
+                &params_block,
+                &empty,
+                |binding| {
+                    Err(MaterialError::Gpu {
+                        code: "cloud-shadow.parameter-resource".to_string(),
+                        message: format!(
+                            "cloud shadow parameter block '{SKY_PARAMS_BLOCK}' must not declare resource field '{}'",
+                            binding.name
+                        ),
+                    })
+                },
+            ) {
+                Ok(slot) => params_slots.push(slot),
+                Err(cause) => {
+                    for slot in params_slots {
+                        let _ = slot.destroy(device);
+                    }
+                    let _ = frame_view.destroy(device);
+                    return Err(SceneRendererError::MaterialGpu(cause));
+                }
+            }
+        }
+        let texture = match device.create_texture(TextureDesc {
+            dimension: TextureDimension::D2,
+            width: super::FORWARD_CLOUD_SHADOW_SIZE,
+            height: super::FORWARD_CLOUD_SHADOW_SIZE,
+            depth_or_layers: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::COLOR_ATTACHMENT | TextureUsage::SAMPLED,
+            memory: MemoryKind::DeviceLocal,
+            initial_state: TextureState::new(
+                PipelineStage::NONE,
+                AccessFlags::NONE,
+                TextureLayout::Undefined,
+            ),
+        }) {
+            Ok(texture) => texture,
+            Err(cause) => {
+                for slot in params_slots {
+                    let _ = slot.destroy(device);
+                }
+                let _ = frame_view.destroy(device);
+                return Err(cause.into());
+            }
+        };
+        if let Err(cause) = self.pass_buffers.set_cloud_shadow_texture(device, texture) {
+            let _ = device.destroy_texture(texture);
+            for slot in params_slots {
+                let _ = slot.destroy(device);
+            }
+            let _ = frame_view.destroy(device);
+            return Err(cause.into());
+        }
+        let state = SkyShaderState {
+            vertex_module,
+            fragment_module,
+            pipeline_layout,
+            frame_view,
+            params_block,
+            params_slots,
+        };
+        if let Some(previous) = self.cloud_shadow_shader.replace(state) {
+            previous.destroy(device)?;
+        }
+        if let Some(previous) = self.cloud_shadow_texture.replace(texture) {
+            device.destroy_texture(previous)?;
+        }
+        self.frame_view.set_cloud_shadows(
+            true,
+            self.sky_parameters.cloud_shadow_strength,
+            self.sky_parameters.cloud_shadow_region,
+        );
+        self.cloud_shadow_pipeline = None;
+        Ok(())
+    }
+
+    /// Configure the optional cloud shadow map pass.
+    pub fn set_cloud_shadow_pass(&mut self, pass: Option<PassId>) {
+        self.cloud_shadow_pass = pass;
+    }
+
+    /// Texture handle of the renderer-owned cloud shadow map.
+    pub fn cloud_shadow_texture(&self) -> Option<TextureHandle> {
+        self.cloud_shadow_texture
+    }
+
+    /// Configure the SSAO generation shader.
+    ///
+    /// The shader pair must declare the forward shader's optional
+    /// `ssaoMap`/`ssaoSampler` pair and a single sampled depth texture. It reads
+    /// the prepass depth and writes a half-resolution AO factor. The generation
+    /// shader owns no texture; the depth and AO targets are transient graph
+    /// resources supplied through [`Self::set_ssao_resources`].
+    pub fn set_ssao_shader(
+        &mut self,
+        device: &Device,
+        vertex: CookedShader,
+        fragment: CookedShader,
+    ) -> Result<(), SceneRendererError> {
+        if self.scene_bindings.ssao.is_none() {
+            return Err(SceneRendererError::Ssao(format!(
+                "forward shader does not declare the '{}'/'{}' SSAO bindings",
+                self.binding_names.ssao_map, self.binding_names.ssao_sampler
+            )));
+        }
+        let spec = FullscreenPassSpec {
+            label: "ssao",
+            texture_binding: SSAO_DEPTH_TEXTURE_BINDING,
+            sampler_binding: SSAO_DEPTH_SAMPLER_BINDING,
+            push_bytes: Some(super::FORWARD_SSAO_PUSH_BYTES),
+            sampler_filter: resonate_rhi::FilterMode::Nearest,
+            error: SceneRendererError::Ssao,
+        };
+        let state =
+            self.create_fullscreen_shader_state(device, vertex, fragment, &spec, SSAO_SLOTS)?;
+        if let Some(previous) = self.ssao_shader.replace(state) {
+            previous.destroy(device)?;
+        }
+        self.ssao_pipeline = None;
+        self.refresh_ssao_frame_view();
+        Ok(())
+    }
+
+    /// Configure the depth-aware SSAO blur shader.
+    ///
+    /// The shader must declare the raw AO source (`ssaoSource`) and the depth
+    /// source (`ssaoDepth`). It writes the blurred half-resolution target the
+    /// forward pass samples.
+    pub fn set_ssao_blur_shader(
+        &mut self,
+        device: &Device,
+        vertex: CookedShader,
+        fragment: CookedShader,
+    ) -> Result<(), SceneRendererError> {
+        if self.scene_bindings.ssao.is_none() {
+            return Err(SceneRendererError::Ssao(format!(
+                "forward shader does not declare the '{}'/'{}' SSAO bindings",
+                self.binding_names.ssao_map, self.binding_names.ssao_sampler
+            )));
+        }
+        let spec = DualSourcePassSpec {
+            label: "ssao blur",
+            sources: [
+                (SSAO_DEPTH_TEXTURE_BINDING, SSAO_DEPTH_SAMPLER_BINDING),
+                (
+                    SSAO_BLUR_SOURCE_TEXTURE_BINDING,
+                    SSAO_BLUR_SOURCE_SAMPLER_BINDING,
+                ),
+            ],
+            filters: [
+                resonate_rhi::FilterMode::Nearest,
+                resonate_rhi::FilterMode::Linear,
+            ],
+            push_bytes: super::FORWARD_SSAO_BLUR_PUSH_BYTES,
+            error: SceneRendererError::Ssao,
+        };
+        let state =
+            self.create_dual_source_shader_state(device, vertex, fragment, &spec, SSAO_SLOTS)?;
+        if let Some(previous) = self.ssao_blur_shader.replace(state) {
+            previous.destroy(device)?;
+        }
+        self.ssao_blur_pipeline = None;
+        self.refresh_ssao_frame_view();
+        Ok(())
+    }
+
+    /// Register the transient graph resources the SSAO passes read and write.
+    /// Ids come from [`crate::pipeline::ForwardPipeline`] accessors.
+    pub fn set_ssao_resources(
+        &mut self,
+        depth: Option<ResourceId>,
+        raw: Option<ResourceId>,
+        blurred: Option<ResourceId>,
+    ) {
+        self.ssao_depth_resource = depth;
+        self.ssao_raw_resource = raw;
+        self.ssao_resource = blurred;
+        self.ssao_depth_texture = None;
+        self.ssao_raw_texture = None;
+        self.ssao_bound_texture = None;
+    }
+
+    /// Configure the optional SSAO generation pass.
+    pub fn set_ssao_pass(&mut self, pass: Option<PassId>) {
+        self.ssao_pass = pass;
+    }
+
+    /// Configure the optional SSAO blur pass.
+    pub fn set_ssao_blur_pass(&mut self, pass: Option<PassId>) {
+        self.ssao_blur_pass = pass;
+    }
+
+    /// Override the SSAO tunables. The frame-view flag stays disabled until
+    /// both SSAO shader stages are configured.
+    pub fn set_ssao_parameters(&mut self, parameters: SsaoParameters) {
+        self.ssao_parameters = SsaoParameters {
+            radius: if parameters.radius.is_finite() {
+                parameters.radius.clamp(0.01, 8.0)
+            } else {
+                SsaoParameters::default().radius
+            },
+            bias: if parameters.bias.is_finite() {
+                parameters.bias.clamp(0.0, 1.0)
+            } else {
+                SsaoParameters::default().bias
+            },
+            intensity: if parameters.intensity.is_finite() {
+                parameters.intensity.clamp(0.0, 4.0)
+            } else {
+                SsaoParameters::default().intensity
+            },
+            blur_depth_threshold: if parameters.blur_depth_threshold.is_finite() {
+                parameters.blur_depth_threshold.clamp(0.001, 10.0)
+            } else {
+                SsaoParameters::default().blur_depth_threshold
+            },
+        };
+        self.refresh_ssao_frame_view();
+    }
+
+    /// Current SSAO tunables.
+    pub fn ssao_parameters(&self) -> SsaoParameters {
+        self.ssao_parameters
+    }
+
+    /// Configure the optional point-light shadow pass. The atlas is a
+    /// transient resource owned by the render graph.
+    pub fn set_point_shadow_pass(&mut self, pass: Option<PassId>) {
+        self.point_shadow_pass = pass;
+    }
+
+    /// Point the point-light shadow pass at its transient atlas resource.
+    pub fn set_point_shadow_resource(&mut self, resource: Option<ResourceId>) {
+        self.point_shadow_resource = resource;
+    }
+
+    /// Override the point-light shadow tunables. The settings are clamped to
+    /// 1..=4 lights with a 128 or 256 texel face.
+    pub fn set_point_shadow_settings(&mut self, settings: PointShadowSettings) {
+        self.point_shadow_settings = settings.normalized();
+    }
+
+    /// Current point-light shadow tunables.
+    pub fn point_shadow_settings(&self) -> PointShadowSettings {
+        self.point_shadow_settings
+    }
+
+    /// Configure the six HDR bloom stages from the shared fullscreen vertex
+    /// shader plus one fragment shader per stage kind.
+    ///
+    /// The prefilter and downsample stages sample one texture pair; the two
+    /// upsample stages and the composite sample a coarse and a fine pair.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_bloom_shaders(
+        &mut self,
+        device: &Device,
+        vertex: CookedShader,
+        up_vertex: CookedShader,
+        prefilter: CookedShader,
+        down: CookedShader,
+        up: CookedShader,
+        composite: CookedShader,
+    ) -> Result<(), SceneRendererError> {
+        let single = FullscreenPassSpec {
+            label: "bloom",
+            texture_binding: super::BLOOM_SOURCE_TEXTURE_BINDING,
+            sampler_binding: super::BLOOM_SOURCE_SAMPLER_BINDING,
+            push_bytes: Some(super::FORWARD_BLOOM_PUSH_BYTES),
+            sampler_filter: resonate_rhi::FilterMode::Linear,
+            error: SceneRendererError::Bloom,
+        };
+        let prefilter_state = self.create_fullscreen_shader_state(
+            device,
+            vertex.clone(),
+            prefilter,
+            &single,
+            SSAO_SLOTS,
+        )?;
+        let down0_state = self.create_fullscreen_shader_state(
+            device,
+            vertex.clone(),
+            down.clone(),
+            &single,
+            SSAO_SLOTS,
+        )?;
+        let down1_state =
+            self.create_fullscreen_shader_state(device, vertex.clone(), down, &single, SSAO_SLOTS)?;
+        let dual = DualSourcePassSpec {
+            label: "bloom dual",
+            sources: [
+                (
+                    super::BLOOM_SOURCE_TEXTURE_BINDING,
+                    super::BLOOM_SOURCE_SAMPLER_BINDING,
+                ),
+                (
+                    super::BLOOM_DETAIL_TEXTURE_BINDING,
+                    super::BLOOM_DETAIL_SAMPLER_BINDING,
+                ),
+            ],
+            filters: [
+                resonate_rhi::FilterMode::Linear,
+                resonate_rhi::FilterMode::Linear,
+            ],
+            push_bytes: super::FORWARD_BLOOM_PUSH_BYTES,
+            error: SceneRendererError::Bloom,
+        };
+        let up0_state = self.create_dual_source_shader_state(
+            device,
+            up_vertex.clone(),
+            up.clone(),
+            &dual,
+            SSAO_SLOTS,
+        )?;
+        let up1_state =
+            self.create_dual_source_shader_state(device, up_vertex.clone(), up, &dual, SSAO_SLOTS)?;
+        let composite_state =
+            self.create_dual_source_shader_state(device, up_vertex, composite, &dual, SSAO_SLOTS)?;
+
+        if let Some(previous) = self.bloom_prefilter.shader.replace(prefilter_state) {
+            previous.destroy(device)?;
+        }
+        self.bloom_prefilter.pipeline = None;
+        for (index, state) in [down0_state, down1_state].into_iter().enumerate() {
+            if let Some(previous) = self.bloom_down[index].shader.replace(state) {
+                previous.destroy(device)?;
+            }
+            self.bloom_down[index].pipeline = None;
+        }
+        for (index, state) in [up0_state, up1_state].into_iter().enumerate() {
+            if let Some(previous) = self.bloom_up[index].shader.replace(state) {
+                previous.destroy(device)?;
+            }
+            self.bloom_up[index].pipeline = None;
+        }
+        if let Some(previous) = self.bloom_composite.shader.replace(composite_state) {
+            previous.destroy(device)?;
+        }
+        self.bloom_composite.pipeline = None;
+        Ok(())
+    }
+
+    /// Point the prefilter and composite scene source at the external HDR
+    /// scene color target.
+    pub fn set_bloom_source(
+        &mut self,
+        device: &Device,
+        texture: Option<TextureHandle>,
+    ) -> Result<(), SceneRendererError> {
+        let Some(texture) = texture else {
+            return Ok(());
+        };
+        self.bloom_prefilter.set_source(device, texture)?;
+        self.bloom_composite.set_source(device, 0, texture)?;
+        Ok(())
+    }
+
+    /// Register the bloom graph resources: three mip levels, two upsample
+    /// accumulators and the full-resolution composite read by the tonemap pass.
+    pub fn set_bloom_resources(
+        &mut self,
+        mips: [Option<ResourceId>; 3],
+        upsample: [Option<ResourceId>; 2],
+        composite: Option<ResourceId>,
+    ) {
+        self.bloom_down[0].resource = mips[0];
+        self.bloom_down[1].resource = mips[1];
+        self.bloom_up[0].resources = [mips[2], mips[1]];
+        self.bloom_up[1].resources = [upsample[0], mips[0]];
+        self.bloom_composite.resources = [None, upsample[1]];
+        self.tonemap_resource = composite;
+        for stage in &mut self.bloom_down {
+            stage.texture = None;
+        }
+        for stage in &mut self.bloom_up {
+            stage.textures = [None, None];
+        }
+        self.bloom_composite.textures[1] = None;
+    }
+
+    /// Configure the bloom pass ids in chain order: prefilter, two downsamples,
+    /// two upsamples and the composite.
+    pub fn set_bloom_passes(
+        &mut self,
+        prefilter: Option<PassId>,
+        downsample: [Option<PassId>; 2],
+        upsample: [Option<PassId>; 2],
+        composite: Option<PassId>,
+    ) {
+        self.bloom_prefilter.pass = prefilter;
+        self.bloom_down[0].pass = downsample[0];
+        self.bloom_down[1].pass = downsample[1];
+        self.bloom_up[0].pass = upsample[0];
+        self.bloom_up[1].pass = upsample[1];
+        self.bloom_composite.pass = composite;
+    }
+
+    /// Override the bloom tunables with finite, bounded values.
+    pub fn set_bloom_parameters(&mut self, parameters: BloomParameters) {
+        let defaults = BloomParameters::default();
+        self.bloom_parameters = BloomParameters {
+            threshold: if parameters.threshold.is_finite() {
+                parameters.threshold.clamp(0.0, 64.0)
+            } else {
+                defaults.threshold
+            },
+            knee: if parameters.knee.is_finite() {
+                parameters.knee.clamp(1.0e-4, 16.0)
+            } else {
+                defaults.knee
+            },
+            intensity: if parameters.intensity.is_finite() {
+                parameters.intensity.clamp(0.0, 4.0)
+            } else {
+                defaults.intensity
+            },
+            upsample_weight: if parameters.upsample_weight.is_finite() {
+                parameters.upsample_weight.clamp(0.0, 4.0)
+            } else {
+                defaults.upsample_weight
+            },
+        };
+    }
+
+    /// Current bloom tunables.
+    pub fn bloom_parameters(&self) -> BloomParameters {
+        self.bloom_parameters
+    }
+
+    /// Publish the frame-view SSAO flag from the configured shader state.
+    fn refresh_ssao_frame_view(&mut self) {
+        let enabled = self.ssao_shader.is_some() && self.ssao_blur_shader.is_some();
+        self.frame_view.set_ssao(
+            enabled,
+            self.ssao_parameters.radius,
+            self.ssao_parameters.intensity,
+        );
     }
 
     /// Bind the captured environment texture sampled by the IBL forward
@@ -1448,6 +2967,7 @@ impl ForwardSceneRenderer {
             &mut self.tonemap_view,
             texture,
             "tonemap",
+            false,
             SceneRendererError::Tonemap,
         )
     }
@@ -1467,6 +2987,7 @@ impl ForwardSceneRenderer {
             &mut self.fxaa_view,
             texture,
             "fxaa",
+            false,
             SceneRendererError::Fxaa,
         )
     }
@@ -1607,6 +3128,18 @@ impl ForwardSceneRenderer {
         self.tonemap_pipeline = None;
         self.fxaa_pipeline = None;
         self.sky_pipeline = None;
+        self.cloud_shadow_pipeline = None;
+        self.ssao_pipeline = None;
+        self.ssao_blur_pipeline = None;
+        self.point_shadow_pipeline = None;
+        self.bloom_prefilter.invalidate();
+        for stage in &mut self.bloom_down {
+            stage.invalidate();
+        }
+        for stage in &mut self.bloom_up {
+            stage.invalidate();
+        }
+        self.bloom_composite.invalidate();
         self.pipeline_cache.clear_graphics_pipelines(device)
     }
 
@@ -1720,11 +3253,48 @@ impl ForwardSceneRenderer {
         Ok(pipeline)
     }
 
+    fn ensure_point_shadow_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.point_shadow_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        if self.shadow_shader.is_none() {
+            return Err(RhiError::InvalidArgument(
+                "point shadow pass is configured without a shadow shader".into(),
+            ));
+        }
+        let state = self
+            .shadow_shader
+            .as_ref()
+            .expect("shadow shader checked above");
+        let mut desc = GraphicsPipelineDesc::new(state.pipeline_layout, state.module, render_pass);
+        desc.vertex_buffers = vec![shadow_vertex_layout()];
+        desc.color_targets = Vec::new();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.depth_stencil = Some(DepthStencilState {
+            depth_test: true,
+            depth_write: true,
+            depth_compare: CompareOp::Greater,
+        });
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        // Only this pass targets the point-shadow atlas, so the cached handle
+        // is replaced without invalidating the material pipelines.
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.point_shadow_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
     fn record_shadow(&mut self, context: &RenderPassRecordContext<'_>) -> Result<(), RhiError> {
         let area = context.render_area;
         if area.width == 0 || area.height == 0 {
             return Ok(());
         }
+        self.refresh_forward_bindings(context.device, context.resources)?;
         let Some(packet) = self.packet.as_ref() else {
             return Ok(());
         };
@@ -1759,6 +3329,8 @@ impl ForwardSceneRenderer {
             let frame_slot = self.frame_slot.ok_or_else(|| {
                 RhiError::InvalidArgument("shadow pass requires a frame packet".to_string())
             })?;
+            let point_shadow_data =
+                build_point_shadow_frame(view, self.point_shadow_settings).bytes;
             let prepared = prepare_frame_slots(
                 &mut self.frame_view,
                 &mut self.pass_buffers,
@@ -1772,6 +3344,7 @@ impl ForwardSceneRenderer {
                 self.scene_exposure,
                 indirect_draws,
                 true,
+                &point_shadow_data,
             )?;
             self.prepared_frame = Some(prepared);
             self.prepared_compute = None;
@@ -1829,6 +3402,135 @@ impl ForwardSceneRenderer {
         Ok(())
     }
 
+    fn record_point_shadow(
+        &mut self,
+        context: &RenderPassRecordContext<'_>,
+    ) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        self.refresh_forward_bindings(context.device, context.resources)?;
+        let settings = self.point_shadow_settings.normalized();
+        if !settings.enabled {
+            return Ok(());
+        }
+        let face = settings.face_resolution;
+        let atlas_height = face * 2 * settings.max_lights;
+        if area.width != face * 3 || area.height != atlas_height {
+            return Err(RhiError::InvalidArgument(format!(
+                "point shadow atlas {}x{} does not match a {face} texel 3x2 grid per light",
+                area.width, area.height
+            )));
+        }
+        let Some(packet) = self.packet.as_ref() else {
+            return Ok(());
+        };
+        let Some(view) = packet.primary_view() else {
+            return Ok(());
+        };
+        let push_stages = self
+            .shadow_shader
+            .as_ref()
+            .ok_or_else(|| {
+                RhiError::InvalidArgument(
+                    "point shadow pass is configured without a shadow shader".into(),
+                )
+            })?
+            .push_stages;
+        let pipeline = self
+            .point_shadow_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| {
+                RhiError::InvalidArgument("point shadow pipeline is not initialized".into())
+            })?;
+        let viewport = self.scene_viewport.ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "point shadow pass requires set_scene_viewport before recording".to_string(),
+            )
+        })?;
+        let grid = ClusterGrid::for_viewport(viewport);
+        let prepared = if let Some(prepared) = self.prepared_frame {
+            prepared
+        } else {
+            let indirect_draws = self.cull_dispatched;
+            let shadow_enabled = self.shadow_pass.is_some() && self.shadow_shader.is_some();
+            let frame_slot = self.frame_slot.ok_or_else(|| {
+                RhiError::InvalidArgument("point shadow pass requires a frame packet".to_string())
+            })?;
+            let point_shadow_data =
+                build_point_shadow_frame(view, self.point_shadow_settings).bytes;
+            let prepared = prepare_frame_slots(
+                &mut self.frame_view,
+                &mut self.pass_buffers,
+                &mut self.prepared_pass_slot,
+                context.device,
+                frame_slot,
+                view,
+                viewport,
+                grid,
+                self.tint,
+                self.scene_exposure,
+                indirect_draws,
+                shadow_enabled,
+                &point_shadow_data,
+            )?;
+            self.prepared_frame = Some(prepared);
+            self.prepared_compute = None;
+            self.cull_dispatched = false;
+            prepared
+        };
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        self.pass_buffers
+            .bind_shadow_slot(context.encoder, prepared.pass_buffers_slot)?;
+        let frame = build_point_shadow_frame(view, settings);
+        for (slot, light) in frame.lights.iter().enumerate() {
+            for (face_index, matrix) in light.matrices.iter().enumerate() {
+                let column = face_index as u32 % 3;
+                let row = slot as u32 * 2 + (face_index as u32 / 3);
+                let origin_x = column * face;
+                let origin_y = row * face;
+                context.encoder.set_viewport(Viewport {
+                    x: origin_x as f32,
+                    y: origin_y as f32,
+                    width: face as f32,
+                    height: face as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                })?;
+                context.encoder.set_scissor(Rect2D {
+                    x: origin_x as i32,
+                    y: origin_y as i32,
+                    width: face,
+                    height: face,
+                })?;
+                for (item_index, item) in view
+                    .items
+                    .iter()
+                    .enumerate()
+                    .take(FORWARD_MAX_SCENE_INSTANCES)
+                {
+                    if item.flags & MESH_INSTANCE_CAST_SHADOW == 0 {
+                        continue;
+                    }
+                    let Some(mesh) = self.meshes.get(&item.mesh_asset_id) else {
+                        continue;
+                    };
+                    let push = encode_shadow_push(matrix, item_index as u32);
+                    context.encoder.push_constants(push_stages, 0, &push)?;
+                    context
+                        .encoder
+                        .set_vertex_buffer(0, mesh.vertex_buffer, 0)?;
+                    context
+                        .encoder
+                        .set_index_buffer(mesh.index_buffer, 0, IndexFormat::Uint32)?;
+                    context.encoder.draw_indexed(mesh.index_count, 1, 0, 0, 0)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn record_depth_prepass(
         &mut self,
         context: &RenderPassRecordContext<'_>,
@@ -1837,6 +3539,11 @@ impl ForwardSceneRenderer {
         if area.width == 0 || area.height == 0 {
             return Ok(());
         }
+        // The forward Group 2 sets are shared by every pass that binds the
+        // scene resources, so the AO descriptor must be updated before the
+        // first of them records, not when the forward color pass records: the
+        // depth prepass already referenced the same set in this command list.
+        self.refresh_forward_bindings(context.device, context.resources)?;
         let Some(packet) = self.packet.as_ref() else {
             return Ok(());
         };
@@ -1863,6 +3570,8 @@ impl ForwardSceneRenderer {
             let frame_slot = self.frame_slot.ok_or_else(|| {
                 RhiError::InvalidArgument("scene pass requires a frame packet".to_string())
             })?;
+            let point_shadow_data =
+                build_point_shadow_frame(view, self.point_shadow_settings).bytes;
             let prepared = prepare_frame_slots(
                 &mut self.frame_view,
                 &mut self.pass_buffers,
@@ -1876,6 +3585,7 @@ impl ForwardSceneRenderer {
                 self.scene_exposure,
                 indirect_draws,
                 shadow_enabled,
+                &point_shadow_data,
             )?;
             self.prepared_frame = Some(prepared);
             self.prepared_compute = None;
@@ -1930,6 +3640,7 @@ impl ForwardSceneRenderer {
         if area.width == 0 || area.height == 0 {
             return Ok(());
         }
+        self.refresh_forward_bindings(context.device, context.resources)?;
         let Some(packet) = self.packet.as_ref() else {
             return Ok(());
         };
@@ -1954,6 +3665,8 @@ impl ForwardSceneRenderer {
             let frame_slot = self.frame_slot.ok_or_else(|| {
                 RhiError::InvalidArgument("scene pass requires a frame packet".to_string())
             })?;
+            let point_shadow_data =
+                build_point_shadow_frame(view, self.point_shadow_settings).bytes;
             let prepared = prepare_frame_slots(
                 &mut self.frame_view,
                 &mut self.pass_buffers,
@@ -1967,6 +3680,7 @@ impl ForwardSceneRenderer {
                 self.scene_exposure,
                 indirect_draws,
                 shadow_enabled,
+                &point_shadow_data,
             )?;
             self.prepared_frame = Some(prepared);
             self.prepared_compute = None;
@@ -2135,6 +3849,16 @@ impl ForwardSceneRenderer {
         let area = context.render_area;
         if area.width == 0 || area.height == 0 {
             return Ok(());
+        }
+        // With bloom the tonemap source is the transient composite instead of
+        // the external HDR scene color target.
+        if let Some(resource) = self.tonemap_resource {
+            let texture = context
+                .resources
+                .get(resource)
+                .and_then(|gpu| gpu.as_texture());
+            self.set_tonemap_source(context.device, texture)
+                .map_err(|error| RhiError::InvalidArgument(error.to_string()))?;
         }
         if self.tonemap_view.is_none() {
             return Err(RhiError::InvalidArgument(
@@ -2310,6 +4034,537 @@ impl ForwardSceneRenderer {
         context.encoder.draw(3, 1, 0, 0)
     }
 
+    fn ensure_cloud_shadow_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.cloud_shadow_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        if self.cloud_shadow_pipeline.is_some() {
+            self.invalidate_graphics_pipelines(device)?;
+        }
+        let state = self.cloud_shadow_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "cloud shadow pass is configured without a cloud shadow shader".to_string(),
+            )
+        })?;
+        let render_pass_desc = device.render_pass_desc(render_pass)?;
+        let mut desc =
+            GraphicsPipelineDesc::new(state.pipeline_layout, state.vertex_module, render_pass);
+        desc.fragment_shader = Some(state.fragment_module);
+        desc.color_targets = render_pass_desc
+            .color_attachments
+            .iter()
+            .map(|attachment| ColorTargetState::new(attachment.format))
+            .collect();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.cloud_shadow_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    fn record_cloud_shadow(
+        &mut self,
+        context: &RenderPassRecordContext<'_>,
+    ) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        let Some(packet) = self.packet.as_ref() else {
+            return Ok(());
+        };
+        let Some(view) = packet.primary_view() else {
+            return Ok(());
+        };
+        let pipeline = self
+            .cloud_shadow_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| {
+                RhiError::InvalidArgument("cloud shadow pipeline is not initialized".into())
+            })?;
+        let viewport = ViewportExtent {
+            width: area.width,
+            height: area.height,
+        };
+        let grid = ClusterGrid::for_viewport(viewport);
+        let params = self.sky_parameters;
+        let state = self.cloud_shadow_shader.as_mut().ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "cloud shadow pass is configured without a cloud shadow shader".to_string(),
+            )
+        })?;
+        let slot = state.prepare(
+            context.device,
+            view,
+            grid,
+            viewport,
+            self.tint,
+            self.scene_exposure,
+            &params,
+        )?;
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        state.bind(context.encoder, slot)?;
+        set_scene_viewport(context.encoder, area)?;
+        context.encoder.draw(3, 1, 0, 0)
+    }
+
+    fn record_bloom_prefilter(
+        &mut self,
+        context: &RenderPassRecordContext<'_>,
+    ) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        self.bloom_prefilter
+            .refresh(context.device, context.resources)?;
+        let pipeline = self.bloom_prefilter.ensure_pipeline(
+            &mut self.pipeline_cache,
+            context.device,
+            context.render_pass,
+        )?;
+        let params = self.bloom_parameters;
+        let push_bytes = self
+            .bloom_prefilter
+            .shader
+            .as_ref()
+            .map(|state| state.push_bytes)
+            .unwrap_or(super::FORWARD_BLOOM_PUSH_BYTES);
+        let push = bloom_push(
+            push_bytes,
+            [0.0, 0.0],
+            [params.threshold, params.knee, 1.0, 0.0],
+        );
+        let slot = self.frame_slot.unwrap_or(0) % SSAO_SLOTS;
+        self.bloom_prefilter
+            .record(context.encoder, pipeline, slot, area, &push)
+    }
+
+    fn record_bloom_down(
+        &mut self,
+        context: &RenderPassRecordContext<'_>,
+        index: usize,
+    ) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        let stage = &mut self.bloom_down[index];
+        stage.refresh(context.device, context.resources)?;
+        let pipeline = stage.ensure_pipeline(
+            &mut self.pipeline_cache,
+            context.device,
+            context.render_pass,
+        )?;
+        // The source mip is twice the destination extent, so one source
+        // texel spans half a destination texel. The fragment shader offsets
+        // its four taps by +/-0.5 * texel, which then lands on the source
+        // pixel centres that form the 2x2 box.
+        let push_bytes = stage
+            .shader
+            .as_ref()
+            .map(|state| state.push_bytes)
+            .unwrap_or(super::FORWARD_BLOOM_PUSH_BYTES);
+        let push = bloom_push(
+            push_bytes,
+            [
+                0.5 / area.width.max(1) as f32,
+                0.5 / area.height.max(1) as f32,
+            ],
+            [0.0; 4],
+        );
+        let slot = self.frame_slot.unwrap_or(0) % SSAO_SLOTS;
+        stage.record(context.encoder, pipeline, slot, area, &push)
+    }
+
+    fn record_bloom_up(
+        &mut self,
+        context: &RenderPassRecordContext<'_>,
+        index: usize,
+    ) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        let stage = &mut self.bloom_up[index];
+        stage.refresh(context.device, context.resources)?;
+        let pipeline = stage.ensure_pipeline(
+            &mut self.pipeline_cache,
+            context.device,
+            context.render_pass,
+        )?;
+        let push_bytes = stage
+            .shader
+            .as_ref()
+            .map(|state| state.push_bytes)
+            .unwrap_or(super::FORWARD_BLOOM_PUSH_BYTES);
+        let push = bloom_push(
+            push_bytes,
+            [
+                2.0 / area.width.max(1) as f32,
+                2.0 / area.height.max(1) as f32,
+            ],
+            [self.bloom_parameters.upsample_weight, 0.0, 0.0, 0.0],
+        );
+        let slot = self.frame_slot.unwrap_or(0) % SSAO_SLOTS;
+        stage.record(context.encoder, pipeline, slot, area, &push)
+    }
+
+    fn record_bloom_composite(
+        &mut self,
+        context: &RenderPassRecordContext<'_>,
+    ) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        self.bloom_composite
+            .refresh(context.device, context.resources)?;
+        let pipeline = self.bloom_composite.ensure_pipeline(
+            &mut self.pipeline_cache,
+            context.device,
+            context.render_pass,
+        )?;
+        let push_bytes = self
+            .bloom_composite
+            .shader
+            .as_ref()
+            .map(|state| state.push_bytes)
+            .unwrap_or(super::FORWARD_BLOOM_PUSH_BYTES);
+        let push = bloom_push(
+            push_bytes,
+            [0.0, 0.0],
+            [self.bloom_parameters.intensity, 0.0, 0.0, 0.0],
+        );
+        let slot = self.frame_slot.unwrap_or(0) % SSAO_SLOTS;
+        self.bloom_composite
+            .record(context.encoder, pipeline, slot, area, &push)
+    }
+
+    fn ensure_ssao_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.ssao_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        if self.ssao_pipeline.is_some() {
+            self.invalidate_graphics_pipelines(device)?;
+        }
+        let state = self.ssao_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument("ssao pass is configured without a shader".to_string())
+        })?;
+        let render_pass_desc = device.render_pass_desc(render_pass)?;
+        let mut desc =
+            GraphicsPipelineDesc::new(state.pipeline_layout, state.vertex_module, render_pass);
+        desc.fragment_shader = Some(state.fragment_module);
+        desc.color_targets = render_pass_desc
+            .color_attachments
+            .iter()
+            .map(|attachment| ColorTargetState::new(attachment.format))
+            .collect();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.ssao_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    fn ensure_ssao_blur_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.ssao_blur_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        if self.ssao_blur_pipeline.is_some() {
+            self.invalidate_graphics_pipelines(device)?;
+        }
+        let state = self.ssao_blur_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument("ssao blur pass is configured without a shader".to_string())
+        })?;
+        let render_pass_desc = device.render_pass_desc(render_pass)?;
+        let mut desc =
+            GraphicsPipelineDesc::new(state.pipeline_layout, state.vertex_module, render_pass);
+        desc.fragment_shader = Some(state.fragment_module);
+        desc.color_targets = render_pass_desc
+            .color_attachments
+            .iter()
+            .map(|attachment| ColorTargetState::new(attachment.format))
+            .collect();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.ssao_blur_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    /// Refresh the SSAO pass sources from the graph resources.
+    ///
+    /// Views are recreated only when the transient handle changes, which
+    /// happens after a resolution change and after the frame loop has drained
+    /// in-flight work.
+    fn refresh_ssao_sources(
+        &mut self,
+        device: &Device,
+        resources: &crate::execution::RenderResources,
+    ) -> Result<(), RhiError> {
+        if let Some(resource) = self.ssao_depth_resource
+            && let Some(texture) = resources.get(resource).and_then(|gpu| gpu.as_texture())
+            && self.ssao_depth_texture != Some(texture)
+        {
+            let view = create_sampled_source_view(device, texture)?;
+            if let Some(state) = self.ssao_shader.as_ref()
+                && let Err(error) = state.write_source(device, view)
+            {
+                let _ = device.destroy_texture_view(view);
+                return Err(error);
+            }
+            if let Some(state) = self.ssao_blur_shader.as_ref()
+                && let Err(error) = state.write_source(device, 0, view)
+            {
+                let _ = device.destroy_texture_view(view);
+                return Err(error);
+            }
+            self.ssao_depth_texture = Some(texture);
+            if let Some(previous) = self.ssao_depth_view.replace(view) {
+                device.destroy_texture_view(previous)?;
+            }
+        }
+        if let Some(resource) = self.ssao_raw_resource
+            && let Some(texture) = resources.get(resource).and_then(|gpu| gpu.as_texture())
+            && self.ssao_raw_texture != Some(texture)
+        {
+            let view = create_sampled_source_view(device, texture)?;
+            if let Some(state) = self.ssao_blur_shader.as_ref()
+                && let Err(error) = state.write_source(device, 1, view)
+            {
+                let _ = device.destroy_texture_view(view);
+                return Err(error);
+            }
+            self.ssao_raw_texture = Some(texture);
+            if let Some(previous) = self.ssao_raw_view.replace(view) {
+                device.destroy_texture_view(previous)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Point the forward Group 2 sets at the blurred AO target.
+    fn refresh_ssao_forward_binding(
+        &mut self,
+        device: &Device,
+        resources: &crate::execution::RenderResources,
+    ) -> Result<(), RhiError> {
+        if self.ssao_shader.is_none() || self.ssao_blur_shader.is_none() {
+            return Ok(());
+        }
+        let Some(resource) = self.ssao_resource else {
+            return Ok(());
+        };
+        let Some(texture) = resources.get(resource).and_then(|gpu| gpu.as_texture()) else {
+            return Ok(());
+        };
+        if self.ssao_bound_texture == Some(texture) {
+            return Ok(());
+        }
+        self.pass_buffers.set_ssao_texture(device, texture)?;
+        self.ssao_bound_texture = Some(texture);
+        Ok(())
+    }
+
+    /// Point the forward Group 2 sets at the point-shadow atlas.
+    fn refresh_point_shadow_binding(
+        &mut self,
+        device: &Device,
+        resources: &crate::execution::RenderResources,
+    ) -> Result<(), RhiError> {
+        let Some(resource) = self.point_shadow_resource else {
+            return Ok(());
+        };
+        let Some(texture) = resources.get(resource).and_then(|gpu| gpu.as_texture()) else {
+            return Ok(());
+        };
+        if self.point_shadow_bound_texture == Some(texture) {
+            return Ok(());
+        }
+        self.pass_buffers
+            .set_point_shadow_texture(device, texture)?;
+        self.point_shadow_bound_texture = Some(texture);
+        Ok(())
+    }
+
+    /// Refresh every Group 2 descriptor that depends on a transient target.
+    fn refresh_forward_bindings(
+        &mut self,
+        device: &Device,
+        resources: &crate::execution::RenderResources,
+    ) -> Result<(), RhiError> {
+        self.refresh_ssao_forward_binding(device, resources)?;
+        self.refresh_point_shadow_binding(device, resources)
+    }
+
+    /// Projection terms of the primary view, packed as
+    /// `[P00, P11, P22, P23]`. Returns `None` when the matrix is not a
+    /// standard reverse-Z perspective projection.
+    fn ssao_projection_terms(view: &crate::extract::RenderView) -> Option<[f32; 4]> {
+        let cols = &view.view_proj.cols;
+        let row0 = resonate_math::Vec3::new(cols[0].x, cols[1].x, cols[2].x);
+        let row1 = resonate_math::Vec3::new(cols[0].y, cols[1].y, cols[2].y);
+        let row2 = resonate_math::Vec3::new(cols[0].z, cols[1].z, cols[2].z);
+        let row3 = resonate_math::Vec3::new(cols[0].w, cols[1].w, cols[2].w);
+        let p00 = row0.length();
+        let p11 = row1.length();
+        let p22 = row2.length();
+        let forward_length = row3.length();
+        if !p00.is_finite()
+            || !p11.is_finite()
+            || !p22.is_finite()
+            || p00.abs() < 1.0e-6
+            || p11.abs() < 1.0e-6
+            || (forward_length - 1.0).abs() > 1.0e-2
+        {
+            return None;
+        }
+        let eye = view.world_position;
+        let p23 = cols[3].z - p22 * row3.dot(eye);
+        if !p23.is_finite() {
+            return None;
+        }
+        Some([p00, p11, p22, p23])
+    }
+
+    fn record_ssao(&mut self, context: &RenderPassRecordContext<'_>) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        self.refresh_ssao_sources(context.device, context.resources)?;
+        let Some(packet) = self.packet.as_ref() else {
+            return Ok(());
+        };
+        let Some(view) = packet.primary_view() else {
+            return Ok(());
+        };
+        if self.ssao_depth_view.is_none() {
+            return Err(RhiError::InvalidArgument(
+                "ssao pass requires the prepass depth resource".to_string(),
+            ));
+        }
+        let projection = Self::ssao_projection_terms(view).ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "ssao requires a reverse-Z perspective primary view".to_string(),
+            )
+        })?;
+        let pipeline = self
+            .ssao_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| RhiError::InvalidArgument("ssao pipeline is not initialized".into()))?;
+        let params = self.ssao_parameters;
+        let slot_index = self.frame_slot.unwrap_or(0) % SSAO_SLOTS;
+        let state = self.ssao_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument("ssao pass is configured without a shader".to_string())
+        })?;
+        let texture_group = state.texture_group;
+        let sampler_group = state.sampler_group;
+        let push_stages = state.push_stages;
+        let set = state.slots[slot_index].set;
+        let mut push = vec![0u8; state.push_bytes as usize];
+        write_vec4(&mut push, 0, projection);
+        write_vec4(
+            &mut push,
+            16,
+            [
+                area.width as f32,
+                area.height as f32,
+                params.radius,
+                params.bias,
+            ],
+        );
+        write_vec4(&mut push, 32, [params.intensity, 0.0, -1.0, 0.0]);
+        write_vec4(&mut push, 48, [0.25, 50.0, 100.0, 0.0]);
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        context.encoder.bind_binding_set(texture_group, set, &[])?;
+        if sampler_group != texture_group {
+            context.encoder.bind_binding_set(sampler_group, set, &[])?;
+        }
+        context.encoder.push_constants(push_stages, 0, &push)?;
+        set_scene_viewport(context.encoder, area)?;
+        context.encoder.draw(3, 1, 0, 0)
+    }
+
+    fn record_ssao_blur(&mut self, context: &RenderPassRecordContext<'_>) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        self.refresh_ssao_sources(context.device, context.resources)?;
+        let Some(packet) = self.packet.as_ref() else {
+            return Ok(());
+        };
+        let Some(view) = packet.primary_view() else {
+            return Ok(());
+        };
+        if self.ssao_depth_view.is_none() || self.ssao_raw_view.is_none() {
+            return Err(RhiError::InvalidArgument(
+                "ssao blur pass requires the depth and raw AO resources".to_string(),
+            ));
+        }
+        let projection = Self::ssao_projection_terms(view).ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "ssao blur requires a reverse-Z perspective primary view".to_string(),
+            )
+        })?;
+        let pipeline = self
+            .ssao_blur_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| {
+                RhiError::InvalidArgument("ssao blur pipeline is not initialized".into())
+            })?;
+        let params = self.ssao_parameters;
+        let slot_index = self.frame_slot.unwrap_or(0) % SSAO_SLOTS;
+        let state = self.ssao_blur_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument("ssao blur pass is configured without a shader".to_string())
+        })?;
+        let push_stages = state.push_stages;
+        let set = state.slots[slot_index].set;
+        let texture_group = state.textures[0].0;
+        let second_group = state.textures[1].0;
+        let mut push = vec![0u8; state.push_bytes as usize];
+        write_vec4(&mut push, 0, projection);
+        write_vec4(
+            &mut push,
+            16,
+            [
+                1.0 / area.width.max(1) as f32,
+                1.0 / area.height.max(1) as f32,
+                0.0,
+                0.0,
+            ],
+        );
+        write_vec4(&mut push, 32, [params.blur_depth_threshold, 0.0, -1.0, 0.0]);
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        context.encoder.bind_binding_set(texture_group, set, &[])?;
+        if second_group != texture_group {
+            context.encoder.bind_binding_set(second_group, set, &[])?;
+        }
+        context.encoder.push_constants(push_stages, 0, &push)?;
+        set_scene_viewport(context.encoder, area)?;
+        context.encoder.draw(3, 1, 0, 0)
+    }
+
     pub fn destroy(mut self, device: &Device) -> Result<(), RhiError> {
         self.pipeline = None;
         self.depth_pipeline = None;
@@ -2318,6 +4573,7 @@ impl ForwardSceneRenderer {
         self.tonemap_pipeline = None;
         self.fxaa_pipeline = None;
         self.sky_pipeline = None;
+        self.cloud_shadow_pipeline = None;
         let mut first_error = None;
         for mesh in self.meshes.values() {
             record_error(&mut first_error, mesh.destroy(device));
@@ -2351,6 +4607,32 @@ impl ForwardSceneRenderer {
         if let Some(sky) = self.sky_shader.take() {
             record_error(&mut first_error, sky.destroy(device));
         }
+        if let Some(cloud) = self.cloud_shadow_shader.take() {
+            record_error(&mut first_error, cloud.destroy(device));
+        }
+        if let Some(texture) = self.cloud_shadow_texture.take() {
+            record_error(&mut first_error, device.destroy_texture(texture));
+        }
+        if let Some(ssao) = self.ssao_shader.take() {
+            record_error(&mut first_error, ssao.destroy(device));
+        }
+        if let Some(blur) = self.ssao_blur_shader.take() {
+            record_error(&mut first_error, blur.destroy(device));
+        }
+        if let Some(view) = self.ssao_depth_view.take() {
+            record_error(&mut first_error, device.destroy_texture_view(view));
+        }
+        if let Some(view) = self.ssao_raw_view.take() {
+            record_error(&mut first_error, device.destroy_texture_view(view));
+        }
+        record_error(&mut first_error, self.bloom_prefilter.destroy(device));
+        for stage in self.bloom_down {
+            record_error(&mut first_error, stage.destroy(device));
+        }
+        for stage in self.bloom_up {
+            record_error(&mut first_error, stage.destroy(device));
+        }
+        record_error(&mut first_error, self.bloom_composite.destroy(device));
         record_error(&mut first_error, self.pipeline_cache.destroy(device));
         match first_error {
             Some(error) => Err(error),
@@ -2370,6 +4652,8 @@ impl PassRecorder for ForwardSceneRenderer {
         if !is_cull && !is_cluster {
             return Ok(());
         }
+        // Compute passes can be the first pass to bind the shared scene set.
+        self.refresh_forward_bindings(context.device, context.resources)?;
         if is_cull && self.visibility_cull.is_none() {
             return Err(RhiError::InvalidArgument(
                 "visibility cull pass is configured without a compute shader".to_string(),
@@ -2414,6 +4698,8 @@ impl PassRecorder for ForwardSceneRenderer {
             let frame_slot = self.frame_slot.ok_or_else(|| {
                 RhiError::InvalidArgument("compute scene pass requires a frame packet".to_string())
             })?;
+            let point_shadow_data =
+                build_point_shadow_frame(view, self.point_shadow_settings).bytes;
             let slot = self.pass_buffers.prepare_compute_slot(
                 context.device,
                 frame_slot,
@@ -2423,6 +4709,7 @@ impl PassRecorder for ForwardSceneRenderer {
                 gpu_cluster_build,
                 &self.scratch_index_counts,
                 shadow_enabled,
+                &point_shadow_data,
             )?;
             let prepared = PreparedComputeFrame {
                 frame_number: packet.frame_number,
@@ -2512,6 +4799,52 @@ impl PassRecorder for ForwardSceneRenderer {
             self.ensure_sky_pipeline(context.device, context.render_pass)?;
             return self.record_sky(context);
         }
+        if Some(context.pass) == self.cloud_shadow_pass {
+            self.ensure_cloud_shadow_pipeline(context.device, context.render_pass)?;
+            return self.record_cloud_shadow(context);
+        }
+        if Some(context.pass) == self.ssao_pass {
+            self.ensure_ssao_pipeline(context.device, context.render_pass)?;
+            return self.record_ssao(context);
+        }
+        if Some(context.pass) == self.ssao_blur_pass {
+            self.ensure_ssao_blur_pipeline(context.device, context.render_pass)?;
+            return self.record_ssao_blur(context);
+        }
+        if Some(context.pass) == self.bloom_prefilter.pass {
+            return self.record_bloom_prefilter(context);
+        }
+        if self
+            .bloom_down
+            .iter()
+            .any(|stage| Some(context.pass) == stage.pass)
+        {
+            let index = self
+                .bloom_down
+                .iter()
+                .position(|stage| Some(context.pass) == stage.pass)
+                .unwrap();
+            return self.record_bloom_down(context, index);
+        }
+        if self
+            .bloom_up
+            .iter()
+            .any(|stage| Some(context.pass) == stage.pass)
+        {
+            let index = self
+                .bloom_up
+                .iter()
+                .position(|stage| Some(context.pass) == stage.pass)
+                .unwrap();
+            return self.record_bloom_up(context, index);
+        }
+        if Some(context.pass) == self.bloom_composite.pass {
+            return self.record_bloom_composite(context);
+        }
+        if Some(context.pass) == self.point_shadow_pass {
+            self.ensure_point_shadow_pipeline(context.device, context.render_pass)?;
+            return self.record_point_shadow(context);
+        }
         if context.pass != self.forward_pass {
             return Ok(());
         }
@@ -2534,6 +4867,7 @@ fn prepare_frame_slots(
     exposure: f32,
     indirect_draws: bool,
     shadow_enabled: bool,
+    point_shadow_data: &[u8],
 ) -> Result<PreparedFrame, RhiError> {
     let frame_view_slot = frame_view.prepare_next(device, view, grid, viewport, tint, exposure)?;
     let (pass_buffers_slot, used_prepared) = match prepared_pass_slot.take() {
@@ -2545,7 +4879,15 @@ fn prepare_frame_slots(
             )));
         }
         None => (
-            pass_buffers.prepare_next(device, slot_index, view, viewport, grid, shadow_enabled)?,
+            pass_buffers.prepare_next(
+                device,
+                slot_index,
+                view,
+                viewport,
+                grid,
+                shadow_enabled,
+                point_shadow_data,
+            )?,
             false,
         ),
     };
@@ -2697,6 +5039,29 @@ fn write_sky_vec4(bytes: &mut [u8], offset: u32, values: [f32; 4]) {
     }
 }
 
+/// Write an optional sky parameter field.
+///
+/// Cloud fields were added after the first sky shaders shipped, so a cooked
+/// shader that predates them simply lacks the field; skipping the write keeps
+/// those materials loading with the cloud layer absent instead of failing.
+fn write_optional_sky_vec4(
+    bytes: &mut [u8],
+    block: &ParameterBlockArtifact,
+    name: &str,
+    values: [f32; 4],
+) {
+    if let Some(field) = block.field(name)
+        && let Some(offset) = field.offset
+        && offset as usize + 16 <= bytes.len()
+    {
+        write_sky_vec4(bytes, offset, values);
+    }
+}
+
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
 /// Encode the sky parameter block for one frame.
 ///
 /// The inverse view-projection is recomputed every frame because the camera can
@@ -2754,6 +5119,71 @@ pub(super) fn encode_sky_parameters(
         sky_field_offset(block, "ground")?,
         [gr, gg, gb, 0.0],
     );
+    // Cloud layer fields. The defaults, the material mapping and the shader
+    // evaluation all clamp to the same ranges, so a malformed override cannot
+    // push the noise or transmittance functions out of their valid domain.
+    let cloud_coverage = if params.cloud_enabled {
+        params.cloud_coverage.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cloud_enabled = cloud_coverage > 0.0;
+    write_optional_sky_vec4(
+        &mut bytes,
+        block,
+        "cloudShape",
+        [
+            cloud_coverage,
+            finite_or(params.cloud_density, 1.0).max(0.0),
+            finite_or(params.cloud_layer_height, 900.0).max(1.0),
+            finite_or(params.cloud_layer_thickness, 320.0).max(0.0),
+        ],
+    );
+    write_optional_sky_vec4(
+        &mut bytes,
+        block,
+        "cloudWind",
+        [
+            finite_or(params.cloud_wind[0], 0.0),
+            finite_or(params.cloud_wind[1], 0.0),
+            finite_or(params.cloud_time, 0.0),
+            finite_or(params.cloud_noise_scale, 0.0012).max(1.0e-6),
+        ],
+    );
+    write_optional_sky_vec4(
+        &mut bytes,
+        block,
+        "cloudDetail",
+        [
+            params.cloud_detail.clamp(0.0, 1.0),
+            finite_or(params.cloud_sun_scatter, 0.65).max(0.0),
+            finite_or(params.cloud_horizon_fade, 0.12).max(0.0),
+            params.cloud_shadow_strength.clamp(0.0, 1.0),
+        ],
+    );
+    let [cr, cg, cb] = params.cloud_color;
+    write_optional_sky_vec4(
+        &mut bytes,
+        block,
+        "cloudColor",
+        [
+            finite_or(cr, 0.86).max(0.0),
+            finite_or(cg, 0.89).max(0.0),
+            finite_or(cb, 0.94).max(0.0),
+            0.0,
+        ],
+    );
+    write_optional_sky_vec4(
+        &mut bytes,
+        block,
+        "cloudShadow",
+        [
+            if cloud_enabled { 1.0 } else { 0.0 },
+            finite_or(params.cloud_shadow_region, 320.0).max(1.0),
+            0.0,
+            0.0,
+        ],
+    );
     let inverse = view_proj.inverse().unwrap_or(resonate_math::Mat4::IDENTITY);
     for (index, column) in inverse.cols.iter().enumerate() {
         let name = SKY_PARAMETER_FIELDS[5 + index];
@@ -2769,5 +5199,94 @@ pub(super) fn encode_sky_parameters(
 fn record_error(slot: &mut Option<RhiError>, result: Result<(), RhiError>) {
     if slot.is_none() {
         *slot = result.err();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::{RenderLight, RenderView};
+
+    fn view_with_lights(lights: Vec<RenderLight>) -> RenderView {
+        RenderView {
+            view_id: 0,
+            view_proj: resonate_math::Mat4::IDENTITY,
+            world_position: resonate_math::Vec3::ZERO,
+            clear_color: [0.0; 4],
+            layer_mask: u32::MAX,
+            items: Vec::new(),
+            lights,
+        }
+    }
+
+    fn point(position: [f32; 3], radius: f32, intensity: f32) -> RenderLight {
+        RenderLight::Point {
+            position: resonate_math::Vec3::new(position[0], position[1], position[2]),
+            radius,
+            color: resonate_math::Vec3::new(1.0, 1.0, 1.0),
+            intensity,
+        }
+    }
+
+    fn read_f32(bytes: &[u8], offset: usize) -> f32 {
+        f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn point_shadow_selection_orders_by_influence_and_clamps() {
+        let view = view_with_lights(vec![
+            point([1.0, 0.0, 0.0], 1.0, 1.0),
+            point([2.0, 0.0, 0.0], 1.0, 8.0),
+            point([3.0, 0.0, 0.0], 1.0, 4.0),
+        ]);
+        let settings = PointShadowSettings {
+            enabled: true,
+            max_lights: 9,
+            face_resolution: 512,
+        };
+        let frame = build_point_shadow_frame(&view, settings);
+        let settings = settings.normalized();
+        assert_eq!(settings.max_lights, 4);
+        assert_eq!(settings.face_resolution, 256);
+        assert_eq!(frame.lights.len(), 3);
+        assert_eq!(frame.bytes.len(), FORWARD_POINT_SHADOW_DATA_BYTES as usize);
+
+        let params = |slot: usize| {
+            let base = slot * FORWARD_POINT_SHADOW_ENTRY_BYTES as usize + 384;
+            (
+                read_f32(&frame.bytes, base),
+                read_f32(&frame.bytes, base + 4),
+                read_f32(&frame.bytes, base + 16),
+            )
+        };
+        // The nearest light sits inside its own radius, so it wins; the rest
+        // follow by influence and then by buffer index.
+        assert_eq!(params(0).2, 1.0);
+        assert_eq!(params(1).2, 2.0);
+        assert_eq!(params(2).2, 3.0);
+        assert_eq!(params(0).0 as u32, 256);
+        assert_eq!(params(0).1, 8.0);
+        assert_eq!(
+            read_f32(
+                &frame.bytes,
+                3 * FORWARD_POINT_SHADOW_ENTRY_BYTES as usize + 396
+            ),
+            0.0
+        );
+    }
+
+    #[test]
+    fn point_shadow_selection_is_empty_when_disabled() {
+        let view = view_with_lights(vec![point([1.0, 0.0, 0.0], 1.0, 1.0)]);
+        let frame = build_point_shadow_frame(
+            &view,
+            PointShadowSettings {
+                enabled: false,
+                max_lights: 2,
+                face_resolution: 256,
+            },
+        );
+        assert!(frame.lights.is_empty());
+        assert!(frame.bytes.iter().all(|byte| *byte == 0));
     }
 }

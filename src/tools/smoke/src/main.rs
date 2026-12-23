@@ -281,6 +281,13 @@ window options:
     --sky <mode>        procedural sky background: auto, basic or off
     --ibl <mode>        captured sky environment lighting: auto or off
                         (default auto: basic when the sky assets are available)
+    --ssao <mode>       screen-space ambient occlusion: auto, on or off
+                        (default auto: on for discrete-GPU main/high tiers)
+    --bloom <mode>      HDR bloom: auto, on or off
+                        (default auto: on for discrete-GPU HDR main/high tiers)
+    --point-shadows <mode>
+                        point-light shadow atlas: auto, on or off
+                        (default auto: on for discrete-GPU main/high tiers)
     --dynamic-resolution
                         adapt the internal render scale to the measured frame
                         time; --render-scale then sets the initial scale

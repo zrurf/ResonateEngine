@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::graph::{
     AttachmentRole, DependencyReason, ExecutionPlan, PassId, PassKind, QueueKind,
@@ -163,11 +164,58 @@ pub trait PassRecorder {
 }
 
 /// GPU timestamp query pair recorded around one frame's command work.
+///
+/// When `pass_base_query` is set, each recorded work item additionally brackets
+/// its own work with the consecutive pair `pass_base_query + 2 * item_index`.
+/// The frame pair and the pass pairs must share one query pool whose slot has
+/// room for `2 * (1 + pass_capacity)` queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderTiming {
     pub query_pool: QueryPoolHandle,
     pub start_query: u32,
     pub end_query: u32,
+    pub pass_base_query: Option<u32>,
+}
+
+impl RenderTiming {
+    /// Frame-level timing without per-pass query pairs.
+    pub fn frame(query_pool: QueryPoolHandle, start_query: u32, end_query: u32) -> Self {
+        Self {
+            query_pool,
+            start_query,
+            end_query,
+            pass_base_query: None,
+        }
+    }
+}
+
+/// RenderGraph pass class reported alongside a per-pass GPU duration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassTimingKind {
+    Graphics,
+    Compute,
+    Transfer,
+}
+
+/// GPU duration measured for one recorded RenderGraph work item.
+///
+/// A render-pass group reports one duration covering every pass it merged and
+/// keeps the merged pass names in `passes` in recording order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassGpuTiming {
+    pub name: String,
+    pub kind: PassTimingKind,
+    pub passes: Vec<String>,
+    pub duration: Duration,
+}
+
+/// Timestamp query pair reserved for one recorded work item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimingBracket {
+    pub name: String,
+    pub kind: PassTimingKind,
+    pub passes: Vec<String>,
+    pub first_query: u32,
 }
 
 /// One submitted command list for a queue.
@@ -190,6 +238,7 @@ pub struct ExecutedCommands {
     timeline_fences: Vec<FenceHandle>,
     submissions: Vec<QueueSubmissionRecord>,
     completion: Option<(FenceHandle, u64)>,
+    timing_brackets: Vec<TimingBracket>,
     destroyed: bool,
 }
 
@@ -204,6 +253,12 @@ impl ExecutedCommands {
 
     pub fn timeline_fences(&self) -> &[FenceHandle] {
         &self.timeline_fences
+    }
+
+    /// Per-work-item timestamp query pairs recorded for this frame, in recording
+    /// order. Empty when the frame was submitted without per-pass timing.
+    pub fn timing_brackets(&self) -> &[TimingBracket] {
+        &self.timing_brackets
     }
 
     /// Fence and value that complete all frame work for single-queue plans.
@@ -692,6 +747,7 @@ fn record_frame(
     };
 
     let mut submissions = Vec::new();
+    let mut timing_brackets = Vec::new();
     let mut seen_barriers = BTreeSet::new();
     let single_queue = plan.queue_submissions().len() == 1;
     let total_steps = steps.len();
@@ -829,6 +885,10 @@ fn record_frame(
             } else {
                 None
             };
+        let bracket = timing_bracket_for_item(graph, step.item, timing, step_index);
+        if let Some(bracket) = &bracket {
+            timing_brackets.push(bracket.clone());
+        }
         if let Err(error) = record_item(
             device,
             list,
@@ -843,6 +903,7 @@ fn record_frame(
             timing,
             timing.is_some() && step_index == 0,
             timing.is_some() && single_queue && step_index + 1 == total_steps,
+            bracket.as_ref().map(|bracket| bracket.first_query),
         ) {
             cleanup_command_objects(device, &command_pools, &command_lists, &timeline_fences);
             return Err(error);
@@ -955,6 +1016,7 @@ fn record_frame(
         timeline_fences,
         submissions,
         completion,
+        timing_brackets,
         destroyed: false,
     })
 }
@@ -1027,7 +1089,31 @@ fn record_frame_in_slot(
         write_timing_timestamp(device, list, timing, timing.start_query, queue)?;
     }
     let mut seen_barriers = BTreeSet::new();
-    for step in &steps {
+    let mut timing_brackets = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        let bracket = timing_bracket_for_item(graph, step.item, timing, index);
+        let Some(timing) = timing else {
+            record_work_item(
+                device,
+                list,
+                queue,
+                graph,
+                plan,
+                prepared,
+                resources,
+                recorder,
+                step.item,
+                &mut seen_barriers,
+            )?;
+            continue;
+        };
+        let bracket = match bracket {
+            Some(bracket) => {
+                write_timing_timestamp(device, list, timing, bracket.first_query, queue)?;
+                Some(bracket)
+            }
+            None => None,
+        };
         record_work_item(
             device,
             list,
@@ -1040,6 +1126,10 @@ fn record_frame_in_slot(
             step.item,
             &mut seen_barriers,
         )?;
+        if let Some(bracket) = bracket {
+            write_timing_timestamp(device, list, timing, bracket.first_query + 1, queue)?;
+            timing_brackets.push(bracket);
+        }
     }
     if let Some(timing) = timing {
         write_timing_timestamp(device, list, timing, timing.end_query, queue)?;
@@ -1073,6 +1163,7 @@ fn record_frame_in_slot(
             submission,
         }],
         completion: Some((fence, fence_value)),
+        timing_brackets,
         destroyed: false,
     })
 }
@@ -1734,6 +1825,9 @@ fn item_contains_pass(item: &QueueWorkItem, pass: PassId) -> bool {
 
 /// Record one work item into `list`, bracketing it with the frame's start/end
 /// timestamps when requested. Submission is the caller's responsibility.
+///
+/// `bracket_query` is the first query of the item's own timestamp pair; when
+/// present it is written around the item work inside the same command list.
 #[allow(clippy::too_many_arguments)]
 fn record_item(
     device: &Device,
@@ -1749,10 +1843,14 @@ fn record_item(
     timing: Option<RenderTiming>,
     write_start_timestamp: bool,
     write_end_timestamp: bool,
+    bracket_query: Option<u32>,
 ) -> Result<(), RenderExecutionError> {
     device.begin_command_list(list)?;
     if write_start_timestamp && let Some(timing) = timing {
         write_timing_timestamp(device, list, timing, timing.start_query, queue)?;
+    }
+    if let (Some(timing), Some(query)) = (timing, bracket_query) {
+        write_timing_timestamp(device, list, timing, query, queue)?;
     }
     record_work_item(
         device,
@@ -1766,11 +1864,58 @@ fn record_item(
         item,
         seen_barriers,
     )?;
+    if let (Some(timing), Some(query)) = (timing, bracket_query) {
+        write_timing_timestamp(device, list, timing, query + 1, queue)?;
+    }
     if write_end_timestamp && let Some(timing) = timing {
         write_timing_timestamp(device, list, timing, timing.end_query, queue)?;
     }
     device.end_command_list(list)?;
     Ok(())
+}
+
+/// Build the per-work-item timestamp bracket for `item`.
+///
+/// Returns `None` when the frame did not request per-pass timing, when the
+/// query index overflows, or when the graph no longer holds the pass
+/// descriptors; recording then simply omits that bracket.
+fn timing_bracket_for_item(
+    graph: &RenderGraph,
+    item: &QueueWorkItem,
+    timing: Option<RenderTiming>,
+    index: usize,
+) -> Option<TimingBracket> {
+    let base = timing?.pass_base_query?;
+    let first_query = base.checked_add(u32::try_from(index).ok()?.checked_mul(2)?)?;
+    let (kind, names) = match item {
+        QueueWorkItem::RenderPass { passes, .. } => {
+            let names = passes
+                .iter()
+                .map(|pass| graph.pass(*pass).map(|desc| desc.name.clone()))
+                .collect::<Option<Vec<_>>>()?;
+            (PassTimingKind::Graphics, names)
+        }
+        QueueWorkItem::StandalonePass(pass) => {
+            let desc = graph.pass(*pass)?;
+            let kind = match desc.kind {
+                PassKind::Graphics => PassTimingKind::Graphics,
+                PassKind::Compute => PassTimingKind::Compute,
+                PassKind::Transfer => PassTimingKind::Transfer,
+            };
+            (kind, vec![desc.name.clone()])
+        }
+    };
+    let name = if names.len() == 1 {
+        names[0].clone()
+    } else {
+        format!("group[{}]", names.join(", "))
+    };
+    Some(TimingBracket {
+        name,
+        kind,
+        passes: names,
+        first_query,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

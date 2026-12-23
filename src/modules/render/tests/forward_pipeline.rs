@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use resonate_render::execution::{GpuResource, RenderExecutor, RenderQueues, texture_state_for};
 use resonate_render::graph::{
-    AttachmentLoadOp, AttachmentStoreOp, PassKind, ResourceAccess, ResourceSize, ViewportExtent,
+    AttachmentLoadOp, AttachmentStoreOp, PassKind, ResourceAccess, ResourceId, ResourceSize,
+    ViewportExtent,
 };
 use resonate_render::pipeline::{
     ColorPipeline, ForwardPath, ForwardPipeline, ForwardPipelineConfig, ForwardQuality,
@@ -789,6 +790,538 @@ fn forward_pipeline_without_sky_keeps_forward_color_clear() {
             }
         );
     }
+}
+
+#[test]
+fn forward_pipeline_cloud_shadow_runs_between_shadow_and_forward() {
+    for color_pipeline in [
+        ColorPipeline::Hdr,
+        ColorPipeline::LdrTonemapped,
+        ColorPipeline::LdrDirect,
+    ] {
+        for path in [ForwardPath::SinglePass, ForwardPath::DepthPrepass] {
+            let config =
+                ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+                    .with_path(path)
+                    .with_color_pipeline(color_pipeline)
+                    .with_directional_shadow(true)
+                    .with_sky(true)
+                    .with_clouds(true);
+            let pipeline = ForwardPipeline::build(config).unwrap();
+            let graph = pipeline.graph();
+            let cloud_pass_id = pipeline
+                .cloud_shadow_pass()
+                .expect("cloud shadow pass must exist");
+            let cloud_pass = graph.pass(cloud_pass_id).unwrap();
+            assert_eq!(cloud_pass.name, "forward.cloud-shadow");
+            assert_eq!(cloud_pass.kind, PassKind::Graphics);
+            let resource = pipeline
+                .cloud_shadow_resource()
+                .expect("cloud shadow resource must exist");
+            match cloud_pass.write_access(resource) {
+                Some(ResourceAccess::ColorAttachmentWrite { load, store }) => {
+                    assert_eq!(load, AttachmentLoadOp::Clear);
+                    assert_eq!(store, AttachmentStoreOp::Store);
+                }
+                other => panic!("unexpected cloud shadow write access: {other:?}"),
+            }
+            let forward = graph.pass(pipeline.forward_pass()).unwrap();
+            assert_eq!(
+                forward.read_access(resource),
+                Some(ResourceAccess::SampledRead),
+                "forward color must sample the cloud shadow map"
+            );
+
+            let viewport = ViewportExtent {
+                width: 32,
+                height: 18,
+            };
+            let (plan, _) = pipeline.compile(viewport, &DeviceCaps::null()).unwrap();
+            let order: Vec<_> = plan
+                .passes()
+                .iter()
+                .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+                .collect();
+            let cloud_pos = order
+                .iter()
+                .position(|name| *name == "forward.cloud-shadow")
+                .unwrap();
+            let shadow_pos = order
+                .iter()
+                .position(|name| *name == "forward.shadow")
+                .unwrap();
+            let color_pos = order
+                .iter()
+                .position(|name| *name == "forward.color")
+                .unwrap();
+            assert!(
+                shadow_pos < cloud_pos && cloud_pos < color_pos,
+                "cloud shadow must run after the CSM pass and before forward color ({color_pipeline:?}, {path:?}): {order:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn forward_pipeline_without_clouds_keeps_the_pre_cloud_topology() {
+    for path in [ForwardPath::SinglePass, ForwardPath::DepthPrepass] {
+        let config = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+            .with_path(path)
+            .with_sky(true);
+        let pipeline = ForwardPipeline::build(config).unwrap();
+        assert!(pipeline.cloud_shadow_pass().is_none());
+        assert!(pipeline.cloud_shadow_resource().is_none());
+        let graph = pipeline.graph();
+        assert_eq!(
+            graph.pass_count(),
+            if path == ForwardPath::SinglePass {
+                3
+            } else {
+                4
+            }
+        );
+        let order: Vec<_> = {
+            let viewport = ViewportExtent {
+                width: 32,
+                height: 18,
+            };
+            let (plan, _) = pipeline.compile(viewport, &DeviceCaps::null()).unwrap();
+            plan.passes()
+                .iter()
+                .map(|pass| graph.pass(*pass).unwrap().name.clone())
+                .collect()
+        };
+        assert!(
+            !order.iter().any(|name| name == "forward.cloud-shadow"),
+            "cloud-free topology must stay identical to the pre-cloud pipeline"
+        );
+    }
+}
+
+#[test]
+fn forward_pipeline_ssao_runs_between_depth_prepass_and_forward_color() {
+    let config = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+        .with_path(ForwardPath::DepthPrepass)
+        .with_ssao(true);
+    let pipeline = ForwardPipeline::build(config).unwrap();
+    assert!(pipeline.ssao_enabled());
+    let graph = pipeline.graph();
+    let ssao_pass = pipeline.ssao_pass().expect("ssao generation pass");
+    let blur_pass = pipeline.ssao_blur_pass().expect("ssao blur pass");
+    let raw = pipeline.ssao_raw_resource().expect("raw AO target");
+    let ao = pipeline.ssao_resource().expect("blurred AO target");
+
+    let generation = graph.pass(ssao_pass).unwrap();
+    assert_eq!(generation.name, "forward.ssao");
+    assert_eq!(generation.kind, PassKind::Graphics);
+    assert_eq!(
+        generation.read_access(pipeline.depth_resource()),
+        Some(ResourceAccess::SampledRead),
+        "the generation pass must sample prepass depth"
+    );
+    match generation.write_access(raw) {
+        Some(ResourceAccess::ColorAttachmentWrite { load, .. }) => {
+            assert_eq!(load, AttachmentLoadOp::Clear);
+        }
+        other => panic!("unexpected raw AO write access: {other:?}"),
+    }
+
+    let blur = graph.pass(blur_pass).unwrap();
+    assert_eq!(blur.name, "forward.ssao-blur");
+    assert_eq!(
+        blur.read_access(raw),
+        Some(ResourceAccess::SampledRead),
+        "the blur pass must sample the raw AO result"
+    );
+    assert_eq!(
+        blur.read_access(pipeline.depth_resource()),
+        Some(ResourceAccess::SampledRead),
+        "the depth-aware blur must sample prepass depth"
+    );
+    assert!(blur.writes.contains(&ao));
+
+    let forward = graph.pass(pipeline.forward_pass()).unwrap();
+    assert_eq!(
+        forward.read_access(ao),
+        Some(ResourceAccess::SampledRead),
+        "forward color must sample the blurred AO target"
+    );
+
+    let viewport = ViewportExtent {
+        width: 128,
+        height: 72,
+    };
+    let (plan, resolution) = pipeline.compile(viewport, &DeviceCaps::null()).unwrap();
+    assert_eq!(
+        resolution.resource_format(raw),
+        Some(TextureFormat::R8Unorm)
+    );
+    assert_eq!(resolution.resource_format(ao), Some(TextureFormat::R8Unorm));
+    for resource in [raw, ao] {
+        match resolution.resource_size(resource) {
+            Some(ResourceSize::TextureExtent(extent)) => {
+                assert_eq!((extent.width, extent.height), (64, 36));
+            }
+            other => panic!("unexpected SSAO target size: {other:?}"),
+        }
+    }
+    let order: Vec<_> = plan
+        .passes()
+        .iter()
+        .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+        .collect();
+    let prepass = order
+        .iter()
+        .position(|name| *name == "forward.depth-prepass")
+        .unwrap();
+    let generation = order
+        .iter()
+        .position(|name| *name == "forward.ssao")
+        .unwrap();
+    let blur = order
+        .iter()
+        .position(|name| *name == "forward.ssao-blur")
+        .unwrap();
+    let color = order
+        .iter()
+        .position(|name| *name == "forward.color")
+        .unwrap();
+    assert!(
+        prepass < generation && generation < blur && blur < color,
+        "SSAO must run between the depth prepass and forward color: {order:?}"
+    );
+}
+
+#[test]
+fn forward_pipeline_ssao_is_dropped_on_the_single_pass_path() {
+    let config = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+        .with_path(ForwardPath::SinglePass)
+        .with_ssao(true);
+    let pipeline = ForwardPipeline::build(config).unwrap();
+    assert!(
+        !pipeline.ssao_enabled(),
+        "SinglePass cannot sample prepass depth and must drop SSAO"
+    );
+    assert!(pipeline.ssao_pass().is_none());
+    assert!(pipeline.ssao_blur_pass().is_none());
+    assert!(pipeline.ssao_raw_resource().is_none());
+    assert!(pipeline.ssao_resource().is_none());
+    assert_eq!(pipeline.graph().pass_count(), 2);
+}
+
+#[test]
+fn forward_pipeline_without_ssao_keeps_the_pre_ssao_topology() {
+    let config = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+        .with_path(ForwardPath::DepthPrepass);
+    let pipeline = ForwardPipeline::build(config).unwrap();
+    assert!(!pipeline.ssao_enabled());
+    let graph = pipeline.graph();
+    assert_eq!(graph.pass_count(), 3);
+    let (plan, _) = pipeline
+        .compile(
+            ViewportExtent {
+                width: 32,
+                height: 18,
+            },
+            &DeviceCaps::null(),
+        )
+        .unwrap();
+    assert!(
+        plan.passes().iter().all(|pass| {
+            let name = graph.pass(*pass).unwrap().name.as_str();
+            name != "forward.ssao" && name != "forward.ssao-blur"
+        }),
+        "disabled SSAO must not add passes"
+    );
+}
+
+#[test]
+fn forward_pipeline_bloom_runs_after_color_and_before_tonemap() {
+    let config = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+        .with_path(ForwardPath::DepthPrepass)
+        .with_color_pipeline(ColorPipeline::Hdr)
+        .with_bloom(true);
+    let pipeline = ForwardPipeline::build(config).unwrap();
+    assert!(pipeline.bloom_enabled());
+    let graph = pipeline.graph();
+    let prefilter = pipeline.bloom_prefilter_pass().expect("bloom prefilter");
+    let downs = pipeline.bloom_down_passes();
+    let ups = pipeline.bloom_up_passes();
+    let composite = pipeline.bloom_composite_pass().expect("bloom composite");
+    let mips = pipeline.bloom_mip_resources();
+    let up_resources = pipeline.bloom_up_resources();
+    let hdr = pipeline
+        .hdr_scene_color_resource()
+        .expect("HDR scene color");
+
+    assert_eq!(
+        graph.pass(prefilter).unwrap().name,
+        "forward.bloom-prefilter"
+    );
+    assert_eq!(
+        graph.pass(prefilter).unwrap().read_access(hdr),
+        Some(ResourceAccess::SampledRead)
+    );
+    assert_eq!(
+        graph
+            .pass(downs[0].unwrap())
+            .unwrap()
+            .read_access(mips[0].unwrap()),
+        Some(ResourceAccess::SampledRead)
+    );
+    assert_eq!(
+        graph
+            .pass(ups[0].unwrap())
+            .unwrap()
+            .read_access(mips[2].unwrap()),
+        Some(ResourceAccess::SampledRead)
+    );
+    assert_eq!(
+        graph
+            .pass(ups[1].unwrap())
+            .unwrap()
+            .read_access(up_resources[0].unwrap()),
+        Some(ResourceAccess::SampledRead)
+    );
+    assert_eq!(
+        graph.pass(composite).unwrap().read_access(hdr),
+        Some(ResourceAccess::SampledRead)
+    );
+
+    let tonemap = graph.pass(pipeline.tonemap_pass().unwrap()).unwrap();
+    assert_eq!(
+        tonemap.read_access(pipeline.bloom_composite_resource().unwrap()),
+        Some(ResourceAccess::SampledRead),
+        "tonemap must read the bloom composite instead of raw HDR color"
+    );
+
+    let extent = ViewportExtent {
+        width: 128,
+        height: 72,
+    };
+    let (plan, resolution) = pipeline.compile(extent, &DeviceCaps::null()).unwrap();
+    let bloom_targets: [(ResourceId, (u32, u32)); 6] = [
+        (mips[0].unwrap(), (64, 36)),
+        (mips[1].unwrap(), (32, 18)),
+        (mips[2].unwrap(), (16, 9)),
+        (up_resources[0].unwrap(), (32, 18)),
+        (up_resources[1].unwrap(), (64, 36)),
+        (pipeline.bloom_composite_resource().unwrap(), (128, 72)),
+    ];
+    for (resource, expected) in bloom_targets {
+        assert_eq!(
+            resolution.resource_format(resource),
+            Some(TextureFormat::Rgba16Float)
+        );
+        match resolution.resource_size(resource) {
+            Some(ResourceSize::TextureExtent(size)) => {
+                assert_eq!((size.width, size.height), expected);
+            }
+            other => panic!("unexpected bloom target size: {other:?}"),
+        }
+    }
+    let order: Vec<_> = plan
+        .passes()
+        .iter()
+        .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+        .collect();
+    let color = order
+        .iter()
+        .position(|name| *name == "forward.color")
+        .unwrap();
+    let bloom = order
+        .iter()
+        .position(|name| *name == "forward.bloom-prefilter")
+        .unwrap();
+    let tonemap_index = order
+        .iter()
+        .position(|name| *name == "forward.tonemap")
+        .unwrap();
+    assert!(
+        color < bloom && bloom < tonemap_index,
+        "bloom must sit between forward color and tonemap: {order:?}"
+    );
+}
+
+#[test]
+fn forward_pipeline_drops_bloom_on_ldr_paths() {
+    let config = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+        .with_path(ForwardPath::DepthPrepass)
+        .with_color_pipeline(ColorPipeline::LdrTonemapped)
+        .with_bloom(true);
+    let pipeline = ForwardPipeline::build(config).unwrap();
+    assert!(!pipeline.bloom_enabled());
+    assert!(pipeline.bloom_prefilter_pass().is_none());
+    assert!(pipeline.bloom_composite_resource().is_none());
+    assert!(pipeline.bloom_down_passes().iter().all(Option::is_none));
+}
+
+#[test]
+fn forward_pipeline_without_bloom_keeps_the_pre_bloom_topology() {
+    let config = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+        .with_path(ForwardPath::DepthPrepass)
+        .with_color_pipeline(ColorPipeline::Hdr);
+    let pipeline = ForwardPipeline::build(config).unwrap();
+    assert!(!pipeline.bloom_enabled());
+    let graph = pipeline.graph();
+    let tonemap = graph.pass(pipeline.tonemap_pass().unwrap()).unwrap();
+    assert_eq!(
+        tonemap.read_access(pipeline.hdr_scene_color_resource().unwrap()),
+        Some(ResourceAccess::SampledRead)
+    );
+    let (plan, _) = pipeline
+        .compile(
+            ViewportExtent {
+                width: 128,
+                height: 72,
+            },
+            &DeviceCaps::null(),
+        )
+        .unwrap();
+    assert!(
+        plan.passes()
+            .iter()
+            .all(|pass| { !graph.pass(*pass).unwrap().name.starts_with("forward.bloom") })
+    );
+}
+
+#[test]
+fn forward_pipeline_point_shadows_render_before_forward_color() {
+    let config = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+        .with_path(ForwardPath::DepthPrepass)
+        .with_color_pipeline(ColorPipeline::Hdr)
+        .with_point_shadows(true, 4, 128);
+    let pipeline = ForwardPipeline::build(config).unwrap();
+    assert!(pipeline.point_shadows_enabled());
+    let graph = pipeline.graph();
+    let pass = pipeline.point_shadow_pass().expect("point shadow pass");
+    let atlas = pipeline
+        .point_shadow_atlas_resource()
+        .expect("point shadow atlas");
+    assert_eq!(graph.pass(pass).unwrap().name, "forward.point-shadow");
+    assert_eq!(
+        graph.pass(pass).unwrap().write_access(atlas),
+        Some(ResourceAccess::DepthStencilAttachmentWrite {
+            load: AttachmentLoadOp::Clear,
+            store: AttachmentStoreOp::Store,
+        })
+    );
+    assert_eq!(
+        graph
+            .pass(pipeline.forward_pass())
+            .unwrap()
+            .read_access(atlas),
+        Some(ResourceAccess::SampledRead),
+        "forward color must sample the point shadow atlas"
+    );
+    let (plan, resolution) = pipeline
+        .compile(
+            ViewportExtent {
+                width: 128,
+                height: 72,
+            },
+            &DeviceCaps::null(),
+        )
+        .unwrap();
+    assert_eq!(
+        resolution.resource_format(atlas),
+        Some(TextureFormat::D32Float)
+    );
+    match resolution.resource_size(atlas) {
+        Some(ResourceSize::TextureExtent(size)) => {
+            assert_eq!((size.width, size.height), (384, 1024));
+        }
+        other => panic!("unexpected point shadow atlas size: {other:?}"),
+    }
+    let order: Vec<_> = plan
+        .passes()
+        .iter()
+        .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+        .collect();
+    let shadow = order
+        .iter()
+        .position(|name| *name == "forward.point-shadow")
+        .unwrap();
+    let color = order
+        .iter()
+        .position(|name| *name == "forward.color")
+        .unwrap();
+    assert!(
+        shadow < color,
+        "point shadows must render before forward color: {order:?}"
+    );
+}
+
+#[test]
+fn forward_pipeline_clamps_point_shadow_settings() {
+    let high = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+        .with_path(ForwardPath::DepthPrepass)
+        .with_point_shadows(true, 9, 512);
+    let pipeline = ForwardPipeline::build(high).unwrap();
+    let atlas = pipeline.point_shadow_atlas_resource().unwrap();
+    let (_, resolution) = pipeline
+        .compile(
+            ViewportExtent {
+                width: 64,
+                height: 64,
+            },
+            &DeviceCaps::null(),
+        )
+        .unwrap();
+    match resolution.resource_size(atlas) {
+        Some(ResourceSize::TextureExtent(size)) => {
+            assert_eq!((size.width, size.height), (768, 2048));
+        }
+        other => panic!("unexpected point shadow atlas size: {other:?}"),
+    }
+
+    let low = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+        .with_path(ForwardPath::DepthPrepass)
+        .with_point_shadows(true, 0, 64);
+    let pipeline = ForwardPipeline::build(low).unwrap();
+    let atlas = pipeline.point_shadow_atlas_resource().unwrap();
+    let (_, resolution) = pipeline
+        .compile(
+            ViewportExtent {
+                width: 64,
+                height: 64,
+            },
+            &DeviceCaps::null(),
+        )
+        .unwrap();
+    match resolution.resource_size(atlas) {
+        Some(ResourceSize::TextureExtent(size)) => {
+            assert_eq!((size.width, size.height), (384, 256));
+        }
+        other => panic!("unexpected point shadow atlas size: {other:?}"),
+    }
+}
+
+#[test]
+fn forward_pipeline_without_point_shadows_keeps_the_previous_topology() {
+    let config = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+        .with_path(ForwardPath::DepthPrepass);
+    let pipeline = ForwardPipeline::build(config).unwrap();
+    assert!(!pipeline.point_shadows_enabled());
+    assert!(pipeline.point_shadow_pass().is_none());
+    assert!(pipeline.point_shadow_atlas_resource().is_none());
+    let graph = pipeline.graph();
+    let (plan, _) = pipeline
+        .compile(
+            ViewportExtent {
+                width: 128,
+                height: 72,
+            },
+            &DeviceCaps::null(),
+        )
+        .unwrap();
+    assert!(plan.passes().iter().all(|pass| {
+        !graph
+            .pass(*pass)
+            .unwrap()
+            .name
+            .starts_with("forward.point-shadow")
+    }));
 }
 
 #[test]

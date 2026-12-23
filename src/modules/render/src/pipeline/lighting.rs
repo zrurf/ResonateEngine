@@ -26,7 +26,8 @@ use crate::graph::ViewportExtent;
 
 use super::scene::SceneRendererError;
 use super::scene_bindings::{
-    SceneBindingLayout, SceneEnvironmentBindings, SceneStorageBinding, VisibilityCullBindings,
+    SceneBindingLayout, SceneCloudBindings, SceneEnvironmentBindings, ScenePointShadowBindings,
+    SceneSsaoBindings, SceneStorageBinding, VisibilityCullBindings,
 };
 
 /// Screen-space tile edge in pixels (may be increased for very large viewports).
@@ -291,6 +292,7 @@ struct LightingSlot {
     instances: BufferHandle,
     indirect: BufferHandle,
     shadow_data: Option<BufferHandle>,
+    point_shadow_data: Option<BufferHandle>,
     binding_set: BindingSetHandle,
     compute_binding_set: Option<BindingSetHandle>,
     cull_binding_set: Option<BindingSetHandle>,
@@ -328,6 +330,12 @@ impl LightingSlot {
             }
         }
         if let Some(buffer) = self.shadow_data
+            && let Err(error) = device.destroy_buffer(buffer)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        if let Some(buffer) = self.point_shadow_data
             && let Err(error) = device.destroy_buffer(buffer)
             && first_error.is_none()
         {
@@ -456,12 +464,333 @@ impl EnvironmentBindingResources {
     }
 }
 
+/// Group 2 cloud shadow resources bound into every pass slot.
+///
+/// The renderer creates the cloud shadow map with the renderer, but the pass
+/// binding sets are created earlier. A 1x1 fully lit placeholder keeps every
+/// descriptor valid in between, so a missing cloud pass degrades to "no cloud
+/// shadow" instead of an unbound descriptor or a black scene.
+struct CloudShadowBindingResources {
+    bindings: SceneCloudBindings,
+    sampler: SamplerHandle,
+    placeholder_texture: TextureHandle,
+    /// View currently written into the pass binding sets; owned here.
+    bound_view: TextureViewHandle,
+}
+
+impl CloudShadowBindingResources {
+    fn create(
+        device: &Device,
+        queue: QueueHandle,
+        bindings: SceneCloudBindings,
+    ) -> Result<Self, RhiError> {
+        let placeholder_texture = device.create_texture(TextureDesc {
+            dimension: TextureDimension::D2,
+            width: 1,
+            height: 1,
+            depth_or_layers: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::SAMPLED,
+            memory: MemoryKind::DeviceLocal,
+            initial_state: TextureState::new(
+                PipelineStage::NONE,
+                AccessFlags::NONE,
+                TextureLayout::Undefined,
+            ),
+        })?;
+        let view = match device.create_texture_view(TextureViewDesc {
+            texture: placeholder_texture,
+            view_type: TextureViewType::D2,
+            format: None,
+            aspect: TextureAspect::Color,
+            base_mip_level: 0,
+            mip_level_count: 1,
+            base_array_layer: 0,
+            array_layer_count: 1,
+        }) {
+            Ok(view) => view,
+            Err(error) => {
+                let _ = device.destroy_texture(placeholder_texture);
+                return Err(error);
+            }
+        };
+        if let Err(error) =
+            transition_placeholder_to_shader_read(device, queue, placeholder_texture)
+        {
+            let _ = device.destroy_texture_view(view);
+            let _ = device.destroy_texture(placeholder_texture);
+            return Err(error);
+        }
+        // The forward pass reads the map with the surface world position, so
+        // the lookup is continuous; clamp-to-edge keeps positions just outside
+        // the region from wrapping to the opposite side.
+        let sampler = match device.create_sampler(SamplerDesc {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            address_w: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
+        }) {
+            Ok(sampler) => sampler,
+            Err(error) => {
+                let _ = device.destroy_texture_view(view);
+                let _ = device.destroy_texture(placeholder_texture);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            bindings,
+            sampler,
+            placeholder_texture,
+            bound_view: view,
+        })
+    }
+
+    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+        let mut first_error = device.destroy_sampler(self.sampler).err();
+        if let Err(error) = device.destroy_texture_view(self.bound_view)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        if let Err(error) = device.destroy_texture(self.placeholder_texture)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Group 2 blurred-SSAO resources bound into every pass slot.
+///
+/// The AO target itself is a transient graph texture that only exists once the
+/// SSAO passes are recorded, so the pass binding sets start on a 1x1
+/// placeholder. The forward shader only samples the descriptor when the
+/// frame-view SSAO flag is set, which the renderer enables together with the
+/// real target, so the placeholder content is never read.
+struct SsaoBindingResources {
+    bindings: SceneSsaoBindings,
+    sampler: SamplerHandle,
+    placeholder_texture: TextureHandle,
+    /// View currently written into the pass binding sets; owned here.
+    bound_view: TextureViewHandle,
+}
+
+impl SsaoBindingResources {
+    fn create(
+        device: &Device,
+        queue: QueueHandle,
+        bindings: SceneSsaoBindings,
+    ) -> Result<Self, RhiError> {
+        let placeholder_texture = device.create_texture(TextureDesc {
+            dimension: TextureDimension::D2,
+            width: 1,
+            height: 1,
+            depth_or_layers: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::SAMPLED,
+            memory: MemoryKind::DeviceLocal,
+            initial_state: TextureState::new(
+                PipelineStage::NONE,
+                AccessFlags::NONE,
+                TextureLayout::Undefined,
+            ),
+        })?;
+        let view = match device.create_texture_view(TextureViewDesc {
+            texture: placeholder_texture,
+            view_type: TextureViewType::D2,
+            format: None,
+            aspect: TextureAspect::Color,
+            base_mip_level: 0,
+            mip_level_count: 1,
+            base_array_layer: 0,
+            array_layer_count: 1,
+        }) {
+            Ok(view) => view,
+            Err(error) => {
+                let _ = device.destroy_texture(placeholder_texture);
+                return Err(error);
+            }
+        };
+        if let Err(error) =
+            transition_placeholder_to_shader_read(device, queue, placeholder_texture)
+        {
+            let _ = device.destroy_texture_view(view);
+            let _ = device.destroy_texture(placeholder_texture);
+            return Err(error);
+        }
+        // The AO map is sampled with the full-resolution screen position, so
+        // the half-resolution result is upsampled with linear filtering.
+        let sampler = match device.create_sampler(SamplerDesc {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            address_w: AddressMode::ClampToEdge,
+            ..SamplerDesc::default()
+        }) {
+            Ok(sampler) => sampler,
+            Err(error) => {
+                let _ = device.destroy_texture_view(view);
+                let _ = device.destroy_texture(placeholder_texture);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            bindings,
+            sampler,
+            placeholder_texture,
+            bound_view: view,
+        })
+    }
+
+    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+        let mut first_error = device.destroy_sampler(self.sampler).err();
+        if let Err(error) = device.destroy_texture_view(self.bound_view)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        if let Err(error) = device.destroy_texture(self.placeholder_texture)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Maximum number of point lights that receive a shadow atlas slot.
+pub const FORWARD_MAX_POINT_SHADOWS: u32 = 4;
+
+/// Bytes of one point-shadow data entry: six face matrices, one parameter
+/// vector and one position/radius vector.
+pub const FORWARD_POINT_SHADOW_ENTRY_BYTES: u32 = 416;
+
+/// Size of the `pointShadowData` storage buffer consumed by the forward shader.
+pub const FORWARD_POINT_SHADOW_DATA_BYTES: u32 =
+    FORWARD_MAX_POINT_SHADOWS * FORWARD_POINT_SHADOW_ENTRY_BYTES;
+
+/// Group 2 point-shadow resources bound into every pass slot.
+struct PointShadowBindingResources {
+    bindings: ScenePointShadowBindings,
+    sampler: SamplerHandle,
+    placeholder_texture: TextureHandle,
+    bound_view: TextureViewHandle,
+}
+
+impl PointShadowBindingResources {
+    fn create(
+        device: &Device,
+        queue: QueueHandle,
+        bindings: ScenePointShadowBindings,
+    ) -> Result<Self, RhiError> {
+        let placeholder_texture = device.create_texture(TextureDesc {
+            dimension: TextureDimension::D2,
+            width: 1,
+            height: 1,
+            depth_or_layers: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            format: TextureFormat::D32Float,
+            usage: TextureUsage::SAMPLED,
+            memory: MemoryKind::DeviceLocal,
+            initial_state: TextureState::new(
+                PipelineStage::NONE,
+                AccessFlags::NONE,
+                TextureLayout::Undefined,
+            ),
+        })?;
+        let view = match device.create_texture_view(TextureViewDesc {
+            texture: placeholder_texture,
+            view_type: TextureViewType::D2,
+            format: None,
+            aspect: TextureAspect::Depth,
+            base_mip_level: 0,
+            mip_level_count: 1,
+            base_array_layer: 0,
+            array_layer_count: 1,
+        }) {
+            Ok(view) => view,
+            Err(error) => {
+                let _ = device.destroy_texture(placeholder_texture);
+                return Err(error);
+            }
+        };
+        if let Err(error) =
+            transition_placeholder_to_shader_read(device, queue, placeholder_texture)
+        {
+            let _ = device.destroy_texture_view(view);
+            let _ = device.destroy_texture(placeholder_texture);
+            return Err(error);
+        }
+        let sampler = match device.create_sampler(SamplerDesc {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Nearest,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            address_w: AddressMode::ClampToEdge,
+            compare: Some(CompareOp::GreaterOrEqual),
+            ..SamplerDesc::default()
+        }) {
+            Ok(sampler) => sampler,
+            Err(error) => {
+                let _ = device.destroy_texture_view(view);
+                let _ = device.destroy_texture(placeholder_texture);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            bindings,
+            sampler,
+            placeholder_texture,
+            bound_view: view,
+        })
+    }
+
+    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+        let mut first_error = device.destroy_sampler(self.sampler).err();
+        if let Err(error) = device.destroy_texture_view(self.bound_view)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        if let Err(error) = device.destroy_texture(self.placeholder_texture)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Triple-buffered Group 2 storage resources shared by one forward pass.
 pub(crate) struct ScenePassResources {
     slots: [LightingSlot; FORWARD_LIGHTING_SLOTS],
     shadow_maps: Option<[ShadowMapSlot; FORWARD_LIGHTING_SLOTS]>,
     shadow_sampler: Option<SamplerHandle>,
     environment: Option<EnvironmentBindingResources>,
+    cloud_shadow: Option<CloudShadowBindingResources>,
+    ssao: Option<SsaoBindingResources>,
+    point_shadow: Option<PointShadowBindingResources>,
     pass_group: u32,
     compute_binding_layout: Option<BindingLayoutHandle>,
     cull_binding_layout: Option<BindingLayoutHandle>,
@@ -512,6 +841,71 @@ impl ScenePassResources {
             }
             None => None,
         };
+        let cloud_shadow = match bindings.cloud {
+            Some(cloud) => match CloudShadowBindingResources::create(device, queue, cloud) {
+                Ok(resources) => Some(resources),
+                Err(error) => {
+                    if let Some(maps) = shadow_maps {
+                        destroy_shadow_maps(device, maps)?;
+                    }
+                    if let Some(sampler) = shadow_sampler {
+                        let _ = device.destroy_sampler(sampler);
+                    }
+                    if let Some(environment) = environment {
+                        let _ = environment.destroy(device);
+                    }
+                    return Err(error.into());
+                }
+            },
+            None => None,
+        };
+        let ssao = match bindings.ssao {
+            Some(ssao) => match SsaoBindingResources::create(device, queue, ssao) {
+                Ok(resources) => Some(resources),
+                Err(error) => {
+                    if let Some(maps) = shadow_maps {
+                        destroy_shadow_maps(device, maps)?;
+                    }
+                    if let Some(sampler) = shadow_sampler {
+                        let _ = device.destroy_sampler(sampler);
+                    }
+                    if let Some(environment) = environment {
+                        let _ = environment.destroy(device);
+                    }
+                    if let Some(cloud) = cloud_shadow {
+                        let _ = cloud.destroy(device);
+                    }
+                    return Err(error.into());
+                }
+            },
+            None => None,
+        };
+        let point_shadow = match bindings.point_shadow {
+            Some(point_shadow) => {
+                match PointShadowBindingResources::create(device, queue, point_shadow) {
+                    Ok(resources) => Some(resources),
+                    Err(error) => {
+                        if let Some(maps) = shadow_maps {
+                            destroy_shadow_maps(device, maps)?;
+                        }
+                        if let Some(sampler) = shadow_sampler {
+                            let _ = device.destroy_sampler(sampler);
+                        }
+                        if let Some(environment) = environment {
+                            let _ = environment.destroy(device);
+                        }
+                        if let Some(cloud) = cloud_shadow {
+                            let _ = cloud.destroy(device);
+                        }
+                        if let Some(ssao) = ssao {
+                            let _ = ssao.destroy(device);
+                        }
+                        return Err(error.into());
+                    }
+                }
+            }
+            None => None,
+        };
         for (slot_index, _) in (0..FORWARD_LIGHTING_SLOTS).enumerate() {
             match create_slot(
                 device,
@@ -521,6 +915,9 @@ impl ScenePassResources {
                 shadow_maps.as_ref(),
                 shadow_sampler,
                 environment.as_ref(),
+                cloud_shadow.as_ref(),
+                ssao.as_ref(),
+                point_shadow.as_ref(),
             ) {
                 Ok(slot) => created.push(slot),
                 Err(error) => {
@@ -536,6 +933,15 @@ impl ScenePassResources {
                     if let Some(environment) = environment {
                         let _ = environment.destroy(device);
                     }
+                    if let Some(cloud) = cloud_shadow {
+                        let _ = cloud.destroy(device);
+                    }
+                    if let Some(ssao) = ssao {
+                        let _ = ssao.destroy(device);
+                    }
+                    if let Some(point_shadow) = point_shadow {
+                        let _ = point_shadow.destroy(device);
+                    }
                     return Err(error.into());
                 }
             }
@@ -548,6 +954,9 @@ impl ScenePassResources {
             shadow_maps,
             shadow_sampler,
             environment,
+            cloud_shadow,
+            ssao,
+            point_shadow,
             pass_group: bindings.pass_group,
             compute_binding_layout: None,
             cull_binding_layout: None,
@@ -637,9 +1046,194 @@ impl ScenePassResources {
         device.destroy_texture_view(previous)
     }
 
+    /// Point every pass binding set at the renderer-owned cloud shadow map.
+    ///
+    /// Replacing the view while recorded work still references the binding
+    /// sets is rejected by the RHI under validation, so the renderer installs
+    /// the map before the first submitted frame.
+    pub fn set_cloud_shadow_texture(
+        &mut self,
+        device: &Device,
+        texture: TextureHandle,
+    ) -> Result<(), RhiError> {
+        let Some(cloud) = self.cloud_shadow.as_mut() else {
+            return Ok(());
+        };
+        let desc = device.texture_desc(texture)?;
+        if desc.dimension != TextureDimension::D2 {
+            return Err(RhiError::InvalidArgument(
+                "cloud shadow map must be a 2D texture".to_string(),
+            ));
+        }
+        if desc.format != TextureFormat::R8Unorm {
+            return Err(RhiError::InvalidArgument(
+                "cloud shadow map must use R8Unorm".to_string(),
+            ));
+        }
+        let view = device.create_texture_view(TextureViewDesc {
+            texture,
+            view_type: TextureViewType::D2,
+            format: None,
+            aspect: TextureAspect::Color,
+            base_mip_level: 0,
+            mip_level_count: 1,
+            base_array_layer: 0,
+            array_layer_count: 1,
+        })?;
+        let writes = [
+            BindingSetWrite::new(
+                cloud.bindings.map.group,
+                cloud.bindings.map.binding,
+                0,
+                BindingResource::TextureView(view),
+            ),
+            BindingSetWrite::new(
+                cloud.bindings.sampler.group,
+                cloud.bindings.sampler.binding,
+                0,
+                BindingResource::Sampler(cloud.sampler),
+            ),
+        ];
+        for slot in &self.slots {
+            if let Err(error) = device.update_binding_set(slot.binding_set, &writes) {
+                let _ = device.destroy_texture_view(view);
+                return Err(error);
+            }
+        }
+        let previous = std::mem::replace(&mut cloud.bound_view, view);
+        device.destroy_texture_view(previous)
+    }
+
+    /// Point every pass binding set at the blurred SSAO target.
+    ///
+    /// The renderer recreates the transient AO target only when the resolution
+    /// changes, after the frame loop has drained in-flight work, so replacing
+    /// the view is safe at that point.
+    pub fn set_ssao_texture(
+        &mut self,
+        device: &Device,
+        texture: TextureHandle,
+    ) -> Result<(), RhiError> {
+        let Some(ssao) = self.ssao.as_mut() else {
+            return Ok(());
+        };
+        let desc = device.texture_desc(texture)?;
+        if desc.dimension != TextureDimension::D2 {
+            return Err(RhiError::InvalidArgument(
+                "SSAO map must be a 2D texture".to_string(),
+            ));
+        }
+        if desc.format != TextureFormat::R8Unorm {
+            return Err(RhiError::InvalidArgument(
+                "SSAO map must use R8Unorm".to_string(),
+            ));
+        }
+        let view = device.create_texture_view(TextureViewDesc {
+            texture,
+            view_type: TextureViewType::D2,
+            format: None,
+            aspect: TextureAspect::Color,
+            base_mip_level: 0,
+            mip_level_count: 1,
+            base_array_layer: 0,
+            array_layer_count: 1,
+        })?;
+        let writes = [
+            BindingSetWrite::new(
+                ssao.bindings.map.group,
+                ssao.bindings.map.binding,
+                0,
+                BindingResource::TextureView(view),
+            ),
+            BindingSetWrite::new(
+                ssao.bindings.sampler.group,
+                ssao.bindings.sampler.binding,
+                0,
+                BindingResource::Sampler(ssao.sampler),
+            ),
+        ];
+        for slot in &self.slots {
+            if let Err(error) = device.update_binding_set(slot.binding_set, &writes) {
+                let _ = device.destroy_texture_view(view);
+                return Err(error);
+            }
+        }
+        let previous = std::mem::replace(&mut ssao.bound_view, view);
+        device.destroy_texture_view(previous)
+    }
+
+    /// Point every pass binding set at the point-light shadow atlas.
+    pub fn set_point_shadow_texture(
+        &mut self,
+        device: &Device,
+        texture: TextureHandle,
+    ) -> Result<(), RhiError> {
+        let Some(point_shadow) = self.point_shadow.as_mut() else {
+            return Ok(());
+        };
+        let desc = device.texture_desc(texture)?;
+        if desc.dimension != TextureDimension::D2 {
+            return Err(RhiError::InvalidArgument(
+                "point shadow atlas must be a 2D texture".to_string(),
+            ));
+        }
+        if !desc.format.is_depth_stencil() {
+            return Err(RhiError::InvalidArgument(
+                "point shadow atlas must use a depth format".to_string(),
+            ));
+        }
+        let view = device.create_texture_view(TextureViewDesc {
+            texture,
+            view_type: TextureViewType::D2,
+            format: None,
+            aspect: TextureAspect::Depth,
+            base_mip_level: 0,
+            mip_level_count: 1,
+            base_array_layer: 0,
+            array_layer_count: 1,
+        })?;
+        let writes = [
+            BindingSetWrite::new(
+                point_shadow.bindings.map.group,
+                point_shadow.bindings.map.binding,
+                0,
+                BindingResource::TextureView(view),
+            ),
+            BindingSetWrite::new(
+                point_shadow.bindings.sampler.group,
+                point_shadow.bindings.sampler.binding,
+                0,
+                BindingResource::Sampler(point_shadow.sampler),
+            ),
+        ];
+        for slot in &self.slots {
+            if let Err(error) = device.update_binding_set(slot.binding_set, &writes) {
+                let _ = device.destroy_texture_view(view);
+                return Err(error);
+            }
+        }
+        let previous = std::mem::replace(&mut point_shadow.bound_view, view);
+        device.destroy_texture_view(previous)
+    }
+
+    /// Upload the selected point-light shadow data for one frame slot.
+    pub(crate) fn write_point_shadow_data(
+        &self,
+        device: &Device,
+        slot_index: usize,
+        bytes: &[u8],
+    ) -> Result<(), RhiError> {
+        let Some(buffer) = self.slots[slot_index].point_shadow_data else {
+            return Ok(());
+        };
+        debug_assert_eq!(bytes.len(), FORWARD_POINT_SHADOW_DATA_BYTES as usize);
+        write_buffer(device, buffer, bytes)
+    }
+
     /// Build cluster/instance data for `view` and upload it into `slot_index`.
     /// The caller owns frame-slot selection so the same slot is shared with
     /// the renderer-owned shadow map atlas.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_next(
         &mut self,
         device: &Device,
@@ -648,8 +1242,10 @@ impl ScenePassResources {
         viewport: ViewportExtent,
         grid: ClusterGrid,
         shadow_enabled: bool,
+        point_shadow_data: &[u8],
     ) -> Result<usize, RhiError> {
         self.write_shadow_data(device, slot_index, view, shadow_enabled)?;
+        self.write_point_shadow_data(device, slot_index, point_shadow_data)?;
         let slot = &self.slots[slot_index];
 
         let point_light_count = encode_point_lights(
@@ -706,8 +1302,10 @@ impl ScenePassResources {
         gpu_cluster_build: bool,
         mesh_index_counts: &[u32],
         shadow_enabled: bool,
+        point_shadow_data: &[u8],
     ) -> Result<PreparedComputeSlot, RhiError> {
         self.write_shadow_data(device, slot_index, view, shadow_enabled)?;
+        self.write_point_shadow_data(device, slot_index, point_shadow_data)?;
         let slot = &self.slots[slot_index];
         let point_light_count = encode_point_lights(
             view,
@@ -1107,6 +1705,24 @@ impl ScenePassResources {
         {
             first_error = Some(error);
         }
+        if let Some(cloud) = self.cloud_shadow
+            && let Err(error) = cloud.destroy(device)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        if let Some(ssao) = self.ssao
+            && let Err(error) = ssao.destroy(device)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        if let Some(point_shadow) = self.point_shadow
+            && let Err(error) = point_shadow.destroy(device)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -1259,6 +1875,7 @@ fn transition_placeholder_to_shader_read(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_slot(
     device: &Device,
     binding_layout: BindingLayoutHandle,
@@ -1267,6 +1884,9 @@ fn create_slot(
     shadow_maps: Option<&[ShadowMapSlot; FORWARD_LIGHTING_SLOTS]>,
     shadow_sampler: Option<SamplerHandle>,
     environment: Option<&EnvironmentBindingResources>,
+    cloud_shadow: Option<&CloudShadowBindingResources>,
+    ssao: Option<&SsaoBindingResources>,
+    point_shadow: Option<&PointShadowBindingResources>,
 ) -> Result<LightingSlot, RhiError> {
     let mut buffers: Vec<BufferHandle> = Vec::with_capacity(6);
     let result = (|| -> Result<LightingSlot, RhiError> {
@@ -1295,6 +1915,22 @@ fn create_slot(
         let shadow_data = if bindings.shadow.is_some() {
             let buffer = device.create_buffer(BufferDesc {
                 size: SHADOW_DATA_BYTES,
+                usage: BufferUsage::STORAGE,
+                memory: MemoryKind::Upload,
+                initial_state: BufferState::new(PipelineStage::NONE, AccessFlags::NONE),
+            })?;
+            buffers.push(buffer);
+            Some(buffer)
+        } else {
+            None
+        };
+        let point_shadow_data = if bindings
+            .point_shadow
+            .as_ref()
+            .is_some_and(|point_shadow| point_shadow.data.is_some())
+        {
+            let buffer = device.create_buffer(BufferDesc {
+                size: FORWARD_POINT_SHADOW_DATA_BYTES as u64,
                 usage: BufferUsage::STORAGE,
                 memory: MemoryKind::Upload,
                 initial_state: BufferState::new(PipelineStage::NONE, AccessFlags::NONE),
@@ -1363,6 +1999,60 @@ fn create_slot(
                 BindingResource::Sampler(environment.sampler),
             ));
         }
+        if let Some(cloud) = cloud_shadow {
+            writes.push(BindingSetWrite::new(
+                cloud.bindings.map.group,
+                cloud.bindings.map.binding,
+                0,
+                BindingResource::TextureView(cloud.bound_view),
+            ));
+            writes.push(BindingSetWrite::new(
+                cloud.bindings.sampler.group,
+                cloud.bindings.sampler.binding,
+                0,
+                BindingResource::Sampler(cloud.sampler),
+            ));
+        }
+        if let Some(ssao) = ssao {
+            writes.push(BindingSetWrite::new(
+                ssao.bindings.map.group,
+                ssao.bindings.map.binding,
+                0,
+                BindingResource::TextureView(ssao.bound_view),
+            ));
+            writes.push(BindingSetWrite::new(
+                ssao.bindings.sampler.group,
+                ssao.bindings.sampler.binding,
+                0,
+                BindingResource::Sampler(ssao.sampler),
+            ));
+        }
+        if let (Some(point_shadow), Some(data)) = (point_shadow, point_shadow_data) {
+            if let Some(data_binding) = point_shadow.bindings.data {
+                writes.push(BindingSetWrite::new(
+                    data_binding.group,
+                    data_binding.binding,
+                    0,
+                    BindingResource::Buffer {
+                        buffer: data,
+                        offset: 0,
+                        size: FORWARD_POINT_SHADOW_DATA_BYTES as u64,
+                    },
+                ));
+            }
+            writes.push(BindingSetWrite::new(
+                point_shadow.bindings.map.group,
+                point_shadow.bindings.map.binding,
+                0,
+                BindingResource::TextureView(point_shadow.bound_view),
+            ));
+            writes.push(BindingSetWrite::new(
+                point_shadow.bindings.sampler.group,
+                point_shadow.bindings.sampler.binding,
+                0,
+                BindingResource::Sampler(point_shadow.sampler),
+            ));
+        }
         if let Err(error) = device.update_binding_set(binding_set, &writes) {
             let _ = device.destroy_binding_set(binding_set);
             return Err(error);
@@ -1374,6 +2064,7 @@ fn create_slot(
             instances: buffers[3],
             indirect: buffers[4],
             shadow_data,
+            point_shadow_data,
             binding_set,
             compute_binding_set: None,
             cull_binding_set: None,

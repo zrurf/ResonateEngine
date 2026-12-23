@@ -19,25 +19,31 @@ pub use environment::{
 pub use lighting::{
     FORWARD_CLUSTER_BUILD_PUSH_BYTES, FORWARD_CLUSTER_DEPTH_SLICES, FORWARD_CLUSTER_TILE_SIZE,
     FORWARD_INDIRECT_COMMAND_BYTES, FORWARD_MAX_CLUSTER_LIGHT_INDICES, FORWARD_MAX_CLUSTERS,
-    FORWARD_MAX_POINT_LIGHTS, FORWARD_MAX_SCENE_INSTANCES, FORWARD_SHADOW_ATLAS_WIDTH,
+    FORWARD_MAX_POINT_LIGHTS, FORWARD_MAX_POINT_SHADOWS, FORWARD_MAX_SCENE_INSTANCES,
+    FORWARD_POINT_SHADOW_DATA_BYTES, FORWARD_POINT_SHADOW_ENTRY_BYTES, FORWARD_SHADOW_ATLAS_WIDTH,
     FORWARD_SHADOW_CASCADE_COUNT, FORWARD_SHADOW_DATA_BYTES, FORWARD_SHADOW_MAP_SIZE,
     FORWARD_SHADOW_PUSH_BYTES, FORWARD_VISIBILITY_CULL_PUSH_BYTES,
 };
 pub use scene::{
-    FORWARD_SCENE_FRAME_VIEW_SLOTS, FORWARD_SCENE_PUSH_BYTES, FXAA_PUSH_BYTES,
-    FXAA_SAMPLER_BINDING, FXAA_TEXTURE_BINDING, ForwardSceneRenderer, GpuMesh,
-    PRESENT_BLIT_SAMPLER_BINDING, PRESENT_BLIT_TEXTURE_BINDING, SKY_PARAMS_BLOCK,
-    SceneRendererError, SkyParameters, TONEMAP_PUSH_BYTES, TONEMAP_SAMPLER_BINDING,
+    BLOOM_DETAIL_SAMPLER_BINDING, BLOOM_DETAIL_TEXTURE_BINDING, BLOOM_SOURCE_SAMPLER_BINDING,
+    BLOOM_SOURCE_TEXTURE_BINDING, BloomParameters, FORWARD_SCENE_FRAME_VIEW_SLOTS,
+    FORWARD_SCENE_PUSH_BYTES, FXAA_PUSH_BYTES, FXAA_SAMPLER_BINDING, FXAA_TEXTURE_BINDING,
+    ForwardSceneRenderer, GpuMesh, PRESENT_BLIT_SAMPLER_BINDING, PRESENT_BLIT_TEXTURE_BINDING,
+    PointShadowSettings, SKY_PARAMS_BLOCK, SSAO_BLUR_SOURCE_SAMPLER_BINDING,
+    SSAO_BLUR_SOURCE_TEXTURE_BINDING, SSAO_DEPTH_SAMPLER_BINDING, SSAO_DEPTH_TEXTURE_BINDING,
+    SceneRendererError, SkyParameters, SsaoParameters, TONEMAP_PUSH_BYTES, TONEMAP_SAMPLER_BINDING,
     TONEMAP_TEXTURE_BINDING,
 };
 pub use scene_bindings::{
     ClusterBuildBindings, FrameViewFieldOffsets, FrameViewLayout,
     SCENE_CLUSTER_LIGHT_INDICES_BINDING, SCENE_CLUSTERS_BINDING, SCENE_ENVIRONMENT_MAP_BINDING,
     SCENE_ENVIRONMENT_SAMPLER_BINDING, SCENE_FRAME_VIEW_BLOCK, SCENE_INDIRECT_COMMANDS_BINDING,
-    SCENE_POINT_LIGHTS_BINDING, SCENE_SCENE_INSTANCES_BINDING, SCENE_SHADOW_DATA_BINDING,
-    SCENE_SHADOW_MAP_BINDING, SCENE_SHADOW_SAMPLER_BINDING, SceneBindingError, SceneBindingLayout,
-    SceneBindingNames, SceneEnvironmentBindings, SceneSamplerBinding, SceneShadowBindings,
-    SceneStorageBinding, SceneTextureBinding, VisibilityCullBindings,
+    SCENE_POINT_LIGHTS_BINDING, SCENE_POINT_SHADOW_DATA_BINDING, SCENE_POINT_SHADOW_MAP_BINDING,
+    SCENE_POINT_SHADOW_SAMPLER_BINDING, SCENE_SCENE_INSTANCES_BINDING, SCENE_SHADOW_DATA_BINDING,
+    SCENE_SHADOW_MAP_BINDING, SCENE_SHADOW_SAMPLER_BINDING, SCENE_SSAO_MAP_BINDING,
+    SCENE_SSAO_SAMPLER_BINDING, SceneBindingError, SceneBindingLayout, SceneBindingNames,
+    SceneEnvironmentBindings, ScenePointShadowBindings, SceneSamplerBinding, SceneShadowBindings,
+    SceneSsaoBindings, SceneStorageBinding, SceneTextureBinding, VisibilityCullBindings,
 };
 
 use resonate_rhi::{Device, DeviceCaps, TextureFormat};
@@ -113,10 +119,41 @@ pub struct ForwardPipelineConfig {
     pub color_pipeline: ColorPipeline,
     pub fxaa: bool,
     pub sky: bool,
+    pub clouds: bool,
+    pub ssao: bool,
+    pub bloom: bool,
+    pub point_shadows: bool,
+    /// Number of point lights that receive a shadow atlas slot (1..=4).
+    pub point_shadow_max_lights: u32,
+    /// Square face size of the point-shadow atlas (128 or 256).
+    pub point_shadow_face_resolution: u32,
 }
 
 /// Scene-color format used by the HDR forward variant.
 pub const FORWARD_HDR_SCENE_COLOR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+
+/// Edge length of the low-resolution cloud shadow map.
+///
+/// The map covers a fixed world-space region around the camera. 128 texels keep
+/// the projection soft enough to hide the resolution while staying negligible
+/// for every device tier.
+pub const FORWARD_CLOUD_SHADOW_SIZE: u32 = 128;
+
+/// Format of the half-resolution SSAO generation and blur targets.
+pub const FORWARD_SSAO_FORMAT: TextureFormat = TextureFormat::R8Unorm;
+
+/// Byte size of the SSAO generation push constant block: the projected
+/// perspective terms plus one screen/shading parameter vector per `float4`.
+pub const FORWARD_SSAO_PUSH_BYTES: u32 = 64;
+
+/// Byte size of the depth-aware SSAO blur push constant block.
+pub const FORWARD_SSAO_BLUR_PUSH_BYTES: u32 = 64;
+
+/// Format of the HDR bloom mip chain and composite targets.
+pub const FORWARD_BLOOM_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+
+/// Byte size of each bloom pass push constant block.
+pub const FORWARD_BLOOM_PUSH_BYTES: u32 = 64;
 
 impl ForwardPipelineConfig {
     pub const fn new(color_format: TextureFormat, depth_format: TextureFormat) -> Self {
@@ -132,6 +169,12 @@ impl ForwardPipelineConfig {
             color_pipeline: ColorPipeline::LdrDirect,
             fxaa: false,
             sky: false,
+            clouds: false,
+            ssao: false,
+            bloom: false,
+            point_shadows: false,
+            point_shadow_max_lights: 2,
+            point_shadow_face_resolution: 256,
         }
     }
 
@@ -152,6 +195,12 @@ impl ForwardPipelineConfig {
             color_pipeline: ColorPipeline::LdrDirect,
             fxaa: false,
             sky: false,
+            clouds: false,
+            ssao: false,
+            bloom: false,
+            point_shadows: false,
+            point_shadow_max_lights: 2,
+            point_shadow_face_resolution: 256,
         }
     }
 
@@ -227,6 +276,53 @@ impl ForwardPipelineConfig {
         self
     }
 
+    /// Insert the low-resolution cloud shadow map pass and let the forward
+    /// pass sample it. The map multiplies the directional light shadow; it
+    /// never replaces the CSM atlas.
+    pub const fn with_clouds(mut self, enabled: bool) -> Self {
+        self.clouds = enabled;
+        self
+    }
+
+    /// Insert the half-resolution SSAO pair (AO generation and depth-aware
+    /// blur) between the depth prepass and the forward color pass. SSAO reads
+    /// the prepass depth, so the request is dropped on the single-pass path;
+    /// [`ForwardPipeline::ssao_pass`] reports the effective state.
+    pub const fn with_ssao(mut self, enabled: bool) -> Self {
+        self.ssao = enabled;
+        self
+    }
+
+    /// Insert the HDR bloom chain between the forward color pass and the
+    /// exposure/tonemap resolve. Bloom needs half-float scene color, so the
+    /// request is dropped on every LDR path; [`ForwardPipeline::bloom_pass`]
+    /// reports the effective state.
+    pub const fn with_bloom(mut self, enabled: bool) -> Self {
+        self.bloom = enabled;
+        self
+    }
+
+    /// Insert the point-light shadow atlas pass before the forward color pass.
+    /// `max_lights` is clamped to 1..=4 and `face_resolution` snapshots to the
+    /// supported 128 or 256 texel face size.
+    pub const fn with_point_shadows(
+        mut self,
+        enabled: bool,
+        max_lights: u32,
+        face_resolution: u32,
+    ) -> Self {
+        self.point_shadows = enabled;
+        self.point_shadow_max_lights = if max_lights < 1 {
+            1
+        } else if max_lights > 4 {
+            4
+        } else {
+            max_lights
+        };
+        self.point_shadow_face_resolution = if face_resolution <= 128 { 128 } else { 256 };
+        self
+    }
+
     /// Pick a supported depth format from `caps`, preferring D32Float.
     pub fn preferred_depth_format(caps: &DeviceCaps) -> Option<TextureFormat> {
         [TextureFormat::D32Float, TextureFormat::D24UnormS8Uint]
@@ -247,6 +343,21 @@ pub struct ForwardPipeline {
     visibility_cull_pass: Option<PassId>,
     shadow_pass: Option<PassId>,
     shadow_map_resource: Option<ResourceId>,
+    cloud_shadow_pass: Option<PassId>,
+    cloud_shadow_resource: Option<ResourceId>,
+    ssao_pass: Option<PassId>,
+    ssao_blur_pass: Option<PassId>,
+    ssao_raw_resource: Option<ResourceId>,
+    ssao_resource: Option<ResourceId>,
+    point_shadow_pass: Option<PassId>,
+    point_shadow_atlas_resource: Option<ResourceId>,
+    bloom_prefilter_pass: Option<PassId>,
+    bloom_down_passes: [Option<PassId>; 2],
+    bloom_up_passes: [Option<PassId>; 2],
+    bloom_composite_pass: Option<PassId>,
+    bloom_mip_resources: [Option<ResourceId>; 3],
+    bloom_up_resources: [Option<ResourceId>; 2],
+    bloom_composite_resource: Option<ResourceId>,
     sky_pass: Option<PassId>,
     hdr_scene_color_resource: Option<ResourceId>,
     scene_color_resource: Option<ResourceId>,
@@ -259,7 +370,7 @@ pub struct ForwardPipeline {
 }
 
 impl ForwardPipeline {
-    pub fn build(config: ForwardPipelineConfig) -> Result<Self, GraphError> {
+    pub fn build(mut config: ForwardPipelineConfig) -> Result<Self, GraphError> {
         if config.color_format.is_depth_stencil() {
             return Err(GraphError::InvalidResource(format!(
                 "forward pipeline color format {:?} is a depth/stencil format",
@@ -272,6 +383,19 @@ impl ForwardPipeline {
                 config.depth_format
             )));
         }
+        // SSAO samples the depth-prepass result, so it only exists on the
+        // depth-prepass path. Dropping the request here keeps every downstream
+        // accessor consistent with the actual topology.
+        config.ssao &= matches!(config.path, ForwardPath::DepthPrepass);
+        // Bloom resolves half-float scene color before tone mapping, so it only
+        // exists on the HDR path. LDR requests degrade to no bloom.
+        config.bloom &= config.is_hdr();
+        config.point_shadow_max_lights = config.point_shadow_max_lights.clamp(1, 4);
+        config.point_shadow_face_resolution = if config.point_shadow_face_resolution <= 128 {
+            128
+        } else {
+            256
+        };
         let mut graph = RenderGraph::new();
         let present_resource = graph.create_resource(
             ResourceDesc::new(
@@ -367,6 +491,117 @@ impl ForwardPipeline {
             })
             .with_formats([config.depth_format]),
         )?;
+        // Half-resolution screen-space ambient occlusion. Both targets are
+        // transient: the executor creates them at the scaled extent, the AO
+        // generation writes the raw result, the blur pass downsamples it with a
+        // depth-aware kernel, and the forward pass samples the blurred target.
+        let (ssao_raw_resource, ssao_resource) = if config.ssao {
+            let raw = graph.create_resource(
+                ResourceDesc::new(
+                    "forward.ssao-raw",
+                    ResourceKind::Texture2D,
+                    ResourceLifetime::Transient,
+                )
+                .with_size(SizeExpr::ViewportScale {
+                    numerator: 1,
+                    denominator: 2,
+                })
+                .with_formats([FORWARD_SSAO_FORMAT]),
+            )?;
+            let ao = graph.create_resource(
+                ResourceDesc::new(
+                    "forward.ssao",
+                    ResourceKind::Texture2D,
+                    ResourceLifetime::Transient,
+                )
+                .with_size(SizeExpr::ViewportScale {
+                    numerator: 1,
+                    denominator: 2,
+                })
+                .with_formats([FORWARD_SSAO_FORMAT]),
+            )?;
+            (Some(raw), Some(ao))
+        } else {
+            (None, None)
+        };
+        // Point-light shadow atlas: every selected light occupies a 3x2 block
+        // of square depth tiles, so the atlas stacks `max_lights` blocks.
+        let point_shadow_atlas_resource = if config.point_shadows {
+            let face = config.point_shadow_face_resolution;
+            Some(
+                graph.create_resource(
+                    ResourceDesc::new(
+                        "forward.point-shadow-atlas",
+                        ResourceKind::Texture2D,
+                        ResourceLifetime::Transient,
+                    )
+                    .with_size(SizeExpr::FixedExtent {
+                        width: face * 3,
+                        height: face * 2 * config.point_shadow_max_lights,
+                        depth: 1,
+                    })
+                    .with_formats([config.depth_format]),
+                )?,
+            )
+        } else {
+            None
+        };
+        // Three-level HDR bloom chain. `mip0/1/2` hold thresholded and
+        // downsampled highlights; `up1/up0` accumulate the tent upsample; the
+        // full-resolution composite replaces the tonemap source so the tonemap
+        // still applies exposure exactly once.
+        let mut bloom_mip_resources = [None; 3];
+        let mut bloom_up_resources = [None; 2];
+        let bloom_composite_resource = if config.bloom {
+            for (index, denominator) in [2u32, 4, 8].into_iter().enumerate() {
+                bloom_mip_resources[index] = Some(
+                    graph.create_resource(
+                        ResourceDesc::new(
+                            format!("forward.bloom-mip{index}"),
+                            ResourceKind::Texture2D,
+                            ResourceLifetime::Transient,
+                        )
+                        .with_size(SizeExpr::ViewportScale {
+                            numerator: 1,
+                            denominator,
+                        })
+                        .with_formats([FORWARD_BLOOM_FORMAT]),
+                    )?,
+                );
+            }
+            for (index, denominator) in [4u32, 2].into_iter().enumerate() {
+                bloom_up_resources[index] = Some(
+                    graph.create_resource(
+                        ResourceDesc::new(
+                            format!("forward.bloom-up{index}"),
+                            ResourceKind::Texture2D,
+                            ResourceLifetime::Transient,
+                        )
+                        .with_size(SizeExpr::ViewportScale {
+                            numerator: 1,
+                            denominator,
+                        })
+                        .with_formats([FORWARD_BLOOM_FORMAT]),
+                    )?,
+                );
+            }
+            Some(
+                graph.create_resource(
+                    ResourceDesc::new(
+                        "forward.bloom-composite",
+                        ResourceKind::Texture2D,
+                        ResourceLifetime::Transient,
+                    )
+                    .with_size(SizeExpr::ViewportScale {
+                        numerator: 1,
+                        denominator: 1,
+                    })
+                    .with_formats([FORWARD_BLOOM_FORMAT]),
+                )?,
+            )
+        } else {
+            None
+        };
         let color_load = if config.sky {
             AttachmentLoadOp::Load
         } else {
@@ -432,6 +667,67 @@ impl ForwardPipeline {
         } else {
             None
         };
+        // The cloud shadow map is a low-resolution transmittance projection of
+        // the same cloud layer the sky renders. It runs after the CSM pass and
+        // before the forward color pass, which samples it as a second shadow
+        // factor on the directional light only.
+        let cloud_shadow_resource = if config.clouds {
+            Some(
+                graph.create_resource(
+                    ResourceDesc::new(
+                        "forward.cloud-shadow",
+                        ResourceKind::Texture2D,
+                        ResourceLifetime::External,
+                    )
+                    .with_size(SizeExpr::FixedExtent {
+                        width: FORWARD_CLOUD_SHADOW_SIZE,
+                        height: FORWARD_CLOUD_SHADOW_SIZE,
+                        depth: 1,
+                    })
+                    .with_formats([TextureFormat::R8Unorm]),
+                )?,
+            )
+        } else {
+            None
+        };
+        let cloud_shadow_pass = if let Some(cloud_shadow) = cloud_shadow_resource {
+            Some(
+                graph.add_pass(
+                    PassDesc::new("forward.cloud-shadow", PassKind::Graphics)
+                        .write_with(
+                            cloud_shadow,
+                            ResourceAccess::ColorAttachmentWrite {
+                                load: AttachmentLoadOp::Clear,
+                                store: AttachmentStoreOp::Store,
+                            },
+                        )
+                        .never_merge()
+                        .side_effect(),
+                )?,
+            )
+        } else {
+            None
+        };
+        // Point-light shadows render the selected lights' six faces into the
+        // atlas before any pass samples it.
+        let point_shadow_pass = if let Some(atlas) = point_shadow_atlas_resource {
+            Some(
+                graph.add_pass(
+                    PassDesc::new("forward.point-shadow", PassKind::Graphics)
+                        .write_with(
+                            atlas,
+                            ResourceAccess::DepthStencilAttachmentWrite {
+                                load: AttachmentLoadOp::Clear,
+                                store: AttachmentStoreOp::Store,
+                            },
+                        )
+                        .never_merge()
+                        .side_effect(),
+                )?,
+            )
+        } else {
+            None
+        };
         // The sky pass clears the scene color that the forward color pass then
         // loads. It runs before geometry so opaque draws cover it, and it never
         // writes depth.
@@ -453,7 +749,7 @@ impl ForwardPipeline {
         } else {
             None
         };
-        let (forward_pass, depth_prepass_pass) = match config.path {
+        let (forward_pass, depth_prepass_pass, ssao_pass, ssao_blur_pass) = match config.path {
             ForwardPath::SinglePass => {
                 let mut pass = PassDesc::new("forward.color", PassKind::Graphics)
                     .write_with(
@@ -479,8 +775,17 @@ impl ForwardPipeline {
                 if let Some(shadow_map) = shadow_map_resource {
                     pass = pass.read_with(shadow_map, ResourceAccess::SampledRead);
                 }
+                if let Some(cloud_shadow) = cloud_shadow_resource {
+                    pass = pass.read_with(cloud_shadow, ResourceAccess::SampledRead);
+                }
+                if let Some(ssao) = ssao_resource {
+                    pass = pass.read_with(ssao, ResourceAccess::SampledRead);
+                }
+                if let Some(atlas) = point_shadow_atlas_resource {
+                    pass = pass.read_with(atlas, ResourceAccess::SampledRead);
+                }
                 let forward_pass = graph.add_pass(pass)?;
-                (forward_pass, None)
+                (forward_pass, None, None, None)
             }
             ForwardPath::DepthPrepass => {
                 let depth_prepass_pass = graph.add_pass(
@@ -499,6 +804,43 @@ impl ForwardPipeline {
                         .never_merge()
                         .side_effect(),
                 )?;
+                // AO generation and blur run while the full-resolution depth is
+                // still the most recent content of the depth attachment. Both
+                // sample depth, which the graph transitions from the attachment
+                // layout to shader-read and back for the forward pass.
+                let (ssao_pass, ssao_blur_pass) =
+                    if let (Some(raw), Some(ao)) = (ssao_raw_resource, ssao_resource) {
+                        let generation = graph.add_pass(
+                            PassDesc::new("forward.ssao", PassKind::Graphics)
+                                .read_with(depth_resource, ResourceAccess::SampledRead)
+                                .write_with(
+                                    raw,
+                                    ResourceAccess::ColorAttachmentWrite {
+                                        load: AttachmentLoadOp::Clear,
+                                        store: AttachmentStoreOp::Store,
+                                    },
+                                )
+                                .never_merge()
+                                .side_effect(),
+                        )?;
+                        let blur = graph.add_pass(
+                            PassDesc::new("forward.ssao-blur", PassKind::Graphics)
+                                .read_with(raw, ResourceAccess::SampledRead)
+                                .read_with(depth_resource, ResourceAccess::SampledRead)
+                                .write_with(
+                                    ao,
+                                    ResourceAccess::ColorAttachmentWrite {
+                                        load: AttachmentLoadOp::Clear,
+                                        store: AttachmentStoreOp::Store,
+                                    },
+                                )
+                                .never_merge()
+                                .side_effect(),
+                        )?;
+                        (Some(generation), Some(blur))
+                    } else {
+                        (None, None)
+                    };
                 let mut pass = PassDesc::new("forward.color", PassKind::Graphics)
                     .write_with(
                         color_target,
@@ -519,15 +861,140 @@ impl ForwardPipeline {
                 if let Some(shadow_map) = shadow_map_resource {
                     pass = pass.read_with(shadow_map, ResourceAccess::SampledRead);
                 }
+                if let Some(cloud_shadow) = cloud_shadow_resource {
+                    pass = pass.read_with(cloud_shadow, ResourceAccess::SampledRead);
+                }
+                if let Some(ssao) = ssao_resource {
+                    pass = pass.read_with(ssao, ResourceAccess::SampledRead);
+                }
+                if let Some(atlas) = point_shadow_atlas_resource {
+                    pass = pass.read_with(atlas, ResourceAccess::SampledRead);
+                }
                 let forward_pass = graph.add_pass(pass)?;
-                (forward_pass, Some(depth_prepass_pass))
+                (
+                    forward_pass,
+                    Some(depth_prepass_pass),
+                    ssao_pass,
+                    ssao_blur_pass,
+                )
             }
         };
+        let (bloom_prefilter_pass, bloom_down_passes, bloom_up_passes, bloom_composite_pass) =
+            if let (
+                Some(mip0),
+                Some(mip1),
+                Some(mip2),
+                Some(up_quarter),
+                Some(up_half),
+                Some(composite),
+                Some(hdr_scene_color),
+            ) = (
+                bloom_mip_resources[0],
+                bloom_mip_resources[1],
+                bloom_mip_resources[2],
+                bloom_up_resources[0],
+                bloom_up_resources[1],
+                bloom_composite_resource,
+                hdr_scene_color_resource,
+            ) {
+                let prefilter = graph.add_pass(
+                    PassDesc::new("forward.bloom-prefilter", PassKind::Graphics)
+                        .read_with(hdr_scene_color, ResourceAccess::SampledRead)
+                        .write_with(
+                            mip0,
+                            ResourceAccess::ColorAttachmentWrite {
+                                load: AttachmentLoadOp::Clear,
+                                store: AttachmentStoreOp::Store,
+                            },
+                        )
+                        .never_merge()
+                        .side_effect(),
+                )?;
+                let down0 = graph.add_pass(
+                    PassDesc::new("forward.bloom-down-0", PassKind::Graphics)
+                        .read_with(mip0, ResourceAccess::SampledRead)
+                        .write_with(
+                            mip1,
+                            ResourceAccess::ColorAttachmentWrite {
+                                load: AttachmentLoadOp::Clear,
+                                store: AttachmentStoreOp::Store,
+                            },
+                        )
+                        .never_merge()
+                        .side_effect(),
+                )?;
+                let down1 = graph.add_pass(
+                    PassDesc::new("forward.bloom-down-1", PassKind::Graphics)
+                        .read_with(mip1, ResourceAccess::SampledRead)
+                        .write_with(
+                            mip2,
+                            ResourceAccess::ColorAttachmentWrite {
+                                load: AttachmentLoadOp::Clear,
+                                store: AttachmentStoreOp::Store,
+                            },
+                        )
+                        .never_merge()
+                        .side_effect(),
+                )?;
+                let up1 = graph.add_pass(
+                    PassDesc::new("forward.bloom-up-1", PassKind::Graphics)
+                        .read_with(mip2, ResourceAccess::SampledRead)
+                        .read_with(mip1, ResourceAccess::SampledRead)
+                        .write_with(
+                            up_quarter,
+                            ResourceAccess::ColorAttachmentWrite {
+                                load: AttachmentLoadOp::Clear,
+                                store: AttachmentStoreOp::Store,
+                            },
+                        )
+                        .never_merge()
+                        .side_effect(),
+                )?;
+                let up0 = graph.add_pass(
+                    PassDesc::new("forward.bloom-up-0", PassKind::Graphics)
+                        .read_with(up_quarter, ResourceAccess::SampledRead)
+                        .read_with(mip0, ResourceAccess::SampledRead)
+                        .write_with(
+                            up_half,
+                            ResourceAccess::ColorAttachmentWrite {
+                                load: AttachmentLoadOp::Clear,
+                                store: AttachmentStoreOp::Store,
+                            },
+                        )
+                        .never_merge()
+                        .side_effect(),
+                )?;
+                let composite_pass = graph.add_pass(
+                    PassDesc::new("forward.bloom-composite", PassKind::Graphics)
+                        .read_with(hdr_scene_color, ResourceAccess::SampledRead)
+                        .read_with(up_half, ResourceAccess::SampledRead)
+                        .write_with(
+                            composite,
+                            ResourceAccess::ColorAttachmentWrite {
+                                load: AttachmentLoadOp::Clear,
+                                store: AttachmentStoreOp::Store,
+                            },
+                        )
+                        .never_merge()
+                        .side_effect(),
+                )?;
+                (
+                    Some(prefilter),
+                    [Some(down0), Some(down1)],
+                    [Some(up1), Some(up0)],
+                    Some(composite_pass),
+                )
+            } else {
+                (None, [None, None], [None, None], None)
+            };
         let tonemap_pass = if let Some(hdr_scene_color) = hdr_scene_color_resource {
             Some(
                 graph.add_pass(
                     PassDesc::new("forward.tonemap", PassKind::Graphics)
-                        .read_with(hdr_scene_color, ResourceAccess::SampledRead)
+                        .read_with(
+                            bloom_composite_resource.unwrap_or(hdr_scene_color),
+                            ResourceAccess::SampledRead,
+                        )
                         .write_with(
                             scene_color_resource.unwrap_or(present_resource),
                             ResourceAccess::ColorAttachmentWrite {
@@ -598,6 +1065,21 @@ impl ForwardPipeline {
             visibility_cull_pass,
             shadow_pass,
             shadow_map_resource,
+            cloud_shadow_pass,
+            cloud_shadow_resource,
+            ssao_pass,
+            ssao_blur_pass,
+            ssao_raw_resource,
+            ssao_resource,
+            point_shadow_pass,
+            point_shadow_atlas_resource,
+            bloom_prefilter_pass,
+            bloom_down_passes,
+            bloom_up_passes,
+            bloom_composite_pass,
+            bloom_mip_resources,
+            bloom_up_resources,
+            bloom_composite_resource,
             sky_pass,
             hdr_scene_color_resource,
             scene_color_resource,
@@ -620,6 +1102,21 @@ impl ForwardPipeline {
         visibility_cull_pass: Option<PassId>,
         shadow_pass: Option<PassId>,
         shadow_map_resource: Option<ResourceId>,
+        cloud_shadow_pass: Option<PassId>,
+        cloud_shadow_resource: Option<ResourceId>,
+        ssao_pass: Option<PassId>,
+        ssao_blur_pass: Option<PassId>,
+        ssao_raw_resource: Option<ResourceId>,
+        ssao_resource: Option<ResourceId>,
+        point_shadow_pass: Option<PassId>,
+        point_shadow_atlas_resource: Option<ResourceId>,
+        bloom_prefilter_pass: Option<PassId>,
+        bloom_down_passes: [Option<PassId>; 2],
+        bloom_up_passes: [Option<PassId>; 2],
+        bloom_composite_pass: Option<PassId>,
+        bloom_mip_resources: [Option<ResourceId>; 3],
+        bloom_up_resources: [Option<ResourceId>; 2],
+        bloom_composite_resource: Option<ResourceId>,
         sky_pass: Option<PassId>,
         hdr_scene_color_resource: Option<ResourceId>,
         scene_color_resource: Option<ResourceId>,
@@ -644,6 +1141,21 @@ impl ForwardPipeline {
             visibility_cull_pass,
             shadow_pass,
             shadow_map_resource,
+            cloud_shadow_pass,
+            cloud_shadow_resource,
+            ssao_pass,
+            ssao_blur_pass,
+            ssao_raw_resource,
+            ssao_resource,
+            point_shadow_pass,
+            point_shadow_atlas_resource,
+            bloom_prefilter_pass,
+            bloom_down_passes,
+            bloom_up_passes,
+            bloom_composite_pass,
+            bloom_mip_resources,
+            bloom_up_resources,
+            bloom_composite_resource,
             sky_pass,
             hdr_scene_color_resource,
             scene_color_resource,
@@ -710,6 +1222,102 @@ impl ForwardPipeline {
     /// Caller-owned external shadow atlas texture bound to `forward.shadow-map`.
     pub fn shadow_map_resource(&self) -> Option<ResourceId> {
         self.shadow_map_resource
+    }
+
+    /// Optional low-resolution cloud shadow map pass.
+    pub fn cloud_shadow_pass(&self) -> Option<PassId> {
+        self.cloud_shadow_pass
+    }
+
+    /// External cloud shadow map texture written by [`Self::cloud_shadow_pass`]
+    /// and sampled by the forward pass.
+    pub fn cloud_shadow_resource(&self) -> Option<ResourceId> {
+        self.cloud_shadow_resource
+    }
+
+    /// Optional half-resolution SSAO generation pass. Runs between the depth
+    /// prepass and the forward color pass.
+    pub fn ssao_pass(&self) -> Option<PassId> {
+        self.ssao_pass
+    }
+
+    /// Optional half-resolution depth-aware SSAO blur pass.
+    pub fn ssao_blur_pass(&self) -> Option<PassId> {
+        self.ssao_blur_pass
+    }
+
+    /// Transient raw AO target written by [`Self::ssao_pass`] and read by the
+    /// blur pass.
+    pub fn ssao_raw_resource(&self) -> Option<ResourceId> {
+        self.ssao_raw_resource
+    }
+
+    /// Transient blurred AO target sampled by the forward pass.
+    pub fn ssao_resource(&self) -> Option<ResourceId> {
+        self.ssao_resource
+    }
+
+    /// Whether the built topology actually contains the SSAO passes. A request
+    /// on the single-pass path is dropped because it cannot sample prepass
+    /// depth.
+    pub fn ssao_enabled(&self) -> bool {
+        self.ssao_pass.is_some()
+    }
+
+    /// Optional point-light shadow atlas pass.
+    pub fn point_shadow_pass(&self) -> Option<PassId> {
+        self.point_shadow_pass
+    }
+
+    /// Transient point-light shadow atlas sampled by the forward pass.
+    pub fn point_shadow_atlas_resource(&self) -> Option<ResourceId> {
+        self.point_shadow_atlas_resource
+    }
+
+    /// Whether the built topology actually contains the point-shadow pass.
+    pub fn point_shadows_enabled(&self) -> bool {
+        self.point_shadow_pass.is_some()
+    }
+
+    /// Optional HDR bloom prefilter pass (scene color -> half-resolution mip0).
+    pub fn bloom_prefilter_pass(&self) -> Option<PassId> {
+        self.bloom_prefilter_pass
+    }
+
+    /// Two downsample passes `mip0 -> mip1` and `mip1 -> mip2`.
+    pub fn bloom_down_passes(&self) -> [Option<PassId>; 2] {
+        self.bloom_down_passes
+    }
+
+    /// Two tent-upsample passes `mip2 + mip1 -> up-quarter` and
+    /// `up-quarter + mip0 -> up-half`.
+    pub fn bloom_up_passes(&self) -> [Option<PassId>; 2] {
+        self.bloom_up_passes
+    }
+
+    /// Composite pass that adds the bloom result to the HDR scene color.
+    pub fn bloom_composite_pass(&self) -> Option<PassId> {
+        self.bloom_composite_pass
+    }
+
+    /// Half, quarter and eighth resolution bloom mip targets.
+    pub fn bloom_mip_resources(&self) -> [Option<ResourceId>; 3] {
+        self.bloom_mip_resources
+    }
+
+    /// Quarter and half resolution upsample accumulators.
+    pub fn bloom_up_resources(&self) -> [Option<ResourceId>; 2] {
+        self.bloom_up_resources
+    }
+
+    /// Full-resolution HDR composite read by the tonemap pass.
+    pub fn bloom_composite_resource(&self) -> Option<ResourceId> {
+        self.bloom_composite_resource
+    }
+
+    /// Whether the built topology contains the HDR bloom chain.
+    pub fn bloom_enabled(&self) -> bool {
+        self.bloom_prefilter_pass.is_some()
     }
 
     /// Optional fullscreen procedural-sky pass that clears the scene color

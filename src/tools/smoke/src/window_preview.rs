@@ -2,6 +2,11 @@
 
 use std::error::Error;
 
+/// Number of point lights that receive a shadow atlas slot in the preview.
+const PREVIEW_POINT_SHADOW_MAX_LIGHTS: u32 = 2;
+/// Square face resolution of the preview point-shadow atlas.
+const PREVIEW_POINT_SHADOW_FACE_RESOLUTION: u32 = 256;
+
 /// Screen-space antialiasing mode requested for the preview output chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AntialiasMode {
@@ -96,6 +101,105 @@ impl IblMode {
     }
 }
 
+/// Requested 2.5D cloud layer mode for the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudMode {
+    /// Enable clouds on discrete GPUs and keep them off on integrated/mobile
+    /// tiers so the low-end frame budget is untouched.
+    Auto,
+    /// Force the cloud layer and cloud shadow map on.
+    On,
+    /// Keep the cloud-free sky and a fully lit cloud factor.
+    Off,
+}
+
+impl CloudMode {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid --clouds value '{other}', expected auto, on or off"
+            )),
+        }
+    }
+}
+
+/// Requested screen-space ambient occlusion mode for the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SsaoMode {
+    /// Enable SSAO on discrete GPUs with the depth-prepass HDR path, keep it
+    /// off on integrated/mobile/LDR tiers.
+    Auto,
+    /// Require SSAO; falls back with a logged reason when the selected path
+    /// cannot sample prepass depth.
+    On,
+    /// Keep the ambient term unoccluded.
+    Off,
+}
+
+impl SsaoMode {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid --ssao value '{other}', expected auto, on or off"
+            )),
+        }
+    }
+}
+
+/// Requested HDR bloom mode for the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BloomMode {
+    /// Enable bloom on discrete GPUs with the HDR path, keep it off elsewhere.
+    Auto,
+    /// Require bloom; falls back with a logged reason on LDR paths.
+    On,
+    /// Leave the HDR scene color untouched.
+    Off,
+}
+
+impl BloomMode {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid --bloom value '{other}', expected auto, on or off"
+            )),
+        }
+    }
+}
+
+/// Requested point-light shadow mode for the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointShadowMode {
+    /// Enable point shadows on discrete GPUs with the Main/High tier.
+    Auto,
+    /// Require point shadows; the pipeline logs when the request is dropped.
+    On,
+    /// Keep point lights unshadowed.
+    Off,
+}
+
+impl PointShadowMode {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid --point-shadows value '{other}', expected auto, on or off"
+            )),
+        }
+    }
+}
+
 /// Command-line options for the real-window preview.
 #[derive(Debug, Clone)]
 pub struct PreviewOptions {
@@ -113,6 +217,10 @@ pub struct PreviewOptions {
     pub color_pipeline: ColorPipelineRequest,
     pub sky: SkyMode,
     pub ibl: IblMode,
+    pub clouds: CloudMode,
+    pub ssao: SsaoMode,
+    pub bloom: BloomMode,
+    pub point_shadows: PointShadowMode,
     pub dynamic_resolution: bool,
     pub target_fps: f32,
     pub min_render_scale: f32,
@@ -135,6 +243,10 @@ impl Default for PreviewOptions {
             color_pipeline: ColorPipelineRequest::Auto,
             sky: SkyMode::Auto,
             ibl: IblMode::Auto,
+            clouds: CloudMode::Auto,
+            ssao: SsaoMode::Auto,
+            bloom: BloomMode::Auto,
+            point_shadows: PointShadowMode::Auto,
             dynamic_resolution: false,
             target_fps: 60.0,
             min_render_scale: 0.5,
@@ -262,6 +374,34 @@ impl PreviewOptions {
                         .ok_or_else(|| "--ibl requires a value".to_string())?;
                     options.ibl = IblMode::parse(value)?;
                 }
+                "--clouds" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--clouds requires a value".to_string())?;
+                    options.clouds = CloudMode::parse(value)?;
+                }
+                "--ssao" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--ssao requires a value".to_string())?;
+                    options.ssao = SsaoMode::parse(value)?;
+                }
+                "--bloom" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--bloom requires a value".to_string())?;
+                    options.bloom = BloomMode::parse(value)?;
+                }
+                "--point-shadows" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--point-shadows requires a value".to_string())?;
+                    options.point_shadows = PointShadowMode::parse(value)?;
+                }
                 "--dynamic-resolution" => options.dynamic_resolution = true,
                 "--target-fps" => {
                     index += 1;
@@ -331,6 +471,7 @@ pub fn run(options: PreviewOptions) -> Result<(), Box<dyn Error>> {
 }
 
 pub(crate) mod renderer {
+    use std::collections::BTreeMap;
     use std::error::Error;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -355,7 +496,8 @@ pub(crate) mod renderer {
     use resonate_render::mesh::{RawMesh, parse_raw_mesh_json};
     use resonate_render::pipeline::{
         ColorPipeline, ForwardPipeline, ForwardPipelineConfig, ForwardQuality,
-        ForwardSceneRenderer, SkyEnvironmentCapture, SkyEnvironmentDesc, SkyParameters,
+        ForwardSceneRenderer, PointShadowSettings, SkyEnvironmentCapture, SkyEnvironmentDesc,
+        SkyParameters,
     };
     use resonate_render::pipeline_cache::PipelineCacheBlob;
     use resonate_render::presentation::{
@@ -370,7 +512,11 @@ pub(crate) mod renderer {
         TextureState, TextureUsage,
     };
 
-    use super::{AntialiasMode, ColorPipelineRequest, IblMode, PreviewOptions, SkyMode};
+    use super::{
+        AntialiasMode, BloomMode, CloudMode, ColorPipelineRequest, IblMode,
+        PREVIEW_POINT_SHADOW_FACE_RESOLUTION, PREVIEW_POINT_SHADOW_MAX_LIGHTS, PointShadowMode,
+        PreviewOptions, SkyMode, SsaoMode,
+    };
 
     /// Cooked shaders used by the one-shot environment capture and prefilter.
     struct SkyEnvironmentShaders {
@@ -395,6 +541,10 @@ pub(crate) mod renderer {
             fxaa_shader_source: &'a str,
             sky_shader_source: &'a str,
             sky_prefilter_shader_source: &'a str,
+            ssao_shader_source: &'a str,
+            ssao_blur_shader_source: &'a str,
+            bloom_shader_source: &'a str,
+            bloom_up_shader_source: &'a str,
             sky_material_xml: &'a str,
             material_xml: &'a str,
             mesh_json: &'a str,
@@ -416,10 +566,24 @@ pub(crate) mod renderer {
             fxaa_fragment_shader: Option<Box<CookedShader>>,
             sky_vertex_shader: Option<Box<CookedShader>>,
             sky_fragment_shader: Option<Box<CookedShader>>,
+            sky_clear_fragment_shader: Option<Box<CookedShader>>,
             sky_ldr_fragment_shader: Option<Box<CookedShader>>,
+            sky_ldr_clear_fragment_shader: Option<Box<CookedShader>>,
             sky_capture_fragment_shader: Option<Box<CookedShader>>,
+            sky_capture_clear_fragment_shader: Option<Box<CookedShader>>,
+            cloud_shadow_fragment_shader: Option<Box<CookedShader>>,
             sky_prefilter_vertex_shader: Option<Box<CookedShader>>,
             sky_prefilter_fragment_shader: Option<Box<CookedShader>>,
+            ssao_vertex_shader: Option<Box<CookedShader>>,
+            ssao_fragment_shader: Option<Box<CookedShader>>,
+            ssao_blur_vertex_shader: Option<Box<CookedShader>>,
+            ssao_blur_fragment_shader: Option<Box<CookedShader>>,
+            bloom_vertex_shader: Option<Box<CookedShader>>,
+            bloom_up_vertex_shader: Option<Box<CookedShader>>,
+            bloom_prefilter_fragment_shader: Option<Box<CookedShader>>,
+            bloom_down_fragment_shader: Option<Box<CookedShader>>,
+            bloom_up_fragment_shader: Option<Box<CookedShader>>,
+            bloom_composite_fragment_shader: Option<Box<CookedShader>>,
             sky_material: Option<Box<CookedMaterial>>,
             material: Box<CookedMaterial>,
             mesh: RawMesh,
@@ -635,6 +799,22 @@ pub(crate) mod renderer {
                     env!("CARGO_MANIFEST_DIR"),
                     "/../../../assets/engine/shaders/sky_prefilter.slang"
                 )),
+                ssao_shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/ssao.slang"
+                )),
+                ssao_blur_shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/ssao_blur.slang"
+                )),
+                bloom_shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/bloom.slang"
+                )),
+                bloom_up_shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/bloom_up.slang"
+                )),
                 sky_material_xml: include_str!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/../../../assets/engine/materials/sky.rmat"
@@ -731,10 +911,24 @@ pub(crate) mod renderer {
         let mut fxaa_fragment = None;
         let mut sky_vertex = None;
         let mut sky_fragment = None;
+        let mut sky_clear_fragment = None;
         let mut sky_ldr_fragment = None;
+        let mut sky_ldr_clear_fragment = None;
         let mut sky_capture_fragment = None;
+        let mut sky_capture_clear_fragment = None;
+        let mut cloud_shadow_fragment = None;
         let mut sky_prefilter_vertex = None;
         let mut sky_prefilter_fragment = None;
+        let mut ssao_vertex = None;
+        let mut ssao_fragment = None;
+        let mut ssao_blur_vertex = None;
+        let mut ssao_blur_fragment = None;
+        let mut bloom_vertex = None;
+        let mut bloom_up_vertex = None;
+        let mut bloom_prefilter_fragment = None;
+        let mut bloom_down_fragment = None;
+        let mut bloom_up_fragment = None;
+        let mut bloom_composite_fragment = None;
         let mut sky_material = None;
         let mut material = None;
         let mut mesh = None;
@@ -762,6 +956,14 @@ pub(crate) mod renderer {
                                 sky_vertex = Some(shader);
                             } else if shader.entry_point == "vsSkyPrefilter" {
                                 sky_prefilter_vertex = Some(shader);
+                            } else if shader.entry_point == "vsSsao" {
+                                ssao_vertex = Some(shader);
+                            } else if shader.entry_point == "vsSsaoBlur" {
+                                ssao_blur_vertex = Some(shader);
+                            } else if shader.entry_point == "vsBloom" {
+                                bloom_vertex = Some(shader);
+                            } else if shader.entry_point == "vsBloomUp" {
+                                bloom_up_vertex = Some(shader);
                             } else {
                                 vertex = Some(shader);
                             }
@@ -777,12 +979,32 @@ pub(crate) mod renderer {
                                 forward_ldr_fragment = Some(shader);
                             } else if shader.entry_point == "fsSky" {
                                 sky_fragment = Some(shader);
+                            } else if shader.entry_point == "fsSkyClear" {
+                                sky_clear_fragment = Some(shader);
                             } else if shader.entry_point == "fsSkyLdr" {
                                 sky_ldr_fragment = Some(shader);
+                            } else if shader.entry_point == "fsSkyLdrClear" {
+                                sky_ldr_clear_fragment = Some(shader);
                             } else if shader.entry_point == "fsSkyCapture" {
                                 sky_capture_fragment = Some(shader);
+                            } else if shader.entry_point == "fsSkyCaptureClear" {
+                                sky_capture_clear_fragment = Some(shader);
+                            } else if shader.entry_point == "fsCloudShadow" {
+                                cloud_shadow_fragment = Some(shader);
                             } else if shader.entry_point == "fsSkyPrefilter" {
                                 sky_prefilter_fragment = Some(shader);
+                            } else if shader.entry_point == "fsSsao" {
+                                ssao_fragment = Some(shader);
+                            } else if shader.entry_point == "fsSsaoBlur" {
+                                ssao_blur_fragment = Some(shader);
+                            } else if shader.entry_point == "fsBloomPrefilter" {
+                                bloom_prefilter_fragment = Some(shader);
+                            } else if shader.entry_point == "fsBloomDown" {
+                                bloom_down_fragment = Some(shader);
+                            } else if shader.entry_point == "fsBloomUp" {
+                                bloom_up_fragment = Some(shader);
+                            } else if shader.entry_point == "fsBloomComposite" {
+                                bloom_composite_fragment = Some(shader);
                             } else {
                                 fragment = Some(shader);
                             }
@@ -834,10 +1056,24 @@ pub(crate) mod renderer {
             fxaa_fragment_shader: fxaa_fragment.map(Box::new),
             sky_vertex_shader: sky_vertex.map(Box::new),
             sky_fragment_shader: sky_fragment.map(Box::new),
+            sky_clear_fragment_shader: sky_clear_fragment.map(Box::new),
             sky_ldr_fragment_shader: sky_ldr_fragment.map(Box::new),
+            sky_ldr_clear_fragment_shader: sky_ldr_clear_fragment.map(Box::new),
             sky_capture_fragment_shader: sky_capture_fragment.map(Box::new),
+            sky_capture_clear_fragment_shader: sky_capture_clear_fragment.map(Box::new),
+            cloud_shadow_fragment_shader: cloud_shadow_fragment.map(Box::new),
             sky_prefilter_vertex_shader: sky_prefilter_vertex.map(Box::new),
             sky_prefilter_fragment_shader: sky_prefilter_fragment.map(Box::new),
+            ssao_vertex_shader: ssao_vertex.map(Box::new),
+            ssao_fragment_shader: ssao_fragment.map(Box::new),
+            ssao_blur_vertex_shader: ssao_blur_vertex.map(Box::new),
+            ssao_blur_fragment_shader: ssao_blur_fragment.map(Box::new),
+            bloom_vertex_shader: bloom_vertex.map(Box::new),
+            bloom_up_vertex_shader: bloom_up_vertex.map(Box::new),
+            bloom_prefilter_fragment_shader: bloom_prefilter_fragment.map(Box::new),
+            bloom_down_fragment_shader: bloom_down_fragment.map(Box::new),
+            bloom_up_fragment_shader: bloom_up_fragment.map(Box::new),
+            bloom_composite_fragment_shader: bloom_composite_fragment.map(Box::new),
             sky_material,
             material: Box::new(material),
             mesh,
@@ -1055,12 +1291,17 @@ pub(crate) mod renderer {
             PreviewAssets::Cooked {
                 sky_vertex_shader,
                 sky_fragment_shader,
+                sky_clear_fragment_shader,
                 sky_ldr_fragment_shader,
+                sky_ldr_clear_fragment_shader,
                 sky_material,
                 ..
             } => {
                 sky_vertex_shader.is_some()
-                    && (sky_fragment_shader.is_some() || sky_ldr_fragment_shader.is_some())
+                    && (sky_fragment_shader.is_some()
+                        || sky_clear_fragment_shader.is_some()
+                        || sky_ldr_fragment_shader.is_some()
+                        || sky_ldr_clear_fragment_shader.is_some())
                     && sky_material.is_some()
             }
         };
@@ -1076,15 +1317,88 @@ pub(crate) mod renderer {
             PreviewAssets::Cooked {
                 sky_vertex_shader,
                 sky_capture_fragment_shader,
+                sky_capture_clear_fragment_shader,
                 sky_prefilter_vertex_shader,
                 sky_prefilter_fragment_shader,
                 ..
             } => {
                 sky_vertex_shader.is_some()
-                    && sky_capture_fragment_shader.is_some()
+                    && (sky_capture_fragment_shader.is_some()
+                        || sky_capture_clear_fragment_shader.is_some())
                     && sky_prefilter_vertex_shader.is_some()
                     && sky_prefilter_fragment_shader.is_some()
             }
+        };
+        // The cloud shadow pass reuses the sky vertex entry point and needs its
+        // own cooked fragment artifact in content-directory runs.
+        let has_cloud_shadow = match &assets {
+            PreviewAssets::SlangSource {
+                sky_shader_source, ..
+            } => !sky_shader_source.trim().is_empty(),
+            PreviewAssets::Cooked {
+                cloud_shadow_fragment_shader,
+                ..
+            } => cloud_shadow_fragment_shader.is_some(),
+        };
+        // SSAO needs its own shader pair plus a sampleable depth format and an
+        // R8Unorm color attachment for the half-resolution AO targets.
+        let has_ssao = match &assets {
+            PreviewAssets::SlangSource {
+                ssao_shader_source,
+                ssao_blur_shader_source,
+                ..
+            } => {
+                !ssao_shader_source.trim().is_empty() && !ssao_blur_shader_source.trim().is_empty()
+            }
+            PreviewAssets::Cooked {
+                ssao_vertex_shader,
+                ssao_fragment_shader,
+                ssao_blur_vertex_shader,
+                ssao_blur_fragment_shader,
+                ..
+            } => {
+                ssao_vertex_shader.is_some()
+                    && ssao_fragment_shader.is_some()
+                    && ssao_blur_vertex_shader.is_some()
+                    && ssao_blur_fragment_shader.is_some()
+            }
+        };
+        let ssao_targets_supported = {
+            let depth = device.caps().format_features.get(depth_format);
+            let ao = device.caps().format_features.get(TextureFormat::R8Unorm);
+            depth.sampled && ao.color_attachment && ao.sampled
+        };
+        let has_bloom = match &assets {
+            PreviewAssets::SlangSource {
+                bloom_shader_source,
+                bloom_up_shader_source,
+                ..
+            } => {
+                !bloom_shader_source.trim().is_empty() && !bloom_up_shader_source.trim().is_empty()
+            }
+            PreviewAssets::Cooked {
+                bloom_vertex_shader,
+                bloom_up_vertex_shader,
+                bloom_prefilter_fragment_shader,
+                bloom_down_fragment_shader,
+                bloom_up_fragment_shader,
+                bloom_composite_fragment_shader,
+                ..
+            } => {
+                bloom_vertex_shader.is_some()
+                    && bloom_up_vertex_shader.is_some()
+                    && bloom_prefilter_fragment_shader.is_some()
+                    && bloom_down_fragment_shader.is_some()
+                    && bloom_up_fragment_shader.is_some()
+                    && bloom_composite_fragment_shader.is_some()
+            }
+        };
+        let bloom_targets_supported = {
+            let hdr = device
+                .caps()
+                .format_features
+                .get(TextureFormat::Rgba16Float);
+            hdr.color_attachment && hdr.sampled
         };
         // The capture writes a half-float color attachment that the surface
         // shader samples with linear filtering and explicit LOD.
@@ -1128,6 +1442,41 @@ pub(crate) mod renderer {
             has_sky_environment,
             environment_format_supported,
         );
+        let clouds_enabled = resolve_clouds(
+            options.clouds,
+            sky_enabled,
+            has_cloud_shadow,
+            adapter.device_type,
+            quality,
+        );
+        let ssao_enabled = resolve_ssao(
+            options.ssao,
+            has_ssao,
+            ssao_targets_supported,
+            matches!(quality, ForwardQuality::Main | ForwardQuality::High)
+                && color_pipeline != ColorPipeline::LdrDirect,
+            adapter.device_type,
+            quality,
+        );
+        let bloom_enabled = resolve_bloom(
+            options.bloom,
+            has_bloom,
+            bloom_targets_supported,
+            color_pipeline == ColorPipeline::Hdr,
+            adapter.device_type,
+            quality,
+        );
+        let point_shadow_targets_supported = {
+            let depth = device.caps().format_features.get(depth_format);
+            depth.depth_stencil_attachment && depth.sampled
+        };
+        let point_shadows_enabled = resolve_point_shadows(
+            options.point_shadows,
+            has_shadow,
+            point_shadow_targets_supported,
+            adapter.device_type,
+            quality,
+        );
         let forward = ForwardPipeline::build(
             ForwardPipelineConfig::for_quality(format, depth_format, quality)
                 .with_cluster_build_compute(has_cluster_compute)
@@ -1136,10 +1485,18 @@ pub(crate) mod renderer {
                 .with_present_blit(present_blit)
                 .with_color_pipeline(color_pipeline)
                 .with_fxaa(fxaa)
-                .with_sky(sky_enabled),
+                .with_sky(sky_enabled)
+                .with_clouds(clouds_enabled)
+                .with_ssao(ssao_enabled)
+                .with_bloom(bloom_enabled)
+                .with_point_shadows(
+                    point_shadows_enabled,
+                    PREVIEW_POINT_SHADOW_MAX_LIGHTS,
+                    PREVIEW_POINT_SHADOW_FACE_RESOLUTION,
+                ),
         )?;
         log_startup(&format!(
-            "forward pipeline: {:?} (depth {:?}, {} passes, cluster compute {}, visibility cull {}, directional shadow {}, present blit {}, color pipeline {:?}, fxaa {}, sky {}, render scale {:.2}, exposure {:.2})",
+            "forward pipeline: {:?} (depth {:?}, {} passes, cluster compute {}, visibility cull {}, directional shadow {}, present blit {}, color pipeline {:?}, fxaa {}, sky {}, clouds {}, ssao {}, bloom {}, render scale {:.2}, exposure {:.2})",
             forward.path(),
             depth_format,
             forward.graph().pass_count(),
@@ -1150,6 +1507,9 @@ pub(crate) mod renderer {
             color_pipeline,
             if fxaa { "on" } else { "off" },
             if sky_enabled { "on" } else { "off" },
+            if clouds_enabled { "on" } else { "off" },
+            if ssao_enabled { "on" } else { "off" },
+            if bloom_enabled { "on" } else { "off" },
             render_scale,
             options.exposure
         ));
@@ -1210,6 +1570,9 @@ pub(crate) mod renderer {
             fxaa_shaders,
             sky_shaders,
             sky_environment_shaders,
+            cloud_shadow_shaders,
+            ssao_shaders,
+            bloom_shaders,
             sky_parameters,
         ) = match assets {
             PreviewAssets::SlangSource {
@@ -1222,6 +1585,10 @@ pub(crate) mod renderer {
                 fxaa_shader_source,
                 sky_shader_source,
                 sky_prefilter_shader_source,
+                ssao_shader_source,
+                ssao_blur_shader_source,
+                bloom_shader_source,
+                bloom_up_shader_source,
                 sky_material_xml,
                 material_xml,
                 mesh_json,
@@ -1341,7 +1708,9 @@ pub(crate) mod renderer {
                 };
                 let sky_parameters = if sky_enabled {
                     let definition = parse_material_str("sky.rmat", sky_material_xml)?;
-                    Some(sky_parameters_from_material(&definition)?)
+                    let mut parameters = sky_parameters_from_material(&definition)?;
+                    parameters.cloud_enabled &= clouds_enabled;
+                    Some(parameters)
                 } else {
                     None
                 };
@@ -1356,22 +1725,21 @@ pub(crate) mod renderer {
                     )?;
                     // The sky mirrors the forward variant: the inline LDR path
                     // uses the tone-mapped entry point, every other path keeps
-                    // linear HDR radiance.
-                    let fs = if color_pipeline == ColorPipeline::LdrTonemapped {
-                        slangc.compile_vulkan_spirv_source(
-                            sky_shader_source,
-                            "sky_ldr",
-                            "fsSkyLdr",
-                            ShaderStageKind::Fragment,
-                        )?
-                    } else {
-                        slangc.compile_vulkan_spirv_source(
-                            sky_shader_source,
-                            "sky",
-                            "fsSky",
-                            ShaderStageKind::Fragment,
-                        )?
+                    // linear HDR radiance. Cloud-free entry points compile the
+                    // base radiance without the cloud branch, so a disabled
+                    // cloud layer stays off the low-end shader path entirely.
+                    let (module, entry) = match (color_pipeline, clouds_enabled) {
+                        (ColorPipeline::LdrTonemapped, true) => ("sky_ldr", "fsSkyLdr"),
+                        (ColorPipeline::LdrTonemapped, false) => ("sky_ldr_clear", "fsSkyLdrClear"),
+                        (_, true) => ("sky", "fsSky"),
+                        (_, false) => ("sky_clear", "fsSkyClear"),
                     };
+                    let fs = slangc.compile_vulkan_spirv_source(
+                        sky_shader_source,
+                        module,
+                        entry,
+                        ShaderStageKind::Fragment,
+                    )?;
                     Some((vs, fs))
                 };
                 // The environment capture reuses the sky vertex entry point, so
@@ -1383,10 +1751,15 @@ pub(crate) mod renderer {
                         .as_ref()
                         .map(|(vertex, _)| vertex.clone())
                         .ok_or("environment capture requires the procedural sky shaders")?;
+                    let (module, entry) = if clouds_enabled {
+                        ("sky_capture", "fsSkyCapture")
+                    } else {
+                        ("sky_capture_clear", "fsSkyCaptureClear")
+                    };
                     let capture_fragment = slangc.compile_vulkan_spirv_source(
                         sky_shader_source,
-                        "sky_capture",
-                        "fsSkyCapture",
+                        module,
+                        entry,
                         ShaderStageKind::Fragment,
                     )?;
                     let prefilter_vertex = slangc.compile_vulkan_spirv_source(
@@ -1408,6 +1781,99 @@ pub(crate) mod renderer {
                         prefilter_fragment,
                     })
                 };
+                // The cloud shadow map reuses the sky vertex entry point; only
+                // the transmittance fragment shader is extra.
+                let cloud_shadow_shaders = if !clouds_enabled {
+                    None
+                } else {
+                    let vertex = sky_shaders
+                        .as_ref()
+                        .map(|(vertex, _)| vertex.clone())
+                        .ok_or("cloud shadows require the procedural sky shaders")?;
+                    let fragment = slangc.compile_vulkan_spirv_source(
+                        sky_shader_source,
+                        "sky_cloud_shadow",
+                        "fsCloudShadow",
+                        ShaderStageKind::Fragment,
+                    )?;
+                    Some((vertex, fragment))
+                };
+                let ssao_shaders = if !ssao_enabled
+                    || ssao_shader_source.trim().is_empty()
+                    || ssao_blur_shader_source.trim().is_empty()
+                {
+                    None
+                } else {
+                    let vertex = slangc.compile_vulkan_spirv_source(
+                        ssao_shader_source,
+                        "ssao",
+                        "vsSsao",
+                        ShaderStageKind::Vertex,
+                    )?;
+                    let fragment = slangc.compile_vulkan_spirv_source(
+                        ssao_shader_source,
+                        "ssao",
+                        "fsSsao",
+                        ShaderStageKind::Fragment,
+                    )?;
+                    let blur_vertex = slangc.compile_vulkan_spirv_source(
+                        ssao_blur_shader_source,
+                        "ssao_blur",
+                        "vsSsaoBlur",
+                        ShaderStageKind::Vertex,
+                    )?;
+                    let blur = slangc.compile_vulkan_spirv_source(
+                        ssao_blur_shader_source,
+                        "ssao_blur",
+                        "fsSsaoBlur",
+                        ShaderStageKind::Fragment,
+                    )?;
+                    Some((vertex, fragment, blur_vertex, blur))
+                };
+                let bloom_shaders = if !bloom_enabled
+                    || bloom_shader_source.trim().is_empty()
+                    || bloom_up_shader_source.trim().is_empty()
+                {
+                    None
+                } else {
+                    let vertex = slangc.compile_vulkan_spirv_source(
+                        bloom_shader_source,
+                        "bloom",
+                        "vsBloom",
+                        ShaderStageKind::Vertex,
+                    )?;
+                    let prefilter = slangc.compile_vulkan_spirv_source(
+                        bloom_shader_source,
+                        "bloom_prefilter",
+                        "fsBloomPrefilter",
+                        ShaderStageKind::Fragment,
+                    )?;
+                    let down = slangc.compile_vulkan_spirv_source(
+                        bloom_shader_source,
+                        "bloom_down",
+                        "fsBloomDown",
+                        ShaderStageKind::Fragment,
+                    )?;
+                    let up_vertex = slangc.compile_vulkan_spirv_source(
+                        bloom_up_shader_source,
+                        "bloom_up",
+                        "vsBloomUp",
+                        ShaderStageKind::Vertex,
+                    )?;
+                    let up = slangc.compile_vulkan_spirv_source(
+                        bloom_up_shader_source,
+                        "bloom_up",
+                        "fsBloomUp",
+                        ShaderStageKind::Fragment,
+                    )?;
+                    let composite = slangc.compile_vulkan_spirv_source(
+                        bloom_up_shader_source,
+                        "bloom_composite",
+                        "fsBloomComposite",
+                        ShaderStageKind::Fragment,
+                    )?;
+                    Some((vertex, up_vertex, prefilter, down, up, composite))
+                };
                 (
                     vertex_shader,
                     fragment_shader,
@@ -1423,6 +1889,9 @@ pub(crate) mod renderer {
                     fxaa_shaders,
                     sky_shaders,
                     sky_environment_shaders,
+                    cloud_shadow_shaders,
+                    ssao_shaders,
+                    bloom_shaders,
                     sky_parameters,
                 )
             }
@@ -1441,10 +1910,24 @@ pub(crate) mod renderer {
                 fxaa_fragment_shader,
                 sky_vertex_shader,
                 sky_fragment_shader,
+                sky_clear_fragment_shader,
                 sky_ldr_fragment_shader,
+                sky_ldr_clear_fragment_shader,
                 sky_capture_fragment_shader,
+                sky_capture_clear_fragment_shader,
+                cloud_shadow_fragment_shader,
                 sky_prefilter_vertex_shader,
                 sky_prefilter_fragment_shader,
+                ssao_vertex_shader,
+                ssao_fragment_shader,
+                ssao_blur_vertex_shader,
+                ssao_blur_fragment_shader,
+                bloom_vertex_shader,
+                bloom_up_vertex_shader,
+                bloom_prefilter_fragment_shader,
+                bloom_down_fragment_shader,
+                bloom_up_fragment_shader,
+                bloom_composite_fragment_shader,
                 sky_material,
                 material,
                 mesh,
@@ -1468,14 +1951,23 @@ pub(crate) mod renderer {
                 };
                 let sky_parameters = match (sky_enabled, sky_material.as_deref()) {
                     (true, Some(material)) => {
-                        Some(sky_parameters_from_material(&material.definition)?)
+                        let mut parameters = sky_parameters_from_material(&material.definition)?;
+                        parameters.cloud_enabled &= clouds_enabled;
+                        Some(parameters)
                     }
                     _ => None,
                 };
-                let sky_fragment = if color_pipeline == ColorPipeline::LdrTonemapped {
-                    sky_ldr_fragment_shader
-                } else {
-                    sky_fragment_shader
+                // Prefer the cloud-free cooked variant whenever clouds are off.
+                // A pre-cloud content set only has the cloud-capable shaders,
+                // so fall back to those when the clear variant is absent.
+                let sky_fragment = match (
+                    color_pipeline == ColorPipeline::LdrTonemapped,
+                    clouds_enabled,
+                ) {
+                    (true, false) => sky_ldr_clear_fragment_shader.or(sky_ldr_fragment_shader),
+                    (true, true) => sky_ldr_fragment_shader.or(sky_ldr_clear_fragment_shader),
+                    (false, false) => sky_clear_fragment_shader.or(sky_fragment_shader),
+                    (false, true) => sky_fragment_shader.or(sky_clear_fragment_shader),
                 };
                 let sky_shaders = match (sky_vertex_shader, sky_fragment) {
                     (Some(vertex), Some(fragment)) if sky_material.is_some() => {
@@ -1488,7 +1980,11 @@ pub(crate) mod renderer {
                 } else {
                     match (
                         sky_shaders.as_ref().map(|(vertex, _)| vertex.clone()),
-                        sky_capture_fragment_shader,
+                        if clouds_enabled {
+                            sky_capture_fragment_shader.or(sky_capture_clear_fragment_shader)
+                        } else {
+                            sky_capture_clear_fragment_shader.or(sky_capture_fragment_shader)
+                        },
                         sky_prefilter_vertex_shader,
                         sky_prefilter_fragment_shader,
                     ) {
@@ -1500,6 +1996,54 @@ pub(crate) mod renderer {
                                 prefilter_fragment: *prefilter_fs,
                             })
                         }
+                        _ => None,
+                    }
+                };
+                let cloud_shadow_shaders = if !clouds_enabled {
+                    None
+                } else {
+                    match (
+                        sky_shaders.as_ref().map(|(vertex, _)| vertex.clone()),
+                        cloud_shadow_fragment_shader,
+                    ) {
+                        (Some(vertex), Some(fragment)) => Some((vertex, *fragment)),
+                        _ => None,
+                    }
+                };
+                let ssao_shaders = if !ssao_enabled {
+                    None
+                } else {
+                    match (
+                        ssao_vertex_shader,
+                        ssao_fragment_shader,
+                        ssao_blur_vertex_shader,
+                        ssao_blur_fragment_shader,
+                    ) {
+                        (Some(vertex), Some(fragment), Some(blur_vertex), Some(blur)) => {
+                            Some((*vertex, *fragment, *blur_vertex, *blur))
+                        }
+                        _ => None,
+                    }
+                };
+                let bloom_shaders = if !bloom_enabled {
+                    None
+                } else {
+                    match (
+                        bloom_vertex_shader,
+                        bloom_up_vertex_shader,
+                        bloom_prefilter_fragment_shader,
+                        bloom_down_fragment_shader,
+                        bloom_up_fragment_shader,
+                        bloom_composite_fragment_shader,
+                    ) {
+                        (
+                            Some(vertex),
+                            Some(up_vertex),
+                            Some(prefilter),
+                            Some(down),
+                            Some(up),
+                            Some(composite),
+                        ) => Some((*vertex, *up_vertex, *prefilter, *down, *up, *composite)),
                         _ => None,
                     }
                 };
@@ -1518,6 +2062,9 @@ pub(crate) mod renderer {
                     fxaa_shaders,
                     sky_shaders,
                     sky_environment_shaders,
+                    cloud_shadow_shaders,
+                    ssao_shaders,
+                    bloom_shaders,
                     sky_parameters,
                 )
             }
@@ -1587,9 +2134,114 @@ pub(crate) mod renderer {
         } else if sky_enabled {
             log_startup("sky: pipeline enabled but the shader pair is unavailable");
         }
+        // The cloud shadow map is written by its own pass and sampled by the
+        // forward pass. Both the sky parameters and the shadow parameters come
+        // from the same material, so the visible clouds and their shadow agree.
+        if clouds_enabled {
+            match cloud_shadow_shaders {
+                Some((vertex, fragment)) => {
+                    recorder.set_cloud_shadow_shader(&device, vertex, fragment)?;
+                    recorder.set_cloud_shadow_pass(forward.cloud_shadow_pass());
+                    if let Some(parameters) = sky_parameters {
+                        log_startup(&format!(
+                            "clouds: on (coverage {:.2}, density {:.2}, layer {:.0}m/{:.0}m, wind [{:.3}, {:.3}] t={:.1}s, noise {:.4}, detail {:.2}, albedo [{:.2}, {:.2}, {:.2}], sun scatter {:.2}, horizon fade {:.2}, shadow strength {:.2}, shadow region {:.0}m, shadow map {}x{})",
+                            parameters.cloud_coverage,
+                            parameters.cloud_density,
+                            parameters.cloud_layer_height,
+                            parameters.cloud_layer_thickness,
+                            parameters.cloud_wind[0],
+                            parameters.cloud_wind[1],
+                            parameters.cloud_time,
+                            parameters.cloud_noise_scale,
+                            parameters.cloud_detail,
+                            parameters.cloud_color[0],
+                            parameters.cloud_color[1],
+                            parameters.cloud_color[2],
+                            parameters.cloud_sun_scatter,
+                            parameters.cloud_horizon_fade,
+                            parameters.cloud_shadow_strength,
+                            parameters.cloud_shadow_region,
+                            resonate_render::pipeline::FORWARD_CLOUD_SHADOW_SIZE,
+                            resonate_render::pipeline::FORWARD_CLOUD_SHADOW_SIZE
+                        ));
+                    } else {
+                        log_startup("clouds: on (default parameters)");
+                    }
+                }
+                None => {
+                    return Err(
+                        "clouds are enabled but the cloud shadow shader pair is unavailable".into(),
+                    );
+                }
+            }
+        }
         // Capture the sky into an environment map once, before the first frame
         // is recorded, so the surface shader never samples uninitialized data.
         // A failed capture leaves the analytic environment fallback enabled.
+        if ssao_enabled {
+            let Some((vertex, fragment, blur_vertex, blur)) = ssao_shaders else {
+                return Err("ssao is enabled but the shader pair is unavailable".into());
+            };
+            recorder.set_ssao_shader(&device, vertex, fragment)?;
+            recorder.set_ssao_blur_shader(&device, blur_vertex, blur)?;
+            recorder.set_ssao_resources(
+                Some(forward.depth_resource()),
+                forward.ssao_raw_resource(),
+                forward.ssao_resource(),
+            );
+            recorder.set_ssao_pass(forward.ssao_pass());
+            recorder.set_ssao_blur_pass(forward.ssao_blur_pass());
+            let parameters = recorder.ssao_parameters();
+            log_startup(&format!(
+                "ssao: on (radius {:.2}, bias {:.3}, intensity {:.2}, blur threshold {:.2}, half-res {}x{})",
+                parameters.radius,
+                parameters.bias,
+                parameters.intensity,
+                parameters.blur_depth_threshold,
+                render_extent.width.div_ceil(2),
+                render_extent.height.div_ceil(2)
+            ));
+        }
+        if bloom_enabled {
+            let Some((vertex, up_vertex, prefilter, down, up, composite)) = bloom_shaders else {
+                return Err("bloom is enabled but the shader set is unavailable".into());
+            };
+            recorder
+                .set_bloom_shaders(&device, vertex, up_vertex, prefilter, down, up, composite)?;
+            recorder.set_bloom_resources(
+                forward.bloom_mip_resources(),
+                forward.bloom_up_resources(),
+                forward.bloom_composite_resource(),
+            );
+            recorder.set_bloom_passes(
+                forward.bloom_prefilter_pass(),
+                forward.bloom_down_passes(),
+                forward.bloom_up_passes(),
+                forward.bloom_composite_pass(),
+            );
+            let parameters = recorder.bloom_parameters();
+            log_startup(&format!(
+                "bloom: on (threshold {:.2}, knee {:.2}, intensity {:.2}, upsample weight {:.2}, half/quarter/eighth mips)",
+                parameters.threshold,
+                parameters.knee,
+                parameters.intensity,
+                parameters.upsample_weight
+            ));
+        }
+        if forward.point_shadows_enabled() {
+            recorder.set_point_shadow_pass(forward.point_shadow_pass());
+            recorder.set_point_shadow_resource(forward.point_shadow_atlas_resource());
+            recorder.set_point_shadow_settings(PointShadowSettings {
+                enabled: true,
+                max_lights: PREVIEW_POINT_SHADOW_MAX_LIGHTS,
+                face_resolution: PREVIEW_POINT_SHADOW_FACE_RESOLUTION,
+            });
+            let settings = recorder.point_shadow_settings();
+            log_startup(&format!(
+                "point shadows: on ({} lights, 3x2 atlas of {} texel faces)",
+                settings.max_lights, settings.face_resolution
+            ));
+        }
         let mut sky_environment = None;
         if let Some(shaders) = sky_environment_shaders {
             let desc = SkyEnvironmentDesc::for_quality(quality);
@@ -1624,7 +2276,14 @@ pub(crate) mod renderer {
                 )),
             }
         }
-        if has_compute_shader || has_shadow || present_blit || fxaa || sky_enabled {
+        if has_compute_shader
+            || has_shadow
+            || present_blit
+            || fxaa
+            || sky_enabled
+            || clouds_enabled
+            || ssao_enabled
+        {
             recorder.set_scene_viewport(render_extent);
         }
         recorder.upload_mesh(&device, PREVIEW_MESH_ASSET_ID, &mesh)?;
@@ -1633,6 +2292,11 @@ pub(crate) mod renderer {
         let (mut target_bindings, _) = targets.create(&device, &mut recorder, render_extent)?;
         if let Some(resource) = forward.shadow_map_resource()
             && let Some(texture) = recorder.shadow_map_texture()
+        {
+            target_bindings.insert(resource, GpuResource::Texture(texture));
+        }
+        if let Some(resource) = forward.cloud_shadow_resource()
+            && let Some(texture) = recorder.cloud_shadow_texture()
         {
             target_bindings.insert(resource, GpuResource::Texture(texture));
         }
@@ -1650,10 +2314,21 @@ pub(crate) mod renderer {
             // publish a sample still get interval-based feedback instead of a
             // permanently static render scale.
             match frame_loop.enable_gpu_timing(&device, 2) {
-                Ok(()) => println!("gpu timing: on ({render_scale:.2} render scale feedback)"),
-                Err(error) => println!(
+                Ok(()) => log_startup(&format!(
+                    "gpu timing: on ({render_scale:.2} render scale feedback)"
+                )),
+                Err(error) => log_startup(&format!(
                     "gpu timing: off ({error}); dynamic resolution falls back to frame intervals"
-                ),
+                )),
+            }
+        } else {
+            // Per-pass budgets need timestamp queries even without dynamic
+            // resolution; a failure only disables the summary.
+            match frame_loop.enable_gpu_timing(&device, 2) {
+                Ok(()) => log_startup("gpu timing: on (per-pass frame budget)"),
+                Err(error) => log_startup(&format!(
+                    "gpu timing: off ({error}); no per-pass GPU summary"
+                )),
             }
         }
         let mut data_recorder = NoopDataRecorder;
@@ -1671,6 +2346,7 @@ pub(crate) mod renderer {
             &mut targets,
             render_scale,
             dynamic_resolution,
+            options.target_fps,
             options.frames,
         );
 
@@ -1942,6 +2618,8 @@ pub(crate) mod renderer {
             }
         };
         let defaults = SkyParameters::default();
+        // Cloud parameters are optional so a pre-cloud `.rmat` keeps the
+        // documented cloud-free defaults.
         Ok(SkyParameters {
             sun_angular_radius: scalar("sunAngularRadius", defaults.sun_angular_radius)?,
             sun_disk_intensity: scalar("sunDiskIntensity", defaults.sun_disk_intensity)?,
@@ -1954,6 +2632,23 @@ pub(crate) mod renderer {
             zenith_multiplier: color("zenithMultiplier", defaults.zenith_multiplier)?,
             horizon_multiplier: color("horizonMultiplier", defaults.horizon_multiplier)?,
             ground_multiplier: color("groundMultiplier", defaults.ground_multiplier)?,
+            cloud_enabled: scalar("cloudEnabled", 0.0)? > 0.5,
+            cloud_coverage: scalar("cloudCoverage", defaults.cloud_coverage)?,
+            cloud_density: scalar("cloudDensity", defaults.cloud_density)?,
+            cloud_layer_height: scalar("cloudLayerHeight", defaults.cloud_layer_height)?,
+            cloud_layer_thickness: scalar("cloudLayerThickness", defaults.cloud_layer_thickness)?,
+            cloud_wind: [
+                scalar("cloudWindX", defaults.cloud_wind[0])?,
+                scalar("cloudWindZ", defaults.cloud_wind[1])?,
+            ],
+            cloud_time: scalar("cloudTime", defaults.cloud_time)?,
+            cloud_noise_scale: scalar("cloudNoiseScale", defaults.cloud_noise_scale)?,
+            cloud_detail: scalar("cloudDetail", defaults.cloud_detail)?,
+            cloud_color: color("cloudColor", defaults.cloud_color)?,
+            cloud_sun_scatter: scalar("cloudSunScatter", defaults.cloud_sun_scatter)?,
+            cloud_horizon_fade: scalar("cloudHorizonFade", defaults.cloud_horizon_fade)?,
+            cloud_shadow_strength: scalar("cloudShadowStrength", defaults.cloud_shadow_strength)?,
+            cloud_shadow_region: scalar("cloudShadowRegion", defaults.cloud_shadow_region)?,
         })
     }
 
@@ -2061,6 +2756,50 @@ pub(crate) mod renderer {
         }
     }
 
+    /// Decide whether the 2.5D cloud layer and its shadow map run.
+    ///
+    /// `Auto` keeps clouds on the discrete-GPU main tier and off on integrated,
+    /// mobile and low tiers so the low-end frame budget keeps its pre-cloud
+    /// baseline. Clouds are evaluated by the sky radiance function, so the sky
+    /// pass must be on, and an explicit off always wins.
+    fn resolve_clouds(
+        requested: CloudMode,
+        sky_enabled: bool,
+        has_assets: bool,
+        device_type: DeviceType,
+        quality: ForwardQuality,
+    ) -> bool {
+        match requested {
+            CloudMode::Off => {
+                log_startup("clouds: off (--clouds off)");
+                false
+            }
+            _ if !sky_enabled => {
+                log_startup("clouds: off (procedural sky is disabled)");
+                false
+            }
+            _ if !has_assets => {
+                log_startup("clouds: off (cloud shadow shader assets unavailable)");
+                false
+            }
+            CloudMode::On => {
+                log_startup("clouds: on (requested, 2.5D layer + cloud shadow map)");
+                true
+            }
+            CloudMode::Auto => {
+                if device_type == DeviceType::DiscreteGpu && quality == ForwardQuality::Main {
+                    log_startup("clouds: on (auto for DiscreteGpu Main tier)");
+                    true
+                } else {
+                    log_startup(&format!(
+                        "clouds: off (auto for {device_type:?} {quality:?})"
+                    ));
+                    false
+                }
+            }
+        }
+    }
+
     /// Decide whether LDR antialiasing can run on this device and output
     /// chain. FXAA samples the LDR target with linear filtering, so the
     /// swapchain format must be filterable.
@@ -2068,6 +2807,145 @@ pub(crate) mod renderer {
     /// `Auto` disables FXAA on the low-end tier: the fullscreen multi-tap pass
     /// costs more than the tier's remaining budget and the scaled render target
     /// already hides some aliasing behind the present blit.
+    /// Decide whether the half-resolution SSAO pair runs.
+    ///
+    /// SSAO reads prepass depth, so it requires the depth-prepass path, a
+    /// sampleable depth format and an R8Unorm render target. `Auto` enables it
+    /// on discrete-GPU main/high tiers only; every unsupported request degrades
+    /// to off with a logged reason instead of changing the topology.
+    fn resolve_ssao(
+        requested: SsaoMode,
+        has_assets: bool,
+        targets_supported: bool,
+        depth_prepass: bool,
+        device_type: DeviceType,
+        quality: ForwardQuality,
+    ) -> bool {
+        match requested {
+            SsaoMode::Off => {
+                log_startup("ssao: off (--ssao off)");
+                false
+            }
+            _ if !depth_prepass => {
+                log_startup("ssao: off (requires the depth-prepass path)");
+                false
+            }
+            _ if !targets_supported => {
+                log_startup("ssao: off (depth sampling or R8Unorm color attachment unsupported)");
+                false
+            }
+            _ if !has_assets => {
+                log_startup("ssao: off (SSAO shader assets unavailable)");
+                false
+            }
+            SsaoMode::On => {
+                log_startup("ssao: on (requested, half-resolution AO + depth-aware blur)");
+                true
+            }
+            SsaoMode::Auto => {
+                if device_type == DeviceType::DiscreteGpu
+                    && matches!(quality, ForwardQuality::Main | ForwardQuality::High)
+                {
+                    log_startup("ssao: on (auto for DiscreteGpu Main/High tier, half resolution)");
+                    true
+                } else {
+                    log_startup(&format!("ssao: off (auto for {device_type:?} {quality:?})"));
+                    false
+                }
+            }
+        }
+    }
+
+    /// Decide whether the HDR bloom chain runs.
+    ///
+    /// Bloom resolves half-float scene color before tone mapping; LDR paths
+    /// never build it. `Auto` enables it on discrete-GPU main/high tiers only,
+    /// every unsupported request degrades to off with a logged reason.
+    fn resolve_bloom(
+        requested: BloomMode,
+        has_assets: bool,
+        targets_supported: bool,
+        hdr: bool,
+        device_type: DeviceType,
+        quality: ForwardQuality,
+    ) -> bool {
+        match requested {
+            BloomMode::Off => {
+                log_startup("bloom: off (--bloom off)");
+                false
+            }
+            _ if !hdr => {
+                log_startup("bloom: off (requires the HDR scene-color path)");
+                false
+            }
+            _ if !targets_supported => {
+                log_startup("bloom: off (Rgba16Float render targets unsupported)");
+                false
+            }
+            _ if !has_assets => {
+                log_startup("bloom: off (bloom shader assets unavailable)");
+                false
+            }
+            BloomMode::On => {
+                log_startup("bloom: on (requested, 3-level HDR chain + tonemap composite)");
+                true
+            }
+            BloomMode::Auto => {
+                if device_type == DeviceType::DiscreteGpu
+                    && matches!(quality, ForwardQuality::Main | ForwardQuality::High)
+                {
+                    log_startup("bloom: on (auto for DiscreteGpu HDR Main/High tier)");
+                    true
+                } else {
+                    log_startup(&format!(
+                        "bloom: off (auto for {device_type:?} {quality:?})"
+                    ));
+                    false
+                }
+            }
+        }
+    }
+
+    fn resolve_point_shadows(
+        requested: PointShadowMode,
+        has_assets: bool,
+        targets_supported: bool,
+        device_type: DeviceType,
+        quality: ForwardQuality,
+    ) -> bool {
+        match requested {
+            PointShadowMode::Off => {
+                log_startup("point shadows: off (--point-shadows off)");
+                false
+            }
+            _ if !targets_supported => {
+                log_startup("point shadows: off (depth attachment/sampled depth unsupported)");
+                false
+            }
+            _ if !has_assets => {
+                log_startup("point shadows: off (shadow shader assets unavailable)");
+                false
+            }
+            PointShadowMode::On => {
+                log_startup("point shadows: on (requested, 3x2 atlas of 256 texel faces)");
+                true
+            }
+            PointShadowMode::Auto => {
+                if device_type == DeviceType::DiscreteGpu
+                    && matches!(quality, ForwardQuality::Main | ForwardQuality::High)
+                {
+                    log_startup("point shadows: on (auto for DiscreteGpu Main/High tier)");
+                    true
+                } else {
+                    log_startup(&format!(
+                        "point shadows: off (auto for {device_type:?} {quality:?})"
+                    ));
+                    false
+                }
+            }
+        }
+    }
+
     fn resolve_fxaa(
         device: &Device,
         format: TextureFormat,
@@ -2115,6 +2993,7 @@ pub(crate) mod renderer {
         fxaa_resource: Option<ResourceId>,
         fxaa: bool,
         present_blit: bool,
+        bloom: bool,
         format: TextureFormat,
         hdr: Option<TextureHandle>,
         scene_color: Option<TextureHandle>,
@@ -2130,6 +3009,7 @@ pub(crate) mod renderer {
                 fxaa_resource: pipeline.fxaa_color_resource(),
                 fxaa: config.fxaa,
                 present_blit: config.present_blit,
+                bloom: config.bloom,
                 format,
                 hdr: None,
                 scene_color: None,
@@ -2191,6 +3071,9 @@ pub(crate) mod renderer {
             let mut wire = || -> Result<(), Box<dyn Error>> {
                 if let Some(texture) = hdr {
                     recorder.set_tonemap_source(device, Some(texture))?;
+                    if self.bloom {
+                        recorder.set_bloom_source(device, Some(texture))?;
+                    }
                 }
                 if self.fxaa {
                     if let Some(texture) = scene_color {
@@ -2329,6 +3212,7 @@ pub(crate) mod renderer {
         targets: &mut RenderTargets,
         render_scale: f32,
         dynamic_resolution: bool,
+        target_fps: f32,
         max_frames: Option<u64>,
     ) -> Result<(), Box<dyn Error>> {
         let mut waiter = PlatformFrameWait::new(platform);
@@ -2349,6 +3233,14 @@ pub(crate) mod renderer {
         let mut sum_total = Duration::ZERO;
         let mut sum_late = Duration::ZERO;
         let mut sum_missed = 0u64;
+        // Per-pass GPU samples accumulate once per published timing generation
+        // so a delayed sample is never counted twice.
+        let mut pass_totals: BTreeMap<String, (Duration, u64)> = BTreeMap::new();
+        let mut pass_order: Vec<String> = Vec::new();
+        let mut pass_frame_total = Duration::ZERO;
+        let mut pass_sample_frames = 0u64;
+        let mut last_pass_generation = 0u64;
+        let mut pass_timing_unavailable_reported = false;
         // Frame-start timestamps give the wall-clock interval used as the
         // GPU-time proxy when timestamp queries are unavailable.
         let mut last_frame_now: Option<Duration> = None;
@@ -2470,6 +3362,26 @@ pub(crate) mod renderer {
                             }
                         }
                     }
+                    let generation = frame_loop.gpu_timing_generation();
+                    if generation != last_pass_generation {
+                        last_pass_generation = generation;
+                        if let Some(passes) = frame_loop.last_pass_timings() {
+                            let mut frame_total = Duration::ZERO;
+                            for pass in passes {
+                                if !pass_totals.contains_key(&pass.name) {
+                                    pass_order.push(pass.name.clone());
+                                }
+                                let entry = pass_totals
+                                    .entry(pass.name.clone())
+                                    .or_insert((Duration::ZERO, 0));
+                                entry.0 += pass.duration;
+                                entry.1 += 1;
+                                frame_total += pass.duration;
+                            }
+                            pass_frame_total += frame_total;
+                            pass_sample_frames += 1;
+                        }
+                    }
                     if result != PresentResult::Presented || frame_loop.presenter().needs_recreate()
                     {
                         let info = frame_loop.recreate(device, recorder)?;
@@ -2519,6 +3431,51 @@ pub(crate) mod renderer {
                             "ResonateSmoke",
                             &message,
                         );
+                        if pass_totals.is_empty() {
+                            if !pass_timing_unavailable_reported {
+                                if frame_loop.is_gpu_timing_enabled() {
+                                    log_startup(
+                                        "gpu passes: no timestamp samples published; per-pass GPU timing unavailable",
+                                    );
+                                } else {
+                                    log_startup(
+                                        "gpu passes: unavailable (GPU timestamp queries disabled at startup)",
+                                    );
+                                }
+                                pass_timing_unavailable_reported = true;
+                            }
+                        } else {
+                            let budget = 1000.0 / f64::from(target_fps.max(1.0));
+                            let mut fields = String::new();
+                            for name in &pass_order {
+                                if let Some((sum, count)) = pass_totals.get(name)
+                                    && *count > 0
+                                {
+                                    fields.push_str(&format!(
+                                        " {name}={:.2}ms",
+                                        sum.as_secs_f64() * 1000.0 / *count as f64
+                                    ));
+                                }
+                            }
+                            let samples = pass_sample_frames.max(1) as f64;
+                            let total = pass_frame_total.as_secs_f64() * 1000.0 / samples;
+                            let message = format!(
+                                "gpu passes:{fields} total={total:.2}ms budget={budget:.2}ms ({:.0}%) samples={}",
+                                total / budget * 100.0,
+                                pass_sample_frames,
+                            );
+                            println!("{message}");
+                            #[cfg(target_os = "android")]
+                            resonate_platform::android_log(
+                                resonate_platform::ANDROID_LOG_INFO,
+                                "ResonateSmoke",
+                                &message,
+                            );
+                            pass_totals.clear();
+                            pass_order.clear();
+                            pass_frame_total = Duration::ZERO;
+                            pass_sample_frames = 0;
+                        }
                         report_start = Instant::now();
                         report_frames = 0;
                         report_stalls = 0;
@@ -2556,7 +3513,10 @@ pub(crate) mod renderer {
 
 #[cfg(test)]
 mod tests {
-    use super::{AntialiasMode, ColorPipelineRequest, IblMode, PreviewOptions, SkyMode};
+    use super::{
+        AntialiasMode, BloomMode, CloudMode, ColorPipelineRequest, IblMode, PointShadowMode,
+        PreviewOptions, SkyMode, SsaoMode,
+    };
 
     fn parse(args: &[&str]) -> Result<PreviewOptions, String> {
         let args: Vec<String> = args.iter().map(|value| value.to_string()).collect();
@@ -2570,7 +3530,57 @@ mod tests {
         assert_eq!(options.antialias, AntialiasMode::Auto);
         assert_eq!(options.sky, SkyMode::Auto);
         assert_eq!(options.ibl, IblMode::Auto);
+        assert_eq!(options.clouds, CloudMode::Auto);
+        assert_eq!(options.ssao, SsaoMode::Auto);
         assert_eq!(options.render_scale, 1.0);
+    }
+
+    #[test]
+    fn preview_options_parse_ssao_modes() {
+        assert_eq!(parse(&["--ssao", "auto"]).unwrap().ssao, SsaoMode::Auto);
+        assert_eq!(parse(&["--ssao", "on"]).unwrap().ssao, SsaoMode::On);
+        assert_eq!(parse(&["--ssao", "off"]).unwrap().ssao, SsaoMode::Off);
+        assert!(parse(&["--ssao", "basic"]).is_err());
+        assert!(parse(&["--ssao"]).is_err());
+    }
+
+    #[test]
+    fn preview_options_parse_bloom_modes() {
+        assert_eq!(parse(&["--bloom", "auto"]).unwrap().bloom, BloomMode::Auto);
+        assert_eq!(parse(&["--bloom", "on"]).unwrap().bloom, BloomMode::On);
+        assert_eq!(parse(&["--bloom", "off"]).unwrap().bloom, BloomMode::Off);
+        assert!(parse(&["--bloom", "high"]).is_err());
+        assert!(parse(&["--bloom"]).is_err());
+    }
+
+    #[test]
+    fn parses_point_shadow_mode() {
+        assert_eq!(
+            parse(&["--point-shadows", "auto"]).unwrap().point_shadows,
+            PointShadowMode::Auto
+        );
+        assert_eq!(
+            parse(&["--point-shadows", "on"]).unwrap().point_shadows,
+            PointShadowMode::On
+        );
+        assert_eq!(
+            parse(&["--point-shadows", "off"]).unwrap().point_shadows,
+            PointShadowMode::Off
+        );
+        assert!(parse(&["--point-shadows", "low"]).is_err());
+        assert!(parse(&["--point-shadows"]).is_err());
+    }
+
+    #[test]
+    fn preview_options_parse_cloud_modes() {
+        assert_eq!(
+            parse(&["--clouds", "auto"]).unwrap().clouds,
+            CloudMode::Auto
+        );
+        assert_eq!(parse(&["--clouds", "on"]).unwrap().clouds, CloudMode::On);
+        assert_eq!(parse(&["--clouds", "off"]).unwrap().clouds, CloudMode::Off);
+        assert!(parse(&["--clouds", "basic"]).is_err());
+        assert!(parse(&["--clouds"]).is_err());
     }
 
     #[test]
@@ -2600,7 +3610,10 @@ mod tests {
         let parameters = super::renderer::sky_parameters_from_material(&definition).unwrap();
         assert_eq!(
             parameters,
-            resonate_render::pipeline::SkyParameters::default()
+            resonate_render::pipeline::SkyParameters {
+                cloud_enabled: true,
+                ..Default::default()
+            }
         );
 
         let custom = r#"<material name="sky" version="1">

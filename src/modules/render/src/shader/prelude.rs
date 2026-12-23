@@ -28,6 +28,12 @@ pub fn vulkan_core_prelude() -> String {
     text.push_str("#define RESONATE_PASS_SAMPLER_0 [vk::binding(8, 2)]\n");
     text.push_str("#define RESONATE_PASS_TEXTURE_1 [vk::binding(9, 2)]\n");
     text.push_str("#define RESONATE_PASS_SAMPLER_1 [vk::binding(10, 2)]\n");
+    text.push_str("#define RESONATE_PASS_TEXTURE_2 [vk::binding(11, 2)]\n");
+    text.push_str("#define RESONATE_PASS_SAMPLER_2 [vk::binding(12, 2)]\n");
+    text.push_str("#define RESONATE_PASS_TEXTURE_3 [vk::binding(13, 2)]\n");
+    text.push_str("#define RESONATE_PASS_SAMPLER_3 [vk::binding(14, 2)]\n");
+    text.push_str("#define RESONATE_PASS_TEXTURE_4 [vk::binding(15, 2)]\n");
+    text.push_str("#define RESONATE_PASS_SAMPLER_4 [vk::binding(16, 2)]\n");
     text.push_str("#define RESONATE_MATERIAL_BLOCK [vk::binding(0, 3)]\n");
     text.push_str("#define RESONATE_MATERIAL_DRAW_BLOCK [vk::binding(0, 3)]\n");
     text.push_str("#define RESONATE_PUSH_CONSTANT [vk::push_constant]\n");

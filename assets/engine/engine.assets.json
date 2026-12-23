@@ -163,8 +163,22 @@
       "dependencies": [
         "engine.shader.sky.vs",
         "engine.shader.sky.fs",
-        "engine.shader.sky.ldr.fs"
+        "engine.shader.sky.ldr.fs",
+        "engine.shader.sky.clear.fs",
+        "engine.shader.sky.ldr.clear.fs",
+        "engine.shader.sky.capture.clear.fs",
+        "engine.shader.sky.cloud_shadow.fs"
       ]
+    },
+    {
+      "id": "engine.shader.sky.cloud_shadow.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/sky.slang",
+      "module": "sky_cloud_shadow",
+      "entry": "fsCloudShadow",
+      "stage": "fragment",
+      "embedded": true,
+      "output": "engine/shaders/sky_cloud_shadow.fs.rasset"
     },
     {
       "id": "engine.shader.sky.capture.fs",
@@ -175,6 +189,36 @@
       "stage": "fragment",
       "embedded": true,
       "output": "engine/shaders/sky_capture.fs.rasset"
+    },
+    {
+      "id": "engine.shader.sky.clear.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/sky.slang",
+      "module": "sky_clear",
+      "entry": "fsSkyClear",
+      "stage": "fragment",
+      "embedded": true,
+      "output": "engine/shaders/sky_clear.fs.rasset"
+    },
+    {
+      "id": "engine.shader.sky.ldr.clear.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/sky.slang",
+      "module": "sky_ldr_clear",
+      "entry": "fsSkyLdrClear",
+      "stage": "fragment",
+      "embedded": true,
+      "output": "engine/shaders/sky_ldr_clear.fs.rasset"
+    },
+    {
+      "id": "engine.shader.sky.capture.clear.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/sky.slang",
+      "module": "sky_capture_clear",
+      "entry": "fsSkyCaptureClear",
+      "stage": "fragment",
+      "embedded": true,
+      "output": "engine/shaders/sky_capture_clear.fs.rasset"
     },
     {
       "id": "engine.shader.sky_prefilter.vs",
@@ -195,6 +239,96 @@
       "stage": "fragment",
       "embedded": true,
       "output": "engine/shaders/sky_prefilter.fs.rasset"
+    },
+    {
+      "id": "engine.shader.ssao.vs",
+      "type": "shader",
+      "source": "assets/engine/shaders/ssao.slang",
+      "module": "ssao",
+      "entry": "vsSsao",
+      "stage": "vertex",
+      "output": "engine/shaders/ssao.vs.rasset"
+    },
+    {
+      "id": "engine.shader.ssao.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/ssao.slang",
+      "module": "ssao",
+      "entry": "fsSsao",
+      "stage": "fragment",
+      "output": "engine/shaders/ssao.fs.rasset"
+    },
+    {
+      "id": "engine.shader.ssao_blur.vs",
+      "type": "shader",
+      "source": "assets/engine/shaders/ssao_blur.slang",
+      "module": "ssao_blur",
+      "entry": "vsSsaoBlur",
+      "stage": "vertex",
+      "output": "engine/shaders/ssao_blur.vs.rasset"
+    },
+    {
+      "id": "engine.shader.ssao_blur.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/ssao_blur.slang",
+      "module": "ssao_blur",
+      "entry": "fsSsaoBlur",
+      "stage": "fragment",
+      "output": "engine/shaders/ssao_blur.fs.rasset"
+    },
+    {
+      "id": "engine.shader.bloom.vs",
+      "type": "shader",
+      "source": "assets/engine/shaders/bloom.slang",
+      "module": "bloom",
+      "entry": "vsBloom",
+      "stage": "vertex",
+      "output": "engine/shaders/bloom.vs.rasset"
+    },
+    {
+      "id": "engine.shader.bloom_prefilter.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/bloom.slang",
+      "module": "bloom_prefilter",
+      "entry": "fsBloomPrefilter",
+      "stage": "fragment",
+      "output": "engine/shaders/bloom_prefilter.fs.rasset"
+    },
+    {
+      "id": "engine.shader.bloom_down.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/bloom.slang",
+      "module": "bloom_down",
+      "entry": "fsBloomDown",
+      "stage": "fragment",
+      "output": "engine/shaders/bloom_down.fs.rasset"
+    },
+    {
+      "id": "engine.shader.bloom_up.vs",
+      "type": "shader",
+      "source": "assets/engine/shaders/bloom_up.slang",
+      "module": "bloom_up",
+      "entry": "vsBloomUp",
+      "stage": "vertex",
+      "output": "engine/shaders/bloom_up.vs.rasset"
+    },
+    {
+      "id": "engine.shader.bloom_up.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/bloom_up.slang",
+      "module": "bloom_up",
+      "entry": "fsBloomUp",
+      "stage": "fragment",
+      "output": "engine/shaders/bloom_up.fs.rasset"
+    },
+    {
+      "id": "engine.shader.bloom_composite.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/bloom_up.slang",
+      "module": "bloom_composite",
+      "entry": "fsBloomComposite",
+      "stage": "fragment",
+      "output": "engine/shaders/bloom_composite.fs.rasset"
     }
   ]
 }

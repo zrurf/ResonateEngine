@@ -451,11 +451,7 @@ fn executor_lowers_cross_queue_dependencies_to_timeline_fences() {
         &resolution,
         &BTreeMap::new(),
         &mut recorder,
-        RenderTiming {
-            query_pool: timing_pool,
-            start_query: 0,
-            end_query: 1,
-        },
+        RenderTiming::frame(timing_pool, 0, 1),
     )
     .unwrap();
     assert_eq!(

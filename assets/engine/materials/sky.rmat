@@ -12,6 +12,21 @@
     <parameter name="zenithMultiplier" type="color" value="1.35 1.35 1.35 1"/>
     <parameter name="horizonMultiplier" type="color" value="0.85 0.85 0.85 1"/>
     <parameter name="groundMultiplier" type="color" value="0.32 0.32 0.32 1"/>
+    <parameter name="cloudEnabled" type="scalar" value="1"/>
+    <parameter name="cloudCoverage" type="scalar" value="0.45"/>
+    <parameter name="cloudDensity" type="scalar" value="1"/>
+    <parameter name="cloudLayerHeight" type="scalar" value="900"/>
+    <parameter name="cloudLayerThickness" type="scalar" value="320"/>
+    <parameter name="cloudWindX" type="scalar" value="0.004"/>
+    <parameter name="cloudWindZ" type="scalar" value="0.0015"/>
+    <parameter name="cloudTime" type="scalar" value="0"/>
+    <parameter name="cloudNoiseScale" type="scalar" value="0.0012"/>
+    <parameter name="cloudDetail" type="scalar" value="0.45"/>
+    <parameter name="cloudColor" type="color" value="0.86 0.89 0.94 1"/>
+    <parameter name="cloudSunScatter" type="scalar" value="0.65"/>
+    <parameter name="cloudHorizonFade" type="scalar" value="0.12"/>
+    <parameter name="cloudShadowStrength" type="scalar" value="0.7"/>
+    <parameter name="cloudShadowRegion" type="scalar" value="320"/>
   </parameters>
   <render_state blend="opaque" cull="none" depth_test="false" depth_write="false"/>
 </material>

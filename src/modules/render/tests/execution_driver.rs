@@ -294,11 +294,7 @@ fn frame_driver_reuses_one_command_slot_per_frame() {
                 &graph,
                 &no_external,
                 &mut pass_recorder,
-                Some(RenderTiming {
-                    query_pool: timing_pool,
-                    start_query: frame * 2,
-                    end_query: frame * 2 + 1,
-                }),
+                Some(RenderTiming::frame(timing_pool, frame * 2, frame * 2 + 1)),
             )
             .unwrap();
         assert_eq!(commands.submissions().len(), 1, "frame {frame}");

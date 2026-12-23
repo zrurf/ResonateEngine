@@ -12,9 +12,9 @@ pub use cache::RenderFrameCache;
 pub use command_slots::{CommandSlotLease, CommandSlotPool};
 pub use driver::RenderFrameDriver;
 pub use executor::{
-    ComputeRecordContext, ExecutedCommands, ExecutedFrame, PassRecorder, QueueSubmissionRecord,
-    RenderExecutionError, RenderExecutor, RenderPassRecordContext, RenderQueues, RenderTiming,
-    TransferRecordContext,
+    ComputeRecordContext, ExecutedCommands, ExecutedFrame, PassGpuTiming, PassRecorder,
+    PassTimingKind, QueueSubmissionRecord, RenderExecutionError, RenderExecutor,
+    RenderPassRecordContext, RenderQueues, RenderTiming, TimingBracket, TransferRecordContext,
 };
 pub use frame_data::{FrameDataPrepareContext, FrameDataPrepareRecorder, prepare_frame_data};
 pub use resources::{

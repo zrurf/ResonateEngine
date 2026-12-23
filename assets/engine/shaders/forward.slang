@@ -36,6 +36,14 @@ struct FrameViewData {
     // widest prefiltered mip index. A uniform switch keeps the analytic fallback
     // available in the same shader instead of duplicating the whole variant.
     float4 environment;
+    // Cloud shadow state: x = 1 when the cloud shadow map is bound, y = reserved,
+    // z = world-space region size covered by the map, w = reserved. Zero keeps
+    // the cloud factor at 1.0 for shaders recorded without a cloud pass.
+    float4 cloud;
+    // Screen-space ambient occlusion state: x = 1 when the blurred AO map is
+    // bound, y = radius, z = intensity, w = reserved. Zero keeps the ambient
+    // term unoccluded for pipelines recorded without SSAO.
+    float4 ssao;
 };
 
 struct PointLightData {
@@ -76,6 +84,36 @@ RESONATE_PASS_SAMPLER_0 SamplerComparisonState shadowSampler;
 // sampled or the analytic fallback runs.
 RESONATE_PASS_TEXTURE_1 Texture2D<float3> environmentMap;
 RESONATE_PASS_SAMPLER_1 SamplerState environmentSampler;
+
+// Low-resolution cloud shadow map. It stores directional-light transmittance
+// (1 = lit) and is declared unconditionally for the same reason: the renderer
+// binds a 1x1 fully lit placeholder when clouds are disabled, so the analytic
+// shading path needs no separate shader variant.
+RESONATE_PASS_TEXTURE_2 Texture2D<float> cloudShadowMap;
+RESONATE_PASS_SAMPLER_2 SamplerState cloudShadowSampler;
+
+// Blurred screen-space ambient occlusion in [0, 1] (1 = unoccluded). Declared
+// unconditionally like the other optional maps: the renderer binds a 1x1
+// placeholder and keeps frameView.ssao.x at zero until the SSAO passes exist.
+RESONATE_PASS_TEXTURE_3 Texture2D<float> ssaoMap;
+RESONATE_PASS_SAMPLER_3 SamplerState ssaoSampler;
+
+// Point-light shadow atlas: one 3x2 grid of square depth tiles per selected
+// light. Entries stay disabled until a light is selected, so one shader serves
+// scenes with zero, one, or up to four shadowed point lights.
+RESONATE_PASS_TEXTURE_4 Texture2D<float> pointShadowMap;
+RESONATE_PASS_SAMPLER_4 SamplerComparisonState pointShadowSampler;
+
+struct PointShadowEntry {
+    // Six face matrices (four columns each), then near/far/bias/enabled and
+    // the light position/radius used to match the entry to a point light.
+    float4 faces[24];
+    float4 params;
+    float4 positionRadius;
+};
+
+static const uint MAX_POINT_SHADOWS = 4;
+RESONATE_PASS_STORAGE_4 StructuredBuffer<PointShadowEntry> pointShadowLights;
 
 static const float PI = 3.14159265359;
 // Roughness floor keeps the GGX denominator and the specular lobe away from
@@ -337,6 +375,103 @@ float sampleDirectionalShadow(float4 shadowCoord)
     return sum / 5.0;
 }
 
+// Sample the point-light shadow atlas for one selected slot. The faces are
+// chosen by the dominant axis of the light-to-surface vector, which matches the
+// six matrices the renderer uploads.
+float samplePointShadow(uint slot, float3 worldPos)
+{
+    PointShadowEntry entry = pointShadowLights[slot];
+    if (entry.params.w <= 0.5) {
+        return 1.0;
+    }
+    float3 offset = worldPos - entry.positionRadius.xyz;
+    float3 absOffset = abs(offset);
+    uint face = 0;
+    if (absOffset.x >= absOffset.y && absOffset.x >= absOffset.z) {
+        face = offset.x >= 0.0 ? 0 : 1;
+    } else if (absOffset.y >= absOffset.z) {
+        face = offset.y >= 0.0 ? 2 : 3;
+    } else {
+        face = offset.z >= 0.0 ? 4 : 5;
+    }
+    float4 m0 = entry.faces[face * 4 + 0];
+    float4 m1 = entry.faces[face * 4 + 1];
+    float4 m2 = entry.faces[face * 4 + 2];
+    float4 m3 = entry.faces[face * 4 + 3];
+    float4 clip = m0 * worldPos.x + m1 * worldPos.y + m2 * worldPos.z + m3;
+    if (clip.w <= 1.0e-5) {
+        return 1.0;
+    }
+    float3 ndc = clip.xyz / clip.w;
+    if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 ||
+        ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    // Each light occupies a 3x2 block of tiles; the atlas stacks the blocks
+    // vertically. `params.y` is the total tile-row count (2 per light).
+    float rows = max(entry.params.y, 2.0);
+    float columns = 3.0;
+    float2 tileSize = float2(1.0 / columns, 1.0 / rows);
+    float2 tile = float2(float(face % 3), float(slot) * 2.0 + float(face / 3));
+    float2 uv = ndc.xy * 0.5 + 0.5;
+    float2 atlasUv = (tile + uv) * tileSize;
+    float2 texel = tileSize / max(entry.params.x, 1.0);
+    float2 uvMin = tile * tileSize + 0.5 * texel;
+    float2 uvMax = (tile + 1.0) * tileSize - 0.5 * texel;
+    float compareDepth = ndc.z + entry.params.z;
+    // A 3x3 tap grid inside the tile gives a compact PCF penumbra without
+    // sampling neighbouring faces.
+    float sum = 0.0;
+    for (int y = -1; y <= 1; ++y)
+    {
+        for (int x = -1; x <= 1; ++x)
+        {
+            float2 tap = clamp(atlasUv + float2(float(x), float(y)) * texel, uvMin, uvMax);
+            sum += pointShadowMap.SampleCmpLevelZero(pointShadowSampler, tap, compareDepth);
+        }
+    }
+    return sum / 9.0;
+}
+
+// Find the atlas slot of a point light by matching its position and radius.
+// Entries are unique per light, and lights outside the selection keep the term
+// fully lit.
+float samplePointLightShadow(float3 worldPos, PointLightData light)
+{
+    for (uint slot = 0; slot < MAX_POINT_SHADOWS; ++slot)
+    {
+        PointShadowEntry entry = pointShadowLights[slot];
+        if (entry.params.w <= 0.5) {
+            continue;
+        }
+        if (distance(entry.positionRadius.xyz, light.positionRadius.xyz) < 1.0e-4) {
+            return samplePointShadow(slot, worldPos);
+        }
+    }
+    return 1.0;
+}
+
+// Sample the cloud shadow map for a world position. The map is centred on the
+// camera and covers a fixed world-space region; outside it, and when no cloud
+// pass was recorded, the factor stays at 1.0 so only the CSM term darkens the
+// directional light.
+float sampleCloudShadow(float3 worldPos)
+{
+    if (frameView.cloud.x <= 0.5) {
+        return 1.0;
+    }
+    float region = max(frameView.cloud.z, 1.0);
+    float3 cameraPos = shadowData[8].xyz;
+    float2 uv = 0.5 + (worldPos.xz - cameraPos.xz) / region;
+    float edge = max(abs(uv.x * 2.0 - 1.0), abs(uv.y * 2.0 - 1.0));
+    float fade = smoothstep(1.0, 0.75, edge);
+    float sampled = cloudShadowMap.SampleLevel(cloudShadowSampler, clamp(uv, 0.0, 1.0), 0.0);
+    if (isnan(sampled) || isinf(sampled)) {
+        return 1.0;
+    }
+    return lerp(1.0, saturate(sampled), fade);
+}
+
 // Surface shading shared by both fragment entry points. The result is linear
 // scene radiance; only the entry point decides how it reaches the LDR target.
 float3 shadeSurface(FSInput input)
@@ -357,7 +492,7 @@ float3 shadeSurface(FSInput input)
     float3 diffuseColor = base * (1.0 - metallic);
     float3 f0 = lerp(DIELECTRIC_F0, base, metallic);
 
-    float shadow = sampleDirectionalShadow(input.shadowCoord);
+    float shadow = sampleDirectionalShadow(input.shadowCoord) * sampleCloudShadow(input.worldPos);
     float3 sunDir = normalize(frameView.lightDir.xyz);
     float3 sunRadiance = frameView.lightColor.rgb * shadow;
     float3 color = evaluateBrdf(n, v, sunDir, diffuseColor, f0, roughness) * sunRadiance;
@@ -381,7 +516,9 @@ float3 shadeSurface(FSInput input)
         float atten = saturate(1.0 - dist / radius);
         float3 l = toLight / max(dist, 0.001);
         float3 radiance = light.colorIntensity.rgb * (atten * atten);
-        color += evaluateBrdf(n, v, l, diffuseColor, f0, roughness) * radiance;
+        float pointShadow = samplePointLightShadow(input.worldPos, light);
+        color += evaluateBrdf(n, v, l, diffuseColor, f0, roughness) * radiance *
+            pointShadow;
     }
 
     // Environment term. The intensity is shared with the analytic fallback
@@ -417,8 +554,22 @@ float3 shadeSurface(FSInput input)
         reflected = normalize(lerp(reflected, n, roughness * roughness));
         radiance = skyRadiance(reflected, sunDir, frameView.lightColor.rgb, zenith, horizon, ground);
     }
+    // Screen-space ambient occlusion attenuates only the indirect
+    // (environment) term. Direct sunlight and clustered point lights keep their
+    // full intensity, so contact shadows never darken a lit surface beyond the
+    // occlusion it actually receives from the surrounding geometry.
+    float ambientOcclusion = 1.0;
+    if (frameView.ssao.x > 0.5)
+    {
+        float sampledOcclusion =
+            ssaoMap.SampleLevel(ssaoSampler, input.position.xy * frameView.viewport.zw, 0.0);
+        if (!isnan(sampledOcclusion) && !isinf(sampledOcclusion))
+        {
+            ambientOcclusion = saturate(sampledOcclusion);
+        }
+    }
     float3 environment = (irradiance * diffuseColor + radiance * environmentBrdf(f0, roughness, ndv))
-        * environmentIntensity;
+        * (environmentIntensity * ambientOcclusion);
 
     return sanitizeColor(color + environment + frameView.tint.rgb);
 }

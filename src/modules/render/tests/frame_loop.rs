@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use resonate_render::execution::{
-    FrameDataPrepareContext, FrameDataPrepareRecorder, PassRecorder, RenderError, RenderQueues,
+    FrameDataPrepareContext, FrameDataPrepareRecorder, PassRecorder, PassTimingKind, RenderError,
+    RenderQueues,
 };
 use resonate_render::frame_loop::{FrameLoopError, FrameOutcome, FrameWait, RenderFrameLoop};
 use resonate_render::graph::{
@@ -223,7 +224,21 @@ fn frame_loop_presents_successive_frames_and_cleans_up() {
     }
     assert_eq!(frame_loop.pending_command_count(), 1);
     assert_eq!(frame_loop.presenter().pending_frame_completions().len(), 1);
-    assert_eq!(frame_loop.gpu_frame_timing(), Some(Duration::from_nanos(1)));
+    assert!(frame_loop.gpu_frame_timing().is_some());
+    let passes = frame_loop
+        .last_pass_timings()
+        .expect("the published timing sample must include per-pass durations");
+    assert_eq!(
+        passes
+            .iter()
+            .map(|pass| pass.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["present-color", "present-transition", "post-color"]
+    );
+    assert_eq!(passes[0].kind, PassTimingKind::Graphics);
+    assert_eq!(passes[1].kind, PassTimingKind::Transfer);
+    assert_eq!(passes[2].kind, PassTimingKind::Graphics);
+    assert!(passes.iter().all(|pass| pass.duration > Duration::ZERO));
 
     let mut decision = None;
     for _ in 0..5 {
@@ -351,10 +366,7 @@ fn frame_loop_presents_successive_frames_and_cleans_up() {
         .unwrap();
     assert!(matches!(after_resolution, FrameOutcome::Presented { .. }));
 
-    assert_eq!(
-        frame_loop.poll_gpu_timing(&device).unwrap(),
-        Some(Duration::from_nanos(1))
-    );
+    assert!(frame_loop.poll_gpu_timing(&device).unwrap().is_some());
     assert_eq!(frame_loop.pending_command_count(), 0);
     frame_loop.disable_gpu_timing(&device).unwrap();
     assert!(!frame_loop.is_gpu_timing_enabled());

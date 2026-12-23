@@ -11,8 +11,9 @@ use resonate_rhi::{
 use thiserror::Error;
 
 use crate::execution::{
-    ExecutedCommands, FrameDataPrepareRecorder, GpuResource, PassRecorder, RenderError,
-    RenderExecutionError, RenderFrameDriver, RenderQueues, RenderTiming,
+    ExecutedCommands, FrameDataPrepareRecorder, GpuResource, PassGpuTiming, PassRecorder,
+    RenderError, RenderExecutionError, RenderFrameDriver, RenderQueues, RenderTiming,
+    TimingBracket,
 };
 use crate::graph::{
     ExecutionPlan, GraphError, RenderGraph, ResolutionPlan, ResourceId, ViewportExtent,
@@ -120,39 +121,76 @@ const MAX_TIMING_RETRIES: u32 = 4;
 struct FrameTimingState {
     pool: QueryPoolHandle,
     in_use: Vec<bool>,
+    /// Queries reserved per ring slot: frame pair plus one pair per work item.
+    per_slot: u32,
+    /// Work items the ring slot can bracket, derived from the plan pass count.
+    pass_capacity: u32,
     last_completed: Option<Duration>,
+    /// Per-work-item GPU durations of the frame that produced `last_completed`.
+    last_pass_timings: Option<Vec<PassGpuTiming>>,
     generation: u64,
     observed_generation: u64,
 }
 
 /// Read one timing slot and release it once the results are settled.
 ///
-/// Returns `false` while the GPU has not published both timestamps yet: the
-/// completion fence can signal before the timestamp writes are visible to the
-/// host, and resetting the slot at that point would drop the sample.
+/// Returns `false` while the GPU has not published all timestamps of the slot,
+/// including every bracket of the recorded frame: the completion fence can
+/// signal before the timestamp writes are visible to the host, and resetting
+/// the slot at that point would drop or truncate the sample.
 fn resolve_timing_slot(
     device: &Device,
     timing: &mut Option<FrameTimingState>,
     slot: u32,
+    brackets: &[TimingBracket],
 ) -> Result<bool, FrameLoopError> {
     let Some(state) = timing.as_mut() else {
         return Ok(true);
     };
-    let results = device.query_pool_results(state.pool, slot * 2, 2)?;
+    let frequency = device.caps().timestamp_frequency_hz;
+    if frequency == 0 {
+        return Ok(false);
+    }
+    let base = slot * state.per_slot;
+    let requested = 2 + u32::try_from(brackets.len())
+        .unwrap_or(u32::MAX / 2)
+        .saturating_mul(2);
+    let count = requested.min(state.per_slot);
+    let results = device.query_pool_results(state.pool, base, count)?;
     let (Some(start), Some(end)) = (results[0], results[1]) else {
         return Ok(false);
     };
-    let _ = device.reset_query_pool(state.pool, slot * 2, 2);
-    if end >= start {
-        let frequency = device.caps().timestamp_frequency_hz;
-        if frequency > 0 {
-            let ticks = u128::from(end - start);
-            let total_nanos = ticks.saturating_mul(1_000_000_000) / u128::from(frequency);
-            let seconds = (total_nanos / 1_000_000_000).min(u128::from(u64::MAX)) as u64;
-            let nanos = (total_nanos % 1_000_000_000) as u32;
-            state.last_completed = Some(Duration::new(seconds, nanos));
-            state.generation = state.generation.saturating_add(1);
+    let mut pass_samples = Vec::with_capacity(brackets.len());
+    for (index, bracket) in brackets.iter().enumerate() {
+        let begin = results.get(2 + index * 2).copied().flatten();
+        let finish = results.get(3 + index * 2).copied().flatten();
+        let (Some(begin), Some(finish)) = (begin, finish) else {
+            return Ok(false);
+        };
+        if finish < begin {
+            return Ok(false);
         }
+        let ticks = finish - begin;
+        let total_nanos = u128::from(ticks).saturating_mul(1_000_000_000) / u128::from(frequency);
+        pass_samples.push(PassGpuTiming {
+            name: bracket.name.clone(),
+            kind: bracket.kind,
+            passes: bracket.passes.clone(),
+            duration: Duration::new(
+                (total_nanos / 1_000_000_000).min(u128::from(u64::MAX)) as u64,
+                (total_nanos % 1_000_000_000) as u32,
+            ),
+        });
+    }
+    let _ = device.reset_query_pool(state.pool, base, state.per_slot);
+    if end >= start {
+        let ticks = u128::from(end - start);
+        let total_nanos = ticks.saturating_mul(1_000_000_000) / u128::from(frequency);
+        let seconds = (total_nanos / 1_000_000_000).min(u128::from(u64::MAX)) as u64;
+        let nanos = (total_nanos % 1_000_000_000) as u32;
+        state.last_completed = Some(Duration::new(seconds, nanos));
+        state.last_pass_timings = (!pass_samples.is_empty()).then_some(pass_samples);
+        state.generation = state.generation.saturating_add(1);
     }
     if let Some(used) = state.in_use.get_mut(slot as usize) {
         *used = false;
@@ -166,6 +204,21 @@ fn release_timing_slot(timing: &mut Option<FrameTimingState>, slot: u32) {
     {
         *used = false;
     }
+}
+
+/// Reset a timing slot whose frame was destroyed without producing a usable
+/// sample. Without this a later frame reuses written-but-unreset timestamp
+/// queries, which Vulkan validation and some drivers reject.
+fn reset_timing_slot(
+    device: &Device,
+    timing: &Option<FrameTimingState>,
+    slot: u32,
+) -> Result<(), FrameLoopError> {
+    if let Some(state) = timing.as_ref() {
+        let base = slot * state.per_slot;
+        device.reset_query_pool(state.pool, base, state.per_slot)?;
+    }
+    Ok(())
 }
 
 /// Frame wait hook backed by a `resonate-platform` backend.
@@ -282,6 +335,23 @@ impl RenderFrameLoop {
         self.timing.as_ref().and_then(|state| state.last_completed)
     }
 
+    /// Per-work-item GPU durations of the frame that produced the latest
+    /// completed frame sample, in recording order.
+    ///
+    /// `None` before the first sample settles, when timing is disabled, or when
+    /// the frame recorded no per-pass brackets.
+    pub fn last_pass_timings(&self) -> Option<&[PassGpuTiming]> {
+        self.timing
+            .as_ref()
+            .and_then(|state| state.last_pass_timings.as_deref())
+    }
+
+    /// Monotonic counter incremented whenever a new GPU timing sample settles.
+    /// Hosts use it to accumulate each sample exactly once.
+    pub fn gpu_timing_generation(&self) -> u64 {
+        self.timing.as_ref().map_or(0, |state| state.generation)
+    }
+
     /// CPU-side timing breakdown captured for the most recently presented frame.
     pub fn last_frame_timings(&self) -> Option<FrameTimings> {
         self.last_frame_timings
@@ -289,6 +359,9 @@ impl RenderFrameLoop {
 
     /// Enable per-frame GPU timestamp queries using a ring of `slot_count`
     /// query pairs. Frames that find all slots in use skip timing.
+    ///
+    /// Each ring slot additionally holds one timestamp pair per plan pass, so a
+    /// frame reports per-work-item GPU durations together with the frame total.
     pub fn enable_gpu_timing(
         &mut self,
         device: &Device,
@@ -300,8 +373,21 @@ impl RenderFrameLoop {
         if !(1..=1024).contains(&slot_count) {
             return Err(FrameLoopError::InvalidTimingSlotCount(slot_count));
         }
+        if device.caps().timestamp_frequency_hz == 0 {
+            return Err(RhiError::UnsupportedFeature {
+                feature: "GPU timestamp queries",
+            }
+            .into());
+        }
+        let pass_capacity = u32::try_from(self.driver.plan().passes().len())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let per_slot = pass_capacity
+            .checked_add(1)
+            .and_then(|slots| slots.checked_mul(2))
+            .ok_or(FrameLoopError::InvalidTimingSlotCount(slot_count))?;
         let count = slot_count
-            .checked_mul(2)
+            .checked_mul(per_slot)
             .ok_or(FrameLoopError::InvalidTimingSlotCount(slot_count))?;
         let pool = device.create_query_pool(QueryPoolDesc {
             query_type: QueryType::Timestamp,
@@ -317,11 +403,33 @@ impl RenderFrameLoop {
         self.timing = Some(FrameTimingState {
             pool,
             in_use: vec![false; slot_count as usize],
+            per_slot,
+            pass_capacity,
             last_completed: None,
+            last_pass_timings: None,
             generation: 0,
             observed_generation: 0,
         });
         Ok(())
+    }
+
+    /// Grow the timing query ring when the driver plan exposes more passes than
+    /// the current ring can bracket. A plan swap requires draining in-flight
+    /// frames before the old pool is destroyed, so slot counts stay unchanged.
+    fn ensure_timing_capacity(&mut self, device: &Device) -> Result<(), FrameLoopError> {
+        let Some(state) = self.timing.as_ref() else {
+            return Ok(());
+        };
+        let pass_count = u32::try_from(self.driver.plan().passes().len()).unwrap_or(u32::MAX);
+        if pass_count <= state.pass_capacity {
+            return Ok(());
+        }
+        let slot_count = u32::try_from(state.in_use.len()).unwrap_or(1).max(1);
+        let pool = state.pool;
+        self.drain_all_pending(device)?;
+        device.destroy_query_pool(pool)?;
+        self.timing = None;
+        self.enable_gpu_timing(device, slot_count)
     }
 
     /// Disable GPU timing and destroy its query pool. Fails while any frame
@@ -460,6 +568,7 @@ impl RenderFrameLoop {
         pass_recorder: &mut dyn PassRecorder,
     ) -> Result<FrameOutcome, FrameLoopError> {
         let frame_started = Instant::now();
+        self.ensure_timing_capacity(device)?;
         self.drain_pending(device)?;
         let drain = frame_started.elapsed();
         let prepare_started = Instant::now();
@@ -514,13 +623,15 @@ impl RenderFrameLoop {
             state.in_use[slot as usize] = true;
             Some(slot)
         });
-        let timing = timing_slot
-            .zip(self.timing.as_ref())
-            .map(|(slot, state)| RenderTiming {
+        let timing = timing_slot.zip(self.timing.as_ref()).map(|(slot, state)| {
+            let base = slot * state.per_slot;
+            RenderTiming {
                 query_pool: state.pool,
-                start_query: slot * 2,
-                end_query: slot * 2 + 1,
-            });
+                start_query: base,
+                end_query: base + 1,
+                pass_base_query: Some(base + 2),
+            }
+        });
         let present_swapchain = self.presenter.swapchain();
         let execute_started = Instant::now();
         let commands = match self.driver.execute_with_timing_and_presentation(
@@ -624,12 +735,22 @@ impl RenderFrameLoop {
         let mut first_error = None;
         if require_complete {
             for frame in pending {
+                let mut needs_reset = false;
                 if let Some(slot) = frame.timing_slot {
-                    match resolve_timing_slot(device, &mut self.timing, slot) {
+                    match resolve_timing_slot(
+                        device,
+                        &mut self.timing,
+                        slot,
+                        frame.commands.timing_brackets(),
+                    ) {
                         Ok(true) => {}
-                        Ok(false) => release_timing_slot(&mut self.timing, slot),
+                        Ok(false) => {
+                            release_timing_slot(&mut self.timing, slot);
+                            needs_reset = true;
+                        }
                         Err(error) => {
                             release_timing_slot(&mut self.timing, slot);
+                            needs_reset = true;
                             if first_error.is_none() {
                                 first_error = Some(error);
                             }
@@ -640,6 +761,13 @@ impl RenderFrameLoop {
                     && first_error.is_none()
                 {
                     first_error = Some(error.into());
+                }
+                if needs_reset
+                    && let Err(error) =
+                        reset_timing_slot(device, &self.timing, frame.timing_slot.unwrap_or(0))
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
                 }
             }
         } else {
@@ -658,17 +786,27 @@ impl RenderFrameLoop {
                     remaining.push(frame);
                     continue;
                 }
+                let mut needs_reset = false;
                 if let Some(slot) = frame.timing_slot {
-                    match resolve_timing_slot(device, &mut self.timing, slot) {
+                    match resolve_timing_slot(
+                        device,
+                        &mut self.timing,
+                        slot,
+                        frame.commands.timing_brackets(),
+                    ) {
                         Ok(true) => {}
                         Ok(false) if frame.timing_retries < MAX_TIMING_RETRIES => {
                             frame.timing_retries += 1;
                             remaining.push(frame);
                             continue;
                         }
-                        Ok(false) => release_timing_slot(&mut self.timing, slot),
+                        Ok(false) => {
+                            release_timing_slot(&mut self.timing, slot);
+                            needs_reset = true;
+                        }
                         Err(error) => {
                             release_timing_slot(&mut self.timing, slot);
+                            needs_reset = true;
                             if first_error.is_none() {
                                 first_error = Some(error);
                             }
@@ -679,6 +817,13 @@ impl RenderFrameLoop {
                     && first_error.is_none()
                 {
                     first_error = Some(error.into());
+                }
+                if needs_reset
+                    && let Err(error) =
+                        reset_timing_slot(device, &self.timing, frame.timing_slot.unwrap_or(0))
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
                 }
             }
             self.pending_frames = remaining;

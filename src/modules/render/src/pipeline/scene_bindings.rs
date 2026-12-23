@@ -44,6 +44,19 @@ pub const SCENE_SHADOW_SAMPLER_BINDING: &str = "shadowSampler";
 pub const SCENE_ENVIRONMENT_MAP_BINDING: &str = "environmentMap";
 /// Default pass sampler name for the captured sky environment.
 pub const SCENE_ENVIRONMENT_SAMPLER_BINDING: &str = "environmentSampler";
+/// Default pass sampled texture name for the cloud shadow map.
+pub const SCENE_CLOUD_SHADOW_MAP_BINDING: &str = "cloudShadowMap";
+/// Default pass sampler name for the cloud shadow map.
+pub const SCENE_CLOUD_SHADOW_SAMPLER_BINDING: &str = "cloudShadowSampler";
+/// Default pass sampled texture name for the blurred SSAO factor.
+pub const SCENE_SSAO_MAP_BINDING: &str = "ssaoMap";
+/// Default pass sampler name for the blurred SSAO factor.
+pub const SCENE_SSAO_SAMPLER_BINDING: &str = "ssaoSampler";
+/// Default pass bindings for the point-light shadow atlas and its per-frame
+/// selected-light data buffer.
+pub const SCENE_POINT_SHADOW_MAP_BINDING: &str = "pointShadowMap";
+pub const SCENE_POINT_SHADOW_SAMPLER_BINDING: &str = "pointShadowSampler";
+pub const SCENE_POINT_SHADOW_DATA_BINDING: &str = "pointShadowLights";
 
 /// Shader parameter names used to resolve the scene-frame/pass binding
 /// contract. Pipelines may override names for custom shader conventions.
@@ -60,6 +73,13 @@ pub struct SceneBindingNames {
     pub shadow_sampler: &'static str,
     pub environment_map: &'static str,
     pub environment_sampler: &'static str,
+    pub cloud_shadow_map: &'static str,
+    pub cloud_shadow_sampler: &'static str,
+    pub ssao_map: &'static str,
+    pub ssao_sampler: &'static str,
+    pub point_shadow_map: &'static str,
+    pub point_shadow_sampler: &'static str,
+    pub point_shadow_data: &'static str,
 }
 
 impl Default for SceneBindingNames {
@@ -76,6 +96,13 @@ impl Default for SceneBindingNames {
             shadow_sampler: SCENE_SHADOW_SAMPLER_BINDING,
             environment_map: SCENE_ENVIRONMENT_MAP_BINDING,
             environment_sampler: SCENE_ENVIRONMENT_SAMPLER_BINDING,
+            cloud_shadow_map: SCENE_CLOUD_SHADOW_MAP_BINDING,
+            cloud_shadow_sampler: SCENE_CLOUD_SHADOW_SAMPLER_BINDING,
+            ssao_map: SCENE_SSAO_MAP_BINDING,
+            ssao_sampler: SCENE_SSAO_SAMPLER_BINDING,
+            point_shadow_map: SCENE_POINT_SHADOW_MAP_BINDING,
+            point_shadow_sampler: SCENE_POINT_SHADOW_SAMPLER_BINDING,
+            point_shadow_data: SCENE_POINT_SHADOW_DATA_BINDING,
         }
     }
 }
@@ -117,6 +144,18 @@ pub enum SceneBindingError {
     InvalidEnvironmentBinding { name: String, message: String },
     #[error("scene environment bindings are incomplete; missing '{name}'")]
     MissingEnvironmentBinding { name: String },
+    #[error("scene cloud shadow binding '{name}' is invalid: {message}")]
+    InvalidCloudBinding { name: String, message: String },
+    #[error("scene cloud shadow bindings are incomplete; missing '{name}'")]
+    MissingCloudBinding { name: String },
+    #[error("scene SSAO binding '{name}' is invalid: {message}")]
+    InvalidSsaoBinding { name: String, message: String },
+    #[error("scene SSAO bindings are incomplete; missing '{name}'")]
+    MissingSsaoBinding { name: String },
+    #[error("scene point shadow binding '{name}' is invalid: {message}")]
+    InvalidPointShadowBinding { name: String, message: String },
+    #[error("scene point shadow bindings are incomplete; missing '{name}'")]
+    MissingPointShadowBinding { name: String },
 }
 
 /// Reflected storage-buffer descriptor slot for one scene pass role.
@@ -159,6 +198,41 @@ pub struct SceneEnvironmentBindings {
     pub sampler: SceneSamplerBinding,
 }
 
+/// Resolved cloud shadow bindings for the forward scene pass.
+///
+/// Like the environment pair, the texture and sampler are all-or-nothing. A
+/// shader without the cloud variant declares neither and the renderer keeps a
+/// fully lit default factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SceneCloudBindings {
+    pub map: SceneTextureBinding,
+    pub sampler: SceneSamplerBinding,
+}
+
+/// Resolved blurred-SSAO bindings for the forward scene pass.
+///
+/// The pair is optional for the same reason as the environment and cloud
+/// pairs: shaders without the SSAO variant declare neither and keep the
+/// ambient term unoccluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SceneSsaoBindings {
+    pub map: SceneTextureBinding,
+    pub sampler: SceneSamplerBinding,
+}
+
+/// Resolved point-light shadow bindings.
+///
+/// The atlas pair is optional: shaders without point shadows declare neither
+/// `pointShadowMap` nor `pointShadowSampler` and keep the point-light term
+/// fully lit. The data buffer is optional as well so older forward variants
+/// stay compatible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScenePointShadowBindings {
+    pub data: Option<SceneStorageBinding>,
+    pub map: SceneTextureBinding,
+    pub sampler: SceneSamplerBinding,
+}
+
 /// Offsets of the semantic `float4` fields in the reflected frame-view block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameViewFieldOffsets {
@@ -177,6 +251,14 @@ pub struct FrameViewFieldOffsets {
     /// carries the widest prefiltered mip index. Shaders that keep only the
     /// analytic fallback leave the field out.
     pub environment: Option<u32>,
+    /// Optional cloud shadow slot: `x` selects the cloud factor, `z` carries
+    /// the world-space region the cloud shadow map covers. Shaders recorded
+    /// without a cloud pass leave the field out and keep the factor at 1.0.
+    pub cloud: Option<u32>,
+    /// Optional SSAO slot: `x` selects the ambient-occlusion factor and the
+    /// remaining lanes carry the radius/intensity for diagnostics. Shaders
+    /// recorded without SSAO leave the field out and keep the factor at 1.0.
+    pub ssao: Option<u32>,
 }
 
 /// Reflection-derived frame-view block layout and encoder.
@@ -283,6 +365,16 @@ impl FrameViewLayout {
             } else {
                 None
             },
+            cloud: if block.field("cloud").is_some() {
+                Some(field("cloud")?)
+            } else {
+                None
+            },
+            ssao: if block.field("ssao").is_some() {
+                Some(field("ssao")?)
+            } else {
+                None
+            },
         };
         Ok(Self {
             block_name: block.name.clone(),
@@ -301,6 +393,8 @@ impl FrameViewLayout {
         tint: [f32; 4],
         exposure: f32,
         environment: [f32; 4],
+        cloud: [f32; 4],
+        ssao: [f32; 4],
     ) -> Vec<u8> {
         let mut bytes = vec![0u8; self.block_size as usize];
         for (column, offset) in view.view_proj.cols.iter().zip(self.fields.view_proj) {
@@ -334,6 +428,12 @@ impl FrameViewLayout {
         if let Some(offset) = self.fields.environment {
             write_vec4(&mut bytes, offset, environment);
         }
+        if let Some(offset) = self.fields.cloud {
+            write_vec4(&mut bytes, offset, cloud);
+        }
+        if let Some(offset) = self.fields.ssao {
+            write_vec4(&mut bytes, offset, ssao);
+        }
         bytes
     }
 }
@@ -350,6 +450,9 @@ pub struct SceneBindingLayout {
     pub scene_instances: SceneStorageBinding,
     pub shadow: Option<SceneShadowBindings>,
     pub environment: Option<SceneEnvironmentBindings>,
+    pub cloud: Option<SceneCloudBindings>,
+    pub ssao: Option<SceneSsaoBindings>,
+    pub point_shadow: Option<ScenePointShadowBindings>,
 }
 
 impl SceneBindingLayout {
@@ -400,6 +503,9 @@ impl SceneBindingLayout {
         }
         let shadow = resolve_shadow_bindings(layout, names, pass_group)?;
         let environment = resolve_environment_bindings(layout, names, pass_group)?;
+        let cloud = resolve_cloud_bindings(layout, names, pass_group)?;
+        let ssao = resolve_ssao_bindings(layout, names, pass_group)?;
+        let point_shadow = resolve_point_shadow_bindings(layout, names, pass_group)?;
         Ok(Self {
             frame_view,
             frame_view_layout,
@@ -410,6 +516,9 @@ impl SceneBindingLayout {
             scene_instances,
             shadow,
             environment,
+            cloud,
+            ssao,
+            point_shadow,
         })
     }
 
@@ -688,62 +797,15 @@ fn resolve_environment_bindings(
     names: SceneBindingNames,
     pass_group: u32,
 ) -> Result<Option<SceneEnvironmentBindings>, SceneBindingError> {
-    let find = |name: &str| layout.bindings.iter().find(|binding| binding.name == name);
-    let map = find(names.environment_map);
-    let sampler = find(names.environment_sampler);
-    if map.is_none() && sampler.is_none() {
-        return Ok(None);
-    }
-    let map = map.ok_or_else(|| SceneBindingError::MissingEnvironmentBinding {
-        name: names.environment_map.to_string(),
-    })?;
-    let sampler = sampler.ok_or_else(|| SceneBindingError::MissingEnvironmentBinding {
-        name: names.environment_sampler.to_string(),
-    })?;
-    for (name, binding, kind) in [
-        (
-            names.environment_map,
-            map,
-            BindingKindArtifact::SampledTexture,
-        ),
-        (
-            names.environment_sampler,
-            sampler,
-            BindingKindArtifact::Sampler,
-        ),
-    ] {
-        if binding.kind != kind {
-            return Err(SceneBindingError::InvalidEnvironmentBinding {
-                name: name.to_string(),
-                message: format!("expected {kind:?}, found {:?}", binding.kind),
-            });
-        }
-        if binding.group != pass_group {
-            return Err(SceneBindingError::InvalidEnvironmentBinding {
-                name: name.to_string(),
-                message: format!(
-                    "expected Group {pass_group} to match the scene pass group, found Group {}",
-                    binding.group
-                ),
-            });
-        }
-        if binding.count != 1 {
-            return Err(SceneBindingError::InvalidEnvironmentBinding {
-                name: name.to_string(),
-                message: format!(
-                    "expected a single descriptor, found count {}",
-                    binding.count
-                ),
-            });
-        }
-        if binding.dynamic_offset {
-            return Err(SceneBindingError::InvalidEnvironmentBinding {
-                name: name.to_string(),
-                message: "environment bindings must not use dynamic offsets".to_string(),
-            });
-        }
-    }
-    Ok(Some(SceneEnvironmentBindings {
+    let pair = resolve_optional_texture_pair(
+        layout,
+        pass_group,
+        names.environment_map,
+        names.environment_sampler,
+        |name, message| SceneBindingError::InvalidEnvironmentBinding { name, message },
+        |name| SceneBindingError::MissingEnvironmentBinding { name },
+    )?;
+    Ok(pair.map(|(map, sampler)| SceneEnvironmentBindings {
         map: SceneTextureBinding {
             group: map.group,
             binding: map.binding,
@@ -753,6 +815,175 @@ fn resolve_environment_bindings(
             binding: sampler.binding,
         },
     }))
+}
+
+/// Resolve the optional cloud shadow map pair with the same all-or-nothing
+/// contract as the environment pair.
+fn resolve_cloud_bindings(
+    layout: &ShaderLayoutArtifact,
+    names: SceneBindingNames,
+    pass_group: u32,
+) -> Result<Option<SceneCloudBindings>, SceneBindingError> {
+    let pair = resolve_optional_texture_pair(
+        layout,
+        pass_group,
+        names.cloud_shadow_map,
+        names.cloud_shadow_sampler,
+        |name, message| SceneBindingError::InvalidCloudBinding { name, message },
+        |name| SceneBindingError::MissingCloudBinding { name },
+    )?;
+    Ok(pair.map(|(map, sampler)| SceneCloudBindings {
+        map: SceneTextureBinding {
+            group: map.group,
+            binding: map.binding,
+        },
+        sampler: SceneSamplerBinding {
+            group: sampler.group,
+            binding: sampler.binding,
+        },
+    }))
+}
+
+/// Resolve the optional point-light shadow atlas pair plus the optional
+/// selected-light data buffer.
+fn resolve_point_shadow_bindings(
+    layout: &ShaderLayoutArtifact,
+    names: SceneBindingNames,
+    pass_group: u32,
+) -> Result<Option<ScenePointShadowBindings>, SceneBindingError> {
+    let pair = resolve_optional_texture_pair(
+        layout,
+        pass_group,
+        names.point_shadow_map,
+        names.point_shadow_sampler,
+        |name, message| SceneBindingError::InvalidPointShadowBinding { name, message },
+        |name| SceneBindingError::MissingPointShadowBinding { name },
+    )?;
+    let Some((map, sampler)) = pair else {
+        return Ok(None);
+    };
+    let data = match layout
+        .bindings
+        .iter()
+        .find(|binding| binding.name == names.point_shadow_data)
+    {
+        Some(binding) => {
+            if binding.kind != BindingKindArtifact::StorageBuffer
+                || binding.count != 1
+                || binding.dynamic_offset
+            {
+                return Err(SceneBindingError::InvalidPointShadowBinding {
+                    name: binding.name.clone(),
+                    message: "expected a single non-dynamic storage buffer".to_string(),
+                });
+            }
+            Some(SceneStorageBinding {
+                group: binding.group,
+                binding: binding.binding,
+            })
+        }
+        None => None,
+    };
+    Ok(Some(ScenePointShadowBindings {
+        data,
+        map: SceneTextureBinding {
+            group: map.group,
+            binding: map.binding,
+        },
+        sampler: SceneSamplerBinding {
+            group: sampler.group,
+            binding: sampler.binding,
+        },
+    }))
+}
+
+/// Resolve the optional blurred-SSAO pair with the same all-or-nothing
+/// contract as the environment and cloud pairs.
+fn resolve_ssao_bindings(
+    layout: &ShaderLayoutArtifact,
+    names: SceneBindingNames,
+    pass_group: u32,
+) -> Result<Option<SceneSsaoBindings>, SceneBindingError> {
+    let pair = resolve_optional_texture_pair(
+        layout,
+        pass_group,
+        names.ssao_map,
+        names.ssao_sampler,
+        |name, message| SceneBindingError::InvalidSsaoBinding { name, message },
+        |name| SceneBindingError::MissingSsaoBinding { name },
+    )?;
+    Ok(pair.map(|(map, sampler)| SceneSsaoBindings {
+        map: SceneTextureBinding {
+            group: map.group,
+            binding: map.binding,
+        },
+        sampler: SceneSamplerBinding {
+            group: sampler.group,
+            binding: sampler.binding,
+        },
+    }))
+}
+
+/// Resolve one optional sampled texture + sampler pair. Both descriptors must
+/// be declared at the scene pass group with a single non-dynamic slot.
+fn resolve_optional_texture_pair(
+    layout: &ShaderLayoutArtifact,
+    pass_group: u32,
+    map_name: &str,
+    sampler_name: &str,
+    invalid: impl Fn(String, String) -> SceneBindingError,
+    missing: impl Fn(String) -> SceneBindingError,
+) -> Result<Option<(BindingArtifact, BindingArtifact)>, SceneBindingError> {
+    let find = |name: &str| {
+        layout
+            .bindings
+            .iter()
+            .find(|binding| binding.name == name)
+            .cloned()
+    };
+    let map = find(map_name);
+    let sampler = find(sampler_name);
+    if map.is_none() && sampler.is_none() {
+        return Ok(None);
+    }
+    let map = map.ok_or_else(|| missing(map_name.to_string()))?;
+    let sampler = sampler.ok_or_else(|| missing(sampler_name.to_string()))?;
+    for (name, binding, kind) in [
+        (map_name, &map, BindingKindArtifact::SampledTexture),
+        (sampler_name, &sampler, BindingKindArtifact::Sampler),
+    ] {
+        if binding.kind != kind {
+            return Err(invalid(
+                name.to_string(),
+                format!("expected {kind:?}, found {:?}", binding.kind),
+            ));
+        }
+        if binding.group != pass_group {
+            return Err(invalid(
+                name.to_string(),
+                format!(
+                    "expected Group {pass_group} to match the scene pass group, found Group {}",
+                    binding.group
+                ),
+            ));
+        }
+        if binding.count != 1 {
+            return Err(invalid(
+                name.to_string(),
+                format!(
+                    "expected a single descriptor, found count {}",
+                    binding.count
+                ),
+            ));
+        }
+        if binding.dynamic_offset {
+            return Err(invalid(
+                name.to_string(),
+                "bindings must not use dynamic offsets".to_string(),
+            ));
+        }
+    }
+    Ok(Some((map, sampler)))
 }
 
 fn resolve_storage_binding(
@@ -1103,6 +1334,169 @@ mod tests {
     }
 
     #[test]
+    fn resolves_optional_cloud_shadow_bindings() {
+        let mut layout = scene_layout(7, 2, 9, 4);
+        layout.bindings.push(BindingArtifact {
+            group: 2,
+            binding: 22,
+            kind: BindingKindArtifact::SampledTexture,
+            stages: vec![ShaderStageKind::Fragment],
+            count: 1,
+            dynamic_offset: false,
+            partially_bound: false,
+            name: SCENE_CLOUD_SHADOW_MAP_BINDING.to_string(),
+        });
+        layout.bindings.push(BindingArtifact {
+            group: 2,
+            binding: 23,
+            kind: BindingKindArtifact::Sampler,
+            stages: vec![ShaderStageKind::Fragment],
+            count: 1,
+            dynamic_offset: false,
+            partially_bound: false,
+            name: SCENE_CLOUD_SHADOW_SAMPLER_BINDING.to_string(),
+        });
+        let bindings = SceneBindingLayout::resolve(&layout, SceneBindingNames::default()).unwrap();
+        let cloud = bindings
+            .cloud
+            .expect("cloud bindings must resolve when both slots exist");
+        assert_eq!(
+            cloud.map,
+            SceneTextureBinding {
+                group: 2,
+                binding: 22
+            }
+        );
+        assert_eq!(
+            cloud.sampler,
+            SceneSamplerBinding {
+                group: 2,
+                binding: 23
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_partial_cloud_shadow_bindings() {
+        let mut layout = scene_layout(7, 2, 9, 4);
+        layout.bindings.push(BindingArtifact {
+            group: 2,
+            binding: 22,
+            kind: BindingKindArtifact::SampledTexture,
+            stages: vec![ShaderStageKind::Fragment],
+            count: 1,
+            dynamic_offset: false,
+            partially_bound: false,
+            name: SCENE_CLOUD_SHADOW_MAP_BINDING.to_string(),
+        });
+        assert!(matches!(
+            SceneBindingLayout::resolve(&layout, SceneBindingNames::default()),
+            Err(SceneBindingError::MissingCloudBinding { .. })
+        ));
+    }
+
+    #[test]
+    fn resolves_optional_ssao_bindings() {
+        let mut layout = scene_layout(7, 2, 9, 4);
+        layout.bindings.push(BindingArtifact {
+            group: 2,
+            binding: 24,
+            kind: BindingKindArtifact::SampledTexture,
+            stages: vec![ShaderStageKind::Fragment],
+            count: 1,
+            dynamic_offset: false,
+            partially_bound: false,
+            name: SCENE_SSAO_MAP_BINDING.to_string(),
+        });
+        layout.bindings.push(BindingArtifact {
+            group: 2,
+            binding: 25,
+            kind: BindingKindArtifact::Sampler,
+            stages: vec![ShaderStageKind::Fragment],
+            count: 1,
+            dynamic_offset: false,
+            partially_bound: false,
+            name: SCENE_SSAO_SAMPLER_BINDING.to_string(),
+        });
+        let bindings = SceneBindingLayout::resolve(&layout, SceneBindingNames::default()).unwrap();
+        let ssao = bindings
+            .ssao
+            .expect("ssao bindings must resolve when both slots exist");
+        assert_eq!(
+            ssao.map,
+            SceneTextureBinding {
+                group: 2,
+                binding: 24
+            }
+        );
+        assert_eq!(
+            ssao.sampler,
+            SceneSamplerBinding {
+                group: 2,
+                binding: 25
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_partial_ssao_bindings() {
+        let mut layout = scene_layout(7, 2, 9, 4);
+        layout.bindings.push(BindingArtifact {
+            group: 2,
+            binding: 24,
+            kind: BindingKindArtifact::SampledTexture,
+            stages: vec![ShaderStageKind::Fragment],
+            count: 1,
+            dynamic_offset: false,
+            partially_bound: false,
+            name: SCENE_SSAO_MAP_BINDING.to_string(),
+        });
+        assert!(matches!(
+            SceneBindingLayout::resolve(&layout, SceneBindingNames::default()),
+            Err(SceneBindingError::MissingSsaoBinding { .. })
+        ));
+    }
+
+    #[test]
+    fn frame_view_layout_encodes_optional_ssao_slot() {
+        let mut block = frame_view_block(0);
+        block.size_bytes += 16;
+        block.fields.push(vec4_field("ssao", 160));
+        let layout = FrameViewLayout::from_block(&block).unwrap();
+        assert_eq!(layout.fields.ssao, Some(160));
+        let view = RenderView {
+            view_id: 0,
+            view_proj: Mat4::IDENTITY,
+            world_position: Vec3::ZERO,
+            clear_color: [0.0; 4],
+            layer_mask: u32::MAX,
+            items: Vec::new(),
+            lights: Vec::new(),
+        };
+        let grid = ClusterGrid::for_viewport(ViewportExtent {
+            width: 8,
+            height: 8,
+        });
+        let bytes = layout.encode(
+            &view,
+            grid,
+            ViewportExtent {
+                width: 8,
+                height: 8,
+            },
+            [0.0; 4],
+            1.0,
+            [0.0; 4],
+            [0.0; 4],
+            [1.0, 0.5, 1.0, 0.0],
+        );
+        let read_f32 =
+            |offset: usize| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        assert_eq!(read_f32(160), 1.0);
+        assert_eq!(read_f32(164), 0.5);
+    }
+
+    #[test]
     fn frame_view_layout_encodes_reflected_field_offsets() {
         let mut block = frame_view_block(16);
         // Reorder two fields in the reflected block to prove encoding follows
@@ -1148,9 +1542,13 @@ mod tests {
             [0.25, 0.5, 0.75, 1.0],
             2.0,
             [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
         );
         assert!(layout.fields.exposure.is_none());
         assert!(layout.fields.environment.is_none());
+        assert!(layout.fields.cloud.is_none());
+        assert!(layout.fields.ssao.is_none());
         assert_eq!(bytes.len(), block.size_bytes as usize);
         let read_f32 =
             |offset: usize| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
@@ -1194,6 +1592,8 @@ mod tests {
             [0.0; 4],
             2.5,
             [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
         );
         let read_f32 =
             |offset: usize| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
@@ -1231,11 +1631,52 @@ mod tests {
             [0.0; 4],
             1.0,
             [1.0, 6.0, 0.0, 0.0],
+            [0.0; 4],
+            [0.0; 4],
         );
         let read_f32 =
             |offset: usize| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
         assert_eq!(read_f32(176), 1.0);
         assert_eq!(read_f32(180), 6.0);
+    }
+
+    #[test]
+    fn frame_view_layout_encodes_optional_cloud_slot() {
+        let mut block = frame_view_block(0);
+        block.size_bytes += 16;
+        block.fields.push(vec4_field("cloud", 160));
+        let layout = FrameViewLayout::from_block(&block).unwrap();
+        assert_eq!(layout.fields.cloud, Some(160));
+        let view = RenderView {
+            view_id: 0,
+            view_proj: Mat4::IDENTITY,
+            world_position: Vec3::ZERO,
+            clear_color: [0.0; 4],
+            layer_mask: u32::MAX,
+            items: Vec::new(),
+            lights: Vec::new(),
+        };
+        let grid = ClusterGrid::for_viewport(ViewportExtent {
+            width: 8,
+            height: 8,
+        });
+        let bytes = layout.encode(
+            &view,
+            grid,
+            ViewportExtent {
+                width: 8,
+                height: 8,
+            },
+            [0.0; 4],
+            1.0,
+            [0.0; 4],
+            [1.0, 0.0, 320.0, 0.0],
+            [0.0; 4],
+        );
+        let read_f32 =
+            |offset: usize| f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        assert_eq!(read_f32(160), 1.0);
+        assert_eq!(read_f32(168), 320.0);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use resonate_render::material::{
 use resonate_render::mesh::{RawMesh, RawVertex};
 use resonate_render::pipeline::{
     ForwardPath, ForwardPipeline, ForwardPipelineConfig, ForwardSceneRenderer,
-    SkyEnvironmentCapture, SkyEnvironmentDesc,
+    SkyEnvironmentCapture, SkyEnvironmentDesc, SkyParameters,
 };
 use resonate_render::shader::{
     CookedShader, ShaderCompileError, ShaderStageKind, SlangCompileRequest, SlangCompiler,
@@ -198,6 +198,50 @@ fn pbr_captured_environment_feeds_metal_reflection() {
     harness.finish();
 }
 
+/// Dense cloud cover must darken the directional light through the cloud
+/// shadow map while the rest of the shading path stays intact.
+#[test]
+fn cloud_shadow_darkens_directional_light() {
+    let Some(mut harness) = PbrHarness::new_with_clouds() else {
+        return;
+    };
+    let lit = harness.render();
+
+    let mut parameters = harness.renderer.sky_parameters();
+    parameters.cloud_enabled = true;
+    parameters.cloud_coverage = 0.95;
+    parameters.cloud_density = 1.0;
+    parameters.cloud_shadow_strength = 1.0;
+    parameters.cloud_shadow_region = 4.0;
+    harness.renderer.set_sky_parameters(parameters);
+    let mut packet = scene_packet();
+    packet.frame_number = 2;
+    harness.renderer.set_frame_packet(packet);
+    let shadowed = harness.render();
+
+    let mut darker = 0;
+    let mut sampled = 0;
+    for y in (2..64).step_by(4) {
+        for x in (2..64).step_by(4) {
+            let before = lit.pixel(x, y);
+            let after = shadowed.pixel(x, y);
+            let before_sum = i32::from(before[0]) + i32::from(before[1]) + i32::from(before[2]);
+            let after_sum = i32::from(after[0]) + i32::from(after[1]) + i32::from(after[2]);
+            sampled += 1;
+            if after_sum + 12 < before_sum {
+                darker += 1;
+            }
+        }
+    }
+    assert!(
+        darker * 4 >= sampled * 3,
+        "cloud shadow should darken most lit surface samples: darker={darker}/{sampled}, lit={:?}, shadowed={:?}",
+        lit.pixel(32, 32),
+        shadowed.pixel(32, 32)
+    );
+    harness.finish();
+}
+
 struct PbrHarness {
     instance: Instance,
     device: Device,
@@ -230,6 +274,14 @@ impl Readback {
 
 impl PbrHarness {
     fn new() -> Option<Self> {
+        Self::new_with_options(false)
+    }
+
+    fn new_with_clouds() -> Option<Self> {
+        Self::new_with_options(true)
+    }
+
+    fn new_with_options(clouds: bool) -> Option<Self> {
         let instance = match resonate_rhi_vulkan::create_instance_with_validation(true) {
             Ok(instance) => instance,
             Err(RhiError::BackendUnavailable(_)) => {
@@ -261,6 +313,7 @@ impl PbrHarness {
         let queue = device.create_queue(QueueKind::Graphics).unwrap();
         let shaders = compile_scene_shaders(&compiler);
         let shadow_shader = compile_shadow_shader(&compiler);
+        let sky_shaders = clouds.then(|| compile_sky_scene_shaders(&compiler));
         let primary =
             MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap())
                 .unwrap();
@@ -272,7 +325,9 @@ impl PbrHarness {
         let pipeline = ForwardPipeline::build(
             ForwardPipelineConfig::new(TextureFormat::Rgba8Unorm, TextureFormat::D32Float)
                 .with_path(ForwardPath::SinglePass)
-                .with_directional_shadow(true),
+                .with_directional_shadow(true)
+                .with_sky(clouds)
+                .with_clouds(clouds),
         )
         .unwrap();
         let (plan, resolution) = pipeline.compile(extent, &device.caps()).unwrap();
@@ -316,6 +371,20 @@ impl PbrHarness {
         .unwrap();
         renderer.set_shadow_shader(&device, shadow_shader).unwrap();
         renderer.set_shadow_pass(pipeline.shadow_pass());
+        if let Some((vertex, fragment, cloud_shadow)) = sky_shaders {
+            renderer.set_sky_pass(pipeline.sky_pass());
+            renderer
+                .set_sky_shader(&device, vertex.clone(), fragment)
+                .unwrap();
+            renderer
+                .set_cloud_shadow_shader(&device, vertex, cloud_shadow)
+                .unwrap();
+            renderer.set_cloud_shadow_pass(pipeline.cloud_shadow_pass());
+            renderer.set_sky_parameters(SkyParameters {
+                cloud_enabled: false,
+                ..Default::default()
+            });
+        }
         renderer.set_scene_viewport(extent);
         renderer
             .upload_mesh(&device, 1, &quad(-1.0, -0.01))
@@ -383,6 +452,16 @@ impl PbrHarness {
             GpuResource::Texture(self.target),
         );
         external.insert(shadow_resource, GpuResource::Texture(shadow_atlas));
+        if let Some(cloud_shadow_resource) = self.pipeline.cloud_shadow_resource() {
+            let cloud_shadow_texture = self
+                .renderer
+                .cloud_shadow_texture()
+                .expect("cloud shadow pass must expose its map");
+            external.insert(
+                cloud_shadow_resource,
+                GpuResource::Texture(cloud_shadow_texture),
+            );
+        }
         let frame = RenderExecutor::execute(
             &self.device,
             RenderQueues::new(self.queue),
@@ -505,6 +584,39 @@ fn compile_sky_shaders(
         ))
         .unwrap();
     (vertex, capture, prefilter_vertex, prefilter_fragment)
+}
+
+fn compile_sky_scene_shaders(
+    compiler: &SlangCompiler,
+) -> (CookedShader, CookedShader, CookedShader) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("sky.slang");
+    std::fs::write(&path, SKY_SHADER_SOURCE).unwrap();
+    let vertex = compiler
+        .compile_vulkan_spirv(&SlangCompileRequest::new(
+            &path,
+            "sky",
+            "vsSky",
+            ShaderStageKind::Vertex,
+        ))
+        .unwrap();
+    let fragment = compiler
+        .compile_vulkan_spirv(&SlangCompileRequest::new(
+            &path,
+            "sky",
+            "fsSky",
+            ShaderStageKind::Fragment,
+        ))
+        .unwrap();
+    let cloud_shadow = compiler
+        .compile_vulkan_spirv(&SlangCompileRequest::new(
+            &path,
+            "sky_cloud_shadow",
+            "fsCloudShadow",
+            ShaderStageKind::Fragment,
+        ))
+        .unwrap();
+    (vertex, fragment, cloud_shadow)
 }
 
 fn compile_shadow_shader(compiler: &SlangCompiler) -> CookedShader {

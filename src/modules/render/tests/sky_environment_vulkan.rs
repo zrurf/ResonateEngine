@@ -6,7 +6,7 @@
 
 use resonate_math::{Mat4, Vec3};
 use resonate_render::extract::{RenderLight, RenderView};
-use resonate_render::pipeline::{SkyEnvironmentCapture, SkyEnvironmentDesc};
+use resonate_render::pipeline::{SkyEnvironmentCapture, SkyEnvironmentDesc, SkyParameters};
 use resonate_render::shader::{CookedShader, ShaderCompileError, ShaderStageKind, SlangCompiler};
 use resonate_rhi::{
     AccessFlags, Barrier, BarrierFlags, BufferDesc, BufferState, BufferTextureCopy, BufferUsage,
@@ -134,6 +134,90 @@ fn sky_environment_prefilter_widens_sun_without_energy_explosion() {
         peaks[ENVIRONMENT_MIPS as usize - 1] < peaks[0] * 0.75,
         "the roughest mip must visibly spread the sun: {peaks:?}"
     );
+
+    capture.destroy(&device).unwrap();
+    assert_validation_clean(&instance);
+}
+
+/// The capture must share the cloud layer with the visible sky: enabling
+/// coverage changes the upper hemisphere, every texel stays finite, and the
+/// ground band below the horizon stays cloud-free.
+#[test]
+fn sky_environment_capture_includes_cloud_layer() {
+    let Some((instance, device, compiler)) = create_device() else {
+        return;
+    };
+    let queue = device.create_queue(QueueKind::Graphics).unwrap();
+    let mut capture = build_capture(&device, &compiler);
+    let clear = capture
+        .capture(&device, queue, &capture_view())
+        .expect("cloud-free capture must succeed");
+    let clear_base = read_mip(
+        &device,
+        queue,
+        clear.texture,
+        ENVIRONMENT_WIDTH,
+        ENVIRONMENT_HEIGHT,
+        0,
+    );
+
+    let parameters = SkyParameters {
+        cloud_enabled: true,
+        cloud_coverage: 0.9,
+        cloud_density: 1.0,
+        ..Default::default()
+    };
+    capture.set_parameters(parameters);
+    let cloudy = capture
+        .capture(&device, queue, &capture_view())
+        .expect("cloudy capture must succeed");
+    let cloudy_base = read_mip(
+        &device,
+        queue,
+        cloudy.texture,
+        ENVIRONMENT_WIDTH,
+        ENVIRONMENT_HEIGHT,
+        0,
+    );
+
+    let mut changed = 0usize;
+    let mut clear_sum = 0.0f32;
+    let mut cloudy_sum = 0.0f32;
+    for (clear_texel, cloudy_texel) in clear_base.iter().zip(cloudy_base.iter()) {
+        for channel in cloudy_texel {
+            assert!(
+                channel.is_finite() && *channel >= 0.0,
+                "cloudy sky must stay finite and non-negative: {cloudy_texel:?}"
+            );
+        }
+        clear_sum += luminance(*clear_texel);
+        cloudy_sum += luminance(*cloudy_texel);
+        if (luminance(*clear_texel) - luminance(*cloudy_texel)).abs() > 1.0e-3 {
+            changed += 1;
+        }
+    }
+    assert!(
+        changed > clear_base.len() / 4,
+        "cloud coverage must change a visible part of the captured sky: {changed}/{} texels",
+        clear_base.len()
+    );
+    assert!(
+        cloudy_sum > clear_sum,
+        "clouds must brighten the captured hemisphere: clear {clear_sum}, cloudy {cloudy_sum}"
+    );
+
+    // The bottom row points below the horizon, where the horizon fade keeps
+    // the cloud layer out of the ground band.
+    let ground_row = ENVIRONMENT_HEIGHT - 1;
+    for column in 0..ENVIRONMENT_WIDTH as usize {
+        let index = ground_row as usize * ENVIRONMENT_WIDTH as usize + column;
+        let clear_luminance = luminance(clear_base[index]);
+        let cloudy_luminance = luminance(cloudy_base[index]);
+        assert!(
+            (clear_luminance - cloudy_luminance).abs() < 1.0e-3,
+            "clouds must fade out below the horizon at texel {index}: {clear_luminance} vs {cloudy_luminance}"
+        );
+    }
 
     capture.destroy(&device).unwrap();
     assert_validation_clean(&instance);
@@ -268,6 +352,21 @@ fn read_mip(
                     extent: TextureExtent::new(width, height, 1),
                 },
             })
+            .unwrap();
+        // Restore the read-only layout so callers can capture or read again
+        // without tracking the transfer state of each level.
+        transfer
+            .barrier(&[Barrier::Texture(TextureBarrier {
+                texture,
+                range: SubresourceRange::new(level, 1, 0, 1),
+                sync_before: PipelineStage::TRANSFER,
+                sync_after: PipelineStage::FRAGMENT_SHADER,
+                access_before: AccessFlags::TRANSFER_READ,
+                access_after: AccessFlags::SHADER_SAMPLED_READ,
+                layout_before: TextureLayout::TransferSrcOptimal,
+                layout_after: TextureLayout::ShaderReadOnlyOptimal,
+                flags: BarrierFlags::NONE,
+            })])
             .unwrap();
         transfer.end().unwrap();
     }

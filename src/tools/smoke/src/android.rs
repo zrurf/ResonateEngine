@@ -8,10 +8,14 @@ use resonate_embedding::android::{AndroidEngineRunner, install_android_runner_fa
 use resonate_platform::AndroidPlatform;
 
 use crate::window_preview::AntialiasMode;
+use crate::window_preview::BloomMode;
+use crate::window_preview::CloudMode;
 use crate::window_preview::ColorPipelineRequest;
 use crate::window_preview::IblMode;
+use crate::window_preview::PointShadowMode;
 use crate::window_preview::PreviewOptions;
 use crate::window_preview::SkyMode;
+use crate::window_preview::SsaoMode;
 use crate::window_preview::renderer;
 
 struct SmokeRunner;
@@ -45,6 +49,10 @@ impl AndroidEngineRunner for SmokeRunner {
             color_pipeline: ColorPipelineRequest::Auto,
             sky: SkyMode::Auto,
             ibl: IblMode::Auto,
+            clouds: CloudMode::Auto,
+            ssao: SsaoMode::Auto,
+            bloom: BloomMode::Auto,
+            point_shadows: PointShadowMode::Auto,
             dynamic_resolution: true,
             target_fps: 60.0,
             min_render_scale: 0.5,
