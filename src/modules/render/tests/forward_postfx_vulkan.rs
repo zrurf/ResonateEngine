@@ -292,11 +292,16 @@ fn simple_packet(flags: u32, lights: Vec<RenderLight>) -> RenderFramePacket {
                 mesh_asset_id: 1,
                 material_asset_id: 1,
                 transform: Mat4::IDENTITY,
+                previous_transform: Mat4::IDENTITY,
                 bounds_center: Vec3::ZERO,
                 bounds_radius: 2.0,
                 flags,
             }],
+            shadow_casters: Vec::new(),
             lights,
+            previous_view_proj: Mat4::IDENTITY,
+            jitter_pixels: [0.0, 0.0],
+            previous_jitter_pixels: [0.0, 0.0],
         }],
         stats: RenderExtractStats::default(),
     }
@@ -593,6 +598,7 @@ fn point_shadow_darkens_occluded_pixels_on_vulkan() {
                 bounds_center: Vec3::ZERO,
                 bounds_radius: 2.0,
                 flags: MESH_INSTANCE_VISIBLE,
+                previous_transform: resonate_math::Mat4::IDENTITY,
             },
             RenderItem {
                 entity: 2,
@@ -602,6 +608,7 @@ fn point_shadow_darkens_occluded_pixels_on_vulkan() {
                 bounds_center: Vec3::new(0.45, 0.15, 0.8),
                 bounds_radius: 0.5,
                 flags: MESH_INSTANCE_VISIBLE | MESH_INSTANCE_CAST_SHADOW,
+                previous_transform: resonate_math::Mat4::IDENTITY,
             },
         ];
         renderer.set_frame_packet(packet);
@@ -800,6 +807,7 @@ fn ssao_darkens_occluded_ambient_on_vulkan() {
                 bounds_center: Vec3::ZERO,
                 bounds_radius: 4.0,
                 flags: MESH_INSTANCE_VISIBLE,
+                previous_transform: resonate_math::Mat4::IDENTITY,
             },
             RenderItem {
                 entity: 2,
@@ -809,6 +817,7 @@ fn ssao_darkens_occluded_ambient_on_vulkan() {
                 bounds_center: Vec3::new(0.0, 0.0, 1.0),
                 bounds_radius: 1.0,
                 flags: MESH_INSTANCE_VISIBLE,
+                previous_transform: resonate_math::Mat4::IDENTITY,
             },
         ];
         renderer.set_frame_packet(packet);

@@ -56,6 +56,8 @@ fn main() {
         std::process::exit(2);
     }
     ecs_benchmark();
+    schedule_benchmark();
+    commit_scan_benchmark();
     session_benchmark();
     event_router_benchmark();
     asset_benchmark();
@@ -117,6 +119,141 @@ fn ecs_benchmark() {
         TICKS as f64 / elapsed.as_secs_f64(),
         entity_updates / elapsed.as_secs_f64()
     );
+}
+
+fn percentile_ms(samples: &[Duration], percentile: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let index = ((samples.len() - 1) as f64 * percentile).round() as usize;
+    samples[index.min(samples.len() - 1)].as_secs_f64() * 1000.0
+}
+
+fn print_latency_series(label: &str, mut samples: Vec<Duration>, context: &str) {
+    samples.sort();
+    println!(
+        "{label} samples={} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} {context}",
+        samples.len(),
+        percentile_ms(&samples, 0.50),
+        percentile_ms(&samples, 0.95),
+        percentile_ms(&samples, 0.99),
+    );
+}
+
+fn schedule_benchmark() {
+    const SAMPLES: usize = 100;
+    for system_count in [10usize, 100, 500] {
+        let mut world = World::new();
+        for index in 0..system_count {
+            world
+                .add_system(
+                    SystemSpec::new(
+                        format!("perf.schedule.{system_count}.{index}"),
+                        Phase::Update,
+                    )
+                    .main_thread(true),
+                    |_| {},
+                )
+                .unwrap();
+        }
+        for _ in 0..10 {
+            let mut run = world.run_phase(Phase::Update, None).unwrap();
+            world.commit(&mut run.buffers);
+        }
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            let mut run = world.run_phase(Phase::Update, None).unwrap();
+            world.commit(&mut run.buffers);
+            samples.push(started.elapsed());
+        }
+        print_latency_series(
+            &format!("schedule systems={system_count}"),
+            samples,
+            "scope=run_phase+empty_commit warmup=10",
+        );
+    }
+}
+
+fn commit_scan_benchmark() {
+    const ENTITIES: usize = 100_000;
+    const SAMPLES: usize = 30;
+    let health = health_component();
+    let health_id = health.type_id;
+    for mode in ["0%", "1%", "100%"] {
+        let mut world = World::new();
+        world.register_component(health.clone()).unwrap();
+        let mut commands = CommandBuffer::new();
+        for value in 0..ENTITIES {
+            commands.spawn([ComponentValue::new(
+                health_id,
+                (value as i32).to_ne_bytes().to_vec(),
+            )]);
+        }
+        let result = world.commit_one(&mut commands);
+        assert!(result.errors.is_empty());
+        let entities = world.query_entities(&QueryFilter::new().with(health_id));
+        let write_count = match mode {
+            "0%" => 0,
+            "1%" => (ENTITIES / 100).max(1),
+            _ => entities.len(),
+        };
+        let targets: Arc<Vec<(resonate_ecs::Entity, Vec<u8>)>> = Arc::new(
+            entities
+                .iter()
+                .take(write_count)
+                .map(|entity| (*entity, 1i32.to_ne_bytes().to_vec()))
+                .collect(),
+        );
+        let targets_for_system = Arc::clone(&targets);
+        world
+            .add_system(
+                SystemSpec::new(format!("perf.commit.{mode}"), Phase::Update).writes(health_id),
+                move |context| {
+                    if mode == "100%" {
+                        context
+                            .visit_query_blocks(
+                                QueryFilter::new().with(health_id),
+                                &[health_id],
+                                |view| {
+                                    let column = &view.columns[0];
+                                    for row in 0..view.entity_count as usize {
+                                        // SAFETY: column points to entity_count rows of Health.
+                                        unsafe {
+                                            *(column.data.add(row * column.stride as usize)
+                                                as *mut i32) += 1;
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )
+                            .unwrap();
+                    } else {
+                        for (entity, bytes) in targets_for_system.iter() {
+                            context.write_component(*entity, health_id, bytes).unwrap();
+                        }
+                    }
+                },
+            )
+            .unwrap();
+        for _ in 0..5 {
+            let mut run = world.run_phase(Phase::Update, None).unwrap();
+            world.commit(&mut run.buffers);
+        }
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            let mut run = world.run_phase(Phase::Update, None).unwrap();
+            let result = world.commit(&mut run.buffers);
+            assert!(result.errors.is_empty());
+            samples.push(started.elapsed());
+        }
+        print_latency_series(
+            &format!("commit_scan modified={mode} entities={ENTITIES}"),
+            samples,
+            "scope=run_phase+commit warmup=5",
+        );
+    }
 }
 
 fn session_benchmark() {

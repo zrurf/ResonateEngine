@@ -64,6 +64,7 @@ impl QueryFilter {
 pub(crate) struct QueryAccess {
     pub reads: Vec<u64>,
     pub writes: Vec<u64>,
+    pub relation_types: Vec<u64>,
     pub read_any: bool,
 }
 
@@ -76,6 +77,10 @@ impl QueryAccess {
 
     fn can_write(&self, type_id: u64) -> bool {
         self.writes.binary_search(&type_id).is_ok()
+    }
+
+    fn is_relation(&self, type_id: u64) -> bool {
+        self.relation_types.binary_search(&type_id).is_ok()
     }
 }
 
@@ -125,11 +130,27 @@ impl QueryRow<'_> {
 
     /// Write component bytes for `type_id`, marking the component modified.
     ///
-    /// The schedule guarantees no conflicting writer or reader executes at the
-    /// same time; undeclared writes are rejected.
-    pub fn write(&self, type_id: u64, bytes: &[u8]) -> Result<(), EcsError> {
+    /// The mutable row borrow prevents writing while a slice from
+    /// [`QueryRow::read`] is alive, and a context can hold only one query
+    /// iterator at a time, so two live queries cannot alias the same row.
+    /// Relation components are rejected: their reverse index must be updated
+    /// through a command at a commit point.
+    ///
+    /// Keeping a read slice alive while writing the same row is rejected by
+    /// the borrow checker:
+    ///
+    /// ```compile_fail
+    /// fn overwrite_while_borrowed(row: &mut resonate_ecs::QueryRow<'_>) {
+    ///     let old = row.read(0).unwrap();
+    ///     row.write(0, old).unwrap();
+    /// }
+    /// ```
+    pub fn write(&mut self, type_id: u64, bytes: &[u8]) -> Result<(), EcsError> {
         if !self.access.can_write(type_id) {
             return Err(EcsError::UndeclaredWrite(type_id));
+        }
+        if self.access.is_relation(type_id) {
+            return Err(EcsError::RelationRequiresCommand(type_id));
         }
         // SAFETY: archetype pointer valid for the query borrow.
         let archetype = unsafe { &*self.archetype };

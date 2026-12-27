@@ -240,8 +240,9 @@ impl Archetype {
         debug_assert_eq!(bytes.len(), size);
         if size > 0 {
             let ptr = self.column_ptr(block, row, column);
-            // SAFETY: the destination is valid for `size` bytes and disjoint from `bytes`.
-            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, size) };
+            // SAFETY: the destination is valid for `size` bytes. `copy` keeps
+            // the write sound even if a source slice overlaps the destination.
+            unsafe { ptr::copy(bytes.as_ptr(), ptr, size) };
         }
     }
 

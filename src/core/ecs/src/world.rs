@@ -18,7 +18,7 @@ use crate::ids::{
     GROUP_PLACEHOLDER_BIT, GroupId, SystemId, group_is_placeholder, group_placeholder_slot,
 };
 use crate::query::{QueryAccess, QueryFilter, QueryIter};
-use crate::schedule::SystemEntry;
+use crate::schedule::{Phase, SchedulePlan, SystemEntry};
 use crate::storage::{Archetype, ColumnInfo};
 
 /// Resource descriptor used by the independent AoS resource table.
@@ -183,6 +183,7 @@ pub struct World {
     pub(crate) relations: BTreeMap<u64, RelationDesc>,
     pub(crate) reverse_relations: BTreeMap<(u64, Entity), BTreeSet<Entity>>,
     pub(crate) systems: BTreeMap<SystemId, SystemEntry>,
+    pub(crate) schedule_cache: BTreeMap<Phase, Arc<SchedulePlan>>,
     alive_entities: usize,
 }
 
@@ -228,6 +229,7 @@ impl World {
             relations: BTreeMap::new(),
             reverse_relations: BTreeMap::new(),
             systems: BTreeMap::new(),
+            schedule_cache: BTreeMap::new(),
             alive_entities: 0,
         }
     }
@@ -422,6 +424,9 @@ impl World {
         if self.registry.component(type_id).is_none() {
             return Err(EcsError::UnknownComponent(type_id));
         }
+        if self.relations.contains_key(&type_id) {
+            return Err(EcsError::RelationRequiresCommand(type_id));
+        }
         let Some(location) = self.entity_location(entity) else {
             return Err(EcsError::StaleEntity(entity));
         };
@@ -444,9 +449,11 @@ impl World {
 
     /// Direct read-only query over all matching rows.
     pub fn query(&self, filter: &QueryFilter) -> QueryIter<'_> {
+        let relation_types = self.relations.keys().copied().collect();
         let access = Arc::new(QueryAccess {
             reads: Vec::new(),
             writes: Vec::new(),
+            relation_types,
             read_any: true,
         });
         QueryIter::new(self, filter.clone(), access)
@@ -752,6 +759,14 @@ impl World {
                         .removed_group_members
                         .push(GroupMembershipChange { group, entity });
                 }
+                let dependent_relations: Vec<(u64, Vec<Entity>)> = self
+                    .reverse_relations
+                    .iter()
+                    .filter(|((_, target), sources)| *target == entity && !sources.is_empty())
+                    .map(|((relation_type, _), sources)| {
+                        (*relation_type, sources.iter().copied().collect())
+                    })
+                    .collect();
                 for (relation_type, target) in relation_entries {
                     self.remove_relation_reverse(relation_type, target, entity);
                 }
@@ -769,6 +784,25 @@ impl World {
                 self.alive_entities -= 1;
                 changes.removed_entities.push(entity);
                 changes.removed_components.extend(removed);
+                // Reverse relations targeting the despawned entity are gone;
+                // detach the corresponding components from surviving sources
+                // so no entity keeps a dangling relation target.
+                for (relation_type, sources) in dependent_relations {
+                    for source in sources {
+                        if source != entity && self.is_alive(source) {
+                            self.apply_command(
+                                Command::RemoveComponent {
+                                    entity: source,
+                                    type_id: relation_type,
+                                },
+                                changes,
+                                spawned,
+                                placeholders,
+                                group_placeholders,
+                            )?;
+                        }
+                    }
+                }
                 Ok(())
             }
             Command::AddComponent { entity, mut value } => {

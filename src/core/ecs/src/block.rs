@@ -69,6 +69,18 @@ impl World {
             }
         }
 
+        let mut guard_mask = Vec::with_capacity(column_types.len());
+        let mut relation_mask = Vec::with_capacity(column_types.len());
+        for (index, type_id) in column_types.iter().enumerate() {
+            let is_relation = self.relations.contains_key(type_id);
+            let readonly = !write_mask[index];
+            // Read-only columns are verified in debug builds; relation columns
+            // are always guarded because direct writes would desynchronize the
+            // reverse index even in release builds.
+            guard_mask.push(readonly && (is_relation || cfg!(debug_assertions)));
+            relation_mask.push(is_relation);
+        }
+
         let mut stats = BlockVisitStats::default();
         for archetype in &self.archetypes {
             if !filter.matches_archetype(&archetype.key) {
@@ -93,6 +105,8 @@ impl World {
                         column_types,
                         &column_lookup,
                         write_mask,
+                        &guard_mask,
+                        &relation_mask,
                         visitor,
                     )?;
                     stats.blocks += 1;
@@ -116,6 +130,8 @@ impl World {
                         column_types,
                         &column_lookup,
                         write_mask,
+                        &guard_mask,
+                        &relation_mask,
                         visitor,
                     )?;
                     stats.blocks += 1;
@@ -129,6 +145,8 @@ impl World {
                     column_types,
                     &column_lookup,
                     write_mask,
+                    &guard_mask,
+                    &relation_mask,
                     visitor,
                 )?;
                 stats.blocks += 1;
@@ -139,12 +157,58 @@ impl World {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn snapshot_direct_column(archetype: &Archetype, block_index: usize, column: usize) -> Vec<u8> {
+    let info = &archetype.columns[column];
+    let count = archetype.blocks[block_index].count;
+    let size = info.size as usize;
+    if size == 0 || count == 0 {
+        return Vec::new();
+    }
+    let block = &archetype.blocks[block_index];
+    let offset = archetype.block_layout.column_offsets[column];
+    // SAFETY: column offset and count*size stay inside the block allocation.
+    let data = unsafe { block.ptr.as_ptr().add(offset) };
+    unsafe { std::slice::from_raw_parts(data, count * size) }.to_vec()
+}
+
+fn restore_direct_column(
+    archetype: &Archetype,
+    block_index: usize,
+    column: usize,
+    snapshot: &[u8],
+) {
+    if snapshot.is_empty() {
+        return;
+    }
+    let block = &archetype.blocks[block_index];
+    let offset = archetype.block_layout.column_offsets[column];
+    // SAFETY: snapshot length matches the block column contents.
+    let data = unsafe { block.ptr.as_ptr().add(offset) };
+    unsafe {
+        std::ptr::copy_nonoverlapping(snapshot.as_ptr(), data, snapshot.len());
+    }
+}
+
+fn readonly_violation(type_id: u64, is_relation: bool) -> EcsError {
+    if is_relation {
+        EcsError::RelationRequiresCommand(type_id)
+    } else {
+        EcsError::BlockVisitorFailed(format!(
+            "read-only column 0x{type_id:016x} was modified by a block visitor"
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn visit_direct_block(
     archetype: &Archetype,
     block_index: usize,
     column_types: &[u64],
     column_lookup: &[usize],
     write_mask: &[bool],
+    guard_mask: &[bool],
+    relation_mask: &[bool],
     visitor: &mut dyn FnMut(BlockView<'_>) -> Result<(), String>,
 ) -> Result<u32, EcsError> {
     let block = &archetype.blocks[block_index];
@@ -164,21 +228,48 @@ fn visit_direct_block(
             element_size: info.size,
         });
     }
+    let snapshots: Vec<Option<Vec<u8>>> = column_lookup
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            guard_mask[index].then(|| snapshot_direct_column(archetype, block_index, *column))
+        })
+        .collect();
     let view = BlockView {
         entities,
         entity_count: block.count as u32,
         columns: &columns,
     };
     let result = visitor(view);
+    // Restore any read-only columns the visitor tried to mutate. Relation
+    // columns are always checked; other read-only columns are checked in debug.
+    for (index, column) in column_lookup.iter().copied().enumerate() {
+        let Some(snapshot) = snapshots[index].as_ref() else {
+            continue;
+        };
+        let current = snapshot_direct_column(archetype, block_index, column);
+        if current != *snapshot {
+            restore_direct_column(archetype, block_index, column, snapshot);
+            if relation_mask[index] {
+                return Err(readonly_violation(column_types[index], true));
+            }
+            if result.is_ok() {
+                return Err(readonly_violation(column_types[index], false));
+            }
+        }
+    }
+    if let Err(message) = result {
+        // Direct block views borrow the real column storage. Writes made before
+        // the error may partially persist, but the failed block is not marked
+        // modified and is not retried automatically.
+        return Err(EcsError::BlockVisitorFailed(message));
+    }
     for (index, column) in column_lookup.iter().copied().enumerate() {
         if write_mask[index] {
             for row in 0..block.count {
                 archetype.mark_modified(block_index as u32, row as u32, column);
             }
         }
-    }
-    if let Err(message) = result {
-        return Err(EcsError::BlockVisitorFailed(message));
     }
     Ok(block.count as u32)
 }
@@ -191,6 +282,8 @@ fn visit_gathered_block(
     column_types: &[u64],
     column_lookup: &[usize],
     write_mask: &[bool],
+    guard_mask: &[bool],
+    relation_mask: &[bool],
     visitor: &mut dyn FnMut(BlockView<'_>) -> Result<(), String>,
 ) -> Result<u32, EcsError> {
     let count = selected.len();
@@ -220,12 +313,31 @@ fn visit_gathered_block(
             element_size: size,
         });
     }
+    let snapshots: Vec<Option<Vec<u8>>> = (0..column_lookup.len())
+        .map(|index| guard_mask[index].then(|| buffers[index].clone()))
+        .collect();
     let view = BlockView {
         entities: entities.as_ptr(),
         entity_count: count as u32,
         columns: &columns,
     };
     let result = visitor(view);
+    for (index, snapshot) in snapshots.iter().enumerate() {
+        let Some(snapshot) = snapshot.as_ref() else {
+            continue;
+        };
+        if *snapshot != buffers[index] {
+            return Err(readonly_violation(
+                column_types[index],
+                relation_mask[index],
+            ));
+        }
+    }
+    if let Err(message) = result {
+        // Gathered views stage writes in temporary buffers; discard them when
+        // the visitor fails instead of publishing a partial block.
+        return Err(EcsError::BlockVisitorFailed(message));
+    }
     for (index, column) in column_lookup.iter().copied().enumerate() {
         if !write_mask[index] {
             continue;
@@ -240,9 +352,6 @@ fn visit_gathered_block(
             archetype.write_column(block_index as u32, *row as u32, column, bytes);
             archetype.mark_modified(block_index as u32, *row as u32, column);
         }
-    }
-    if let Err(message) = result {
-        return Err(EcsError::BlockVisitorFailed(message));
     }
     Ok(count as u32)
 }

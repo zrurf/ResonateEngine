@@ -6,6 +6,12 @@
 //! identity, kind version, length, and BLAKE3 integrity.
 
 mod artifact;
+mod slab;
+
+pub use slab::{
+    MESH_SLAB_INITIAL_INDEX_CAPACITY, MESH_SLAB_INITIAL_VERTEX_CAPACITY, MeshSlab,
+    MeshSlabAllocation, MeshSlabError, MeshSlabUpload,
+};
 
 pub use artifact::{
     COOKED_MESH_FORMAT, COOKED_MESH_FORMAT_VERSION, COOKED_MESH_KIND, COOKED_MESH_PAYLOAD_MAGIC,

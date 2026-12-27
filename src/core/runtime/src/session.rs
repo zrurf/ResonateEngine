@@ -38,6 +38,10 @@ pub struct FrameReport {
     pub fixed_input_snapshots: Vec<Arc<FixedInputSnapshot>>,
     pub changes: ChangeSet,
     pub system_errors: Vec<SystemError>,
+    /// True when a system panicked or reported a managed failure. The frame's
+    /// partial writes may be visible, so hosts should treat it as not
+    /// continuable rather than replaying or retrying it automatically.
+    pub frame_aborted: bool,
     pub command_errors: Vec<CommandError>,
     pub commits: u32,
     pub events_committed: usize,
@@ -412,7 +416,10 @@ impl Session {
             let elapsed = diag.diagnostics.now_ns().saturating_sub(started);
             budget.record_phase(phase.code(), elapsed);
         }
-        report.system_errors.extend(run.errors);
+        if !run.errors.is_empty() {
+            report.frame_aborted = true;
+            report.system_errors.extend(run.errors);
+        }
         self.pending_buffers.extend(run.buffers);
         Ok(())
     }

@@ -941,6 +941,21 @@ pub trait BackendDevice: Send + Sync + std::fmt::Debug {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn command_draw_indirect_batch(
+        &self,
+        _list: CommandListHandle,
+        _buffer: BufferHandle,
+        _offset: u64,
+        _count: u32,
+        _stride: u32,
+        _indexed: bool,
+    ) -> Result<(), RhiError> {
+        Err(RhiError::UnsupportedFeature {
+            feature: "backend batched indirect draw recording",
+        })
+    }
+
     fn command_dispatch(
         &self,
         _list: CommandListHandle,

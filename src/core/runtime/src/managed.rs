@@ -297,6 +297,8 @@ impl ManagedSystemDispatcher {
             let frame_number = context.frame_number();
             let tick_id = context.tick_id();
             let mut managed_status = STATUS_OK;
+            let mut visited_blocks: u32 = 0;
+            let mut failed_block = None;
             let mut queue = CommandQueue::default();
             let mut event_queue = EventQueue::default();
             let event_sink = ManagedEventSink {
@@ -304,6 +306,8 @@ impl ManagedSystemDispatcher {
                 push: Some(push_event),
             };
             let result = context.visit_query_blocks(query.clone(), &columns, |view| {
+                let block_index = visited_blocks;
+                visited_blocks = visited_blocks.saturating_add(1);
                 let mut push_context = CommandPushContext {
                     queue: &mut queue,
                     placeholders: FastHashMap::default(),
@@ -347,7 +351,10 @@ impl ManagedSystemDispatcher {
                 };
                 if status != STATUS_OK {
                     managed_status = status;
-                    return Err(format!("managed system returned status {status}"));
+                    failed_block = Some(block_index);
+                    return Err(format!(
+                        "managed system returned status {status} in block {block_index}"
+                    ));
                 }
                 Ok(())
             });
@@ -378,8 +385,10 @@ impl ManagedSystemDispatcher {
                             guard.push(ManagedSystemError {
                                 system_id,
                                 status: STATUS_INVALID_EVENT,
-                                message,
+                                message: message.clone(),
                             });
+                            drop(guard);
+                            context.report_failure(STATUS_INVALID_EVENT, None, message);
                         }
                     }
                 }
@@ -389,12 +398,18 @@ impl ManagedSystemDispatcher {
                     } else {
                         STATUS_INVALID_ARGUMENT
                     };
+                    let message = error.to_string();
                     let mut guard = errors.lock();
                     guard.push(ManagedSystemError {
                         system_id,
                         status,
-                        message: error.to_string(),
+                        message: message.clone(),
                     });
+                    drop(guard);
+                    let block = failed_block.or_else(|| {
+                        (visited_blocks > 0).then_some(visited_blocks.saturating_sub(1))
+                    });
+                    context.report_failure(status, block, message);
                 }
             }
         })

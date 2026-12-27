@@ -17,6 +17,7 @@ const DEFAULT_QUEUE_CAPACITY: usize = 4096;
 const MAX_JNI_STRING_BYTES: i32 = 4096;
 
 /// Android log priority values matching `android/log.h`.
+pub const ANDROID_LOG_WARN: i32 = 5;
 pub const ANDROID_LOG_INFO: i32 = 4;
 pub const ANDROID_LOG_ERROR: i32 = 6;
 

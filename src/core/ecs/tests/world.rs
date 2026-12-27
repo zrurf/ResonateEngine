@@ -374,6 +374,122 @@ fn relations_maintain_reverse_index() {
 }
 
 #[test]
+fn despawn_target_detaches_relations_and_repares_reverse_index() {
+    let (mut world, types) = setup_world();
+    let mut buffer = CommandBuffer::new();
+    for _ in 0..4 {
+        buffer.spawn([ComponentValue::new(types.tag, Vec::new())]);
+    }
+    let spawned = commit(&mut world, &mut buffer).spawned;
+    let (parent_a, parent_b, child_a, child_b) = (spawned[0], spawned[1], spawned[2], spawned[3]);
+    let mut buffer = CommandBuffer::new();
+    buffer.add_component(
+        child_a,
+        ComponentValue::new(types.parent, entity_bytes(parent_a)),
+    );
+    buffer.add_component(
+        child_b,
+        ComponentValue::new(types.parent, entity_bytes(parent_a)),
+    );
+    commit(&mut world, &mut buffer);
+    assert_eq!(
+        world.relations_of(types.parent, parent_a),
+        vec![child_a, child_b]
+    );
+
+    // Reparenting moves the reverse entry from the old target to the new one.
+    let mut buffer = CommandBuffer::new();
+    buffer.set_component(
+        child_a,
+        ComponentValue::new(types.parent, entity_bytes(parent_b)),
+    );
+    commit(&mut world, &mut buffer);
+    assert_eq!(world.relation_target(child_a, types.parent), Some(parent_b));
+    assert_eq!(world.relations_of(types.parent, parent_a), vec![child_b]);
+    assert_eq!(world.relations_of(types.parent, parent_b), vec![child_a]);
+
+    // Despawning a target detaches live children instead of leaving stale handles.
+    let mut buffer = CommandBuffer::new();
+    buffer.despawn(parent_a);
+    commit(&mut world, &mut buffer);
+    assert!(!world.is_alive(parent_a));
+    assert_eq!(world.relation_target(child_b, types.parent), None);
+    assert!(world.component_bytes(child_b, types.parent).is_none());
+    assert!(world.relations_of(types.parent, parent_a).is_empty());
+
+    // Reusing the freed slot must not make the old target reachable again.
+    let mut buffer = CommandBuffer::new();
+    buffer.spawn([ComponentValue::new(types.tag, Vec::new())]);
+    let reused = commit(&mut world, &mut buffer).spawned[0];
+    assert_eq!(reused.index(), parent_a.index());
+    assert_ne!(reused, parent_a);
+    assert_eq!(world.relation_target(child_b, types.parent), None);
+    assert!(world.relations_of(types.parent, reused).is_empty());
+}
+
+#[test]
+fn relation_direct_writes_are_rejected_through_all_system_paths() {
+    let (mut world, types) = setup_world();
+    let mut buffer = CommandBuffer::new();
+    buffer.spawn([ComponentValue::new(types.tag, Vec::new())]);
+    buffer.spawn([ComponentValue::new(types.tag, Vec::new())]);
+    buffer.spawn([ComponentValue::new(types.tag, Vec::new())]);
+    let spawned = commit(&mut world, &mut buffer).spawned;
+    let (target, replacement, child) = (spawned[0], spawned[1], spawned[2]);
+    let mut buffer = CommandBuffer::new();
+    buffer.add_component(
+        child,
+        ComponentValue::new(types.parent, entity_bytes(target)),
+    );
+    commit(&mut world, &mut buffer);
+
+    let errors = Arc::new(Mutex::new(Vec::<EcsError>::new()));
+    let captured = Arc::clone(&errors);
+    let parent = types.parent;
+    world
+        .add_system(
+            SystemSpec::new("reject-relation-write", Phase::Update)
+                .reads(parent)
+                .writes(parent),
+            move |ctx| {
+                if let Err(error) = ctx.write_component(child, parent, &entity_bytes(replacement)) {
+                    captured.lock().unwrap().push(error);
+                }
+                match ctx.query(QueryFilter::new().with(parent)) {
+                    Ok(iter) => {
+                        for mut row in iter {
+                            if let Err(error) = row.write(parent, &entity_bytes(replacement)) {
+                                captured.lock().unwrap().push(error);
+                            }
+                        }
+                    }
+                    Err(error) => captured.lock().unwrap().push(error),
+                }
+                let visit =
+                    ctx.visit_query_blocks(QueryFilter::new().with(parent), &[parent], |_| {
+                        panic!("writable relation columns must be rejected before visiting blocks")
+                    });
+                if let Err(error) = visit {
+                    captured.lock().unwrap().push(error);
+                }
+            },
+        )
+        .unwrap();
+    let run = world.run_phase(Phase::Update, None).unwrap();
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    let captured = errors.lock().unwrap();
+    assert_eq!(captured.len(), 3, "{captured:?}");
+    assert!(
+        captured
+            .iter()
+            .all(|error| *error == EcsError::RelationRequiresCommand(parent))
+    );
+    assert_eq!(world.relation_target(child, parent), Some(target));
+    assert_eq!(world.relations_of(parent, target), vec![child]);
+    assert!(world.relations_of(parent, replacement).is_empty());
+}
+
+#[test]
 fn resources_are_tracked_by_commit() {
     let (mut world, _) = setup_world();
     let resource_id = stable_type_id("test.Counter");
@@ -593,7 +709,7 @@ fn system_access_checks_and_commands() {
             move |ctx| {
                 let filter = QueryFilter::new().with(pos);
                 if let Ok(iter) = ctx.query(filter) {
-                    for row in iter {
+                    for mut row in iter {
                         if let Err(error) = row.read(health) {
                             errors_clone.lock().unwrap().push(error);
                         }
@@ -624,6 +740,48 @@ fn system_access_checks_and_commands() {
         read_i32s(world.component_bytes(entity, pos).unwrap()),
         vec![1, 2]
     );
+}
+
+#[test]
+fn schedule_plan_cache_is_invalidated_when_systems_change() {
+    let mut world = World::new();
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let first_order = Arc::clone(&order);
+    world
+        .add_system(
+            SystemSpec::new("cache.a", Phase::Update).main_thread(true),
+            move |_| first_order.lock().unwrap().push("a"),
+        )
+        .unwrap();
+    let _ = world.run_phase(Phase::Update, None).unwrap();
+    let _ = world.run_phase(Phase::Update, None).unwrap();
+    let second_order = Arc::clone(&order);
+    world
+        .add_system(
+            SystemSpec::new("cache.b", Phase::Update)
+                .after("cache.a")
+                .main_thread(true),
+            move |_| second_order.lock().unwrap().push("b"),
+        )
+        .unwrap();
+    let run = world.run_phase(Phase::Update, None).unwrap();
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    assert_eq!(*order.lock().unwrap(), vec!["a", "a", "a", "b"]);
+
+    // A newly introduced cycle must still be reported instead of using the cache.
+    world
+        .add_system(
+            SystemSpec::new("cache.c", Phase::Update)
+                .after("cache.b")
+                .before("cache.a")
+                .main_thread(true),
+            |_| {},
+        )
+        .unwrap();
+    assert!(matches!(
+        world.run_phase(Phase::Update, None),
+        Err(EcsError::ScheduleCycle(_))
+    ));
 }
 
 #[test]

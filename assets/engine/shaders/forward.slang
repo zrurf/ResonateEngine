@@ -61,16 +61,15 @@ struct InstanceData {
     float4 model1;
     float4 model2;
     float4 model3;
+    float4 previousModel0;
+    float4 previousModel1;
+    float4 previousModel2;
+    float4 previousModel3;
     float4 bounds; // xyz center, w radius (radius <= 0 means unbounded)
-};
-
-struct PushData {
-    uint instanceIndex;
 };
 
 RESONATE_MATERIAL_BLOCK ParameterBlock<MaterialParams> materialParams;
 RESONATE_FRAME_VIEW_BLOCK ParameterBlock<FrameViewData> frameView;
-RESONATE_PUSH_CONSTANT ConstantBuffer<PushData> pushData;
 RESONATE_PASS_STORAGE_0 StructuredBuffer<PointLightData> pointLights;
 RESONATE_PASS_STORAGE_1 StructuredBuffer<ClusterHeader> clusters;
 RESONATE_PASS_STORAGE_2 StructuredBuffer<uint> clusterLightIndices;
@@ -126,6 +125,7 @@ struct VSInput {
     float3 position : POSITION;
     float3 normal : NORMAL;
     float2 uv : TEXCOORD0;
+    uint instanceLocation : SV_StartInstanceLocation;
 };
 
 struct VSOutput {
@@ -134,27 +134,19 @@ struct VSOutput {
     float3 normal : NORMAL;
     float2 uv : TEXCOORD0;
     float4 shadowCoord : TEXCOORD2;
+    float4 shadowCoordNext : TEXCOORD3;
+    float4 shadowBlend : TEXCOORD4;
 };
 
-float4 computeShadowCoord(float3 worldPos, float3 normalWorld)
+struct ShadowCoords {
+    float4 coord;
+    float4 nextCoord;
+    float4 blend;
+};
+
+float4 computeCascadeCoord(float3 worldPos, float3 normalWorld, uint cascade, float4 params, float4 texelSizes)
 {
-    float4 params = shadowData[10];
-    uint cascadeCount = uint(params.x + 0.5);
-    if (cascadeCount == 0u) {
-        return float4(0.0, 0.0, 0.0, 0.0);
-    }
-    float3 cameraPos = shadowData[8].xyz;
-    float dist = distance(cameraPos, worldPos);
-    float4 splits = shadowData[9];
-    uint cascade = 0u;
-    for (uint i = 1u; i < cascadeCount; ++i) {
-        float limit = i == 1u ? splits.x : (i == 2u ? splits.y : splits.z);
-        if (dist > limit) {
-            cascade = i;
-        }
-    }
-    float4 texelSizes = shadowData[11];
-    float texelWorld = cascade == 0u ? texelSizes.x : (cascade == 1u ? texelSizes.y : texelSizes.z);
+    float texelWorld = cascade == 0u ? texelSizes.x : (cascade == 1u ? texelSizes.y : (cascade == 2u ? texelSizes.z : texelSizes.w));
     float3 n = normalize(normalWorld);
     float3 biasedWorldPos = worldPos + n * (texelWorld * 1.5);
     float4 m0 = shadowData[cascade * 4u + 0u];
@@ -182,11 +174,58 @@ float4 computeShadowCoord(float3 worldPos, float3 normalWorld)
     return float4(atlasU, uv.y, ndc.z, 1.0 + max(params.w, 0.0));
 }
 
+ShadowCoords computeShadowCoords(float3 worldPos, float3 normalWorld)
+{
+    ShadowCoords result;
+    result.coord = float4(0.0, 0.0, 0.0, 0.0);
+    result.nextCoord = float4(0.0, 0.0, 0.0, 0.0);
+    result.blend = float4(0.0, 0.0, 0.0, 0.0);
+    float4 params = shadowData[18];
+    uint cascadeCount = uint(max(params.x, 0.0) + 0.5);
+    if (cascadeCount == 0u || cascadeCount > 4u) {
+        return result;
+    }
+    float3 cameraPos = shadowData[16].xyz;
+    float dist = distance(cameraPos, worldPos);
+    if (!(dist >= 0.0) || dist > 1.0e30) {
+        return result;
+    }
+    float4 splits = shadowData[17];
+    float farLimit = cascadeCount == 2u ? splits.y : (cascadeCount == 3u ? splits.z : splits.w);
+    if (dist > farLimit) {
+        return result;
+    }
+    uint cascade = 0u;
+    for (uint i = 1u; i < cascadeCount; ++i) {
+        if (dist > splits[i - 1u]) {
+            cascade = i;
+        }
+    }
+    float4 texelSizes = shadowData[19];
+    result.coord = computeCascadeCoord(worldPos, normalWorld, cascade, params, texelSizes);
+    float overlap = max(shadowData[20].x, 0.0);
+    if (cascade + 1u < cascadeCount && overlap > 0.0 && result.coord.w > 0.5) {
+        float previousSplit = cascade == 0u ? 0.0 : splits[cascade - 1u];
+        float boundary = splits[cascade];
+        float range = max(boundary - previousSplit, 1.0e-4);
+        float fadeStart = boundary - overlap * range;
+        if (dist > fadeStart) {
+            float weight = saturate((dist - fadeStart) / max(boundary - fadeStart, 1.0e-4));
+            float4 nextCoord = computeCascadeCoord(worldPos, normalWorld, cascade + 1u, params, texelSizes);
+            if (nextCoord.w > 0.5) {
+                result.nextCoord = nextCoord;
+                result.blend.x = weight;
+            }
+        }
+    }
+    return result;
+}
+
 [shader("vertex")]
 VSOutput vsMain(VSInput input)
 {
     VSOutput output;
-    InstanceData instance = sceneInstances[pushData.instanceIndex];
+    InstanceData instance = sceneInstances[input.instanceLocation];
     float4 world =
         instance.model0 * input.position.x +
         instance.model1 * input.position.y +
@@ -204,7 +243,10 @@ VSOutput vsMain(VSInput input)
         instance.model2.xyz * input.normal.z;
     output.normal = worldNormal;
     output.uv = input.uv;
-    output.shadowCoord = computeShadowCoord(world.xyz, worldNormal);
+    ShadowCoords shadow = computeShadowCoords(world.xyz, worldNormal);
+    output.shadowCoord = shadow.coord;
+    output.shadowCoordNext = shadow.nextCoord;
+    output.shadowBlend = shadow.blend;
     return output;
 }
 
@@ -214,6 +256,8 @@ struct FSInput {
     float3 normal : NORMAL;
     float2 uv : TEXCOORD0;
     float4 shadowCoord : TEXCOORD2;
+    float4 shadowCoordNext : TEXCOORD3;
+    float4 shadowBlend : TEXCOORD4;
 };
 
 float3 fresnelSchlick(float cosTheta, float3 f0)
@@ -338,12 +382,12 @@ bool isFiniteVector(float3 value)
         isinf(value.x) || isinf(value.y) || isinf(value.z));
 }
 
-float sampleDirectionalShadow(float4 shadowCoord)
+float sampleCascadeShadow(float4 shadowCoord)
 {
     if (shadowCoord.w <= 0.5) {
         return 1.0;
     }
-    float4 params = shadowData[10];
+    float4 params = shadowData[18];
     float mapSize = max(params.y, 1.0);
     float atlasWidth = max(params.z, 1.0);
     float2 texel = float2(1.0 / atlasWidth, 1.0 / mapSize);
@@ -373,6 +417,16 @@ float sampleDirectionalShadow(float4 shadowCoord)
         sum += shadowMap.SampleCmpLevelZero(shadowSampler, tapUv, compareDepth);
     }
     return sum / 5.0;
+}
+
+float sampleDirectionalShadow(float4 shadowCoord, float4 shadowCoordNext, float blend)
+{
+    float current = sampleCascadeShadow(shadowCoord);
+    if (blend > 0.0 && shadowCoordNext.w > 0.5) {
+        float next = sampleCascadeShadow(shadowCoordNext);
+        current = lerp(current, next, saturate(blend));
+    }
+    return current;
 }
 
 // Sample the point-light shadow atlas for one selected slot. The faces are
@@ -461,7 +515,7 @@ float sampleCloudShadow(float3 worldPos)
         return 1.0;
     }
     float region = max(frameView.cloud.z, 1.0);
-    float3 cameraPos = shadowData[8].xyz;
+    float3 cameraPos = shadowData[16].xyz;
     float2 uv = 0.5 + (worldPos.xz - cameraPos.xz) / region;
     float edge = max(abs(uv.x * 2.0 - 1.0), abs(uv.y * 2.0 - 1.0));
     float fade = smoothstep(1.0, 0.75, edge);
@@ -480,7 +534,7 @@ float3 shadeSurface(FSInput input)
     if (!isFiniteVector(n) || dot(n, n) < 1.0e-8) {
         n = float3(0.0, 0.0, 1.0);
     }
-    float3 v = normalize(shadowData[8].xyz - input.worldPos);
+    float3 v = normalize(shadowData[16].xyz - input.worldPos);
     if (!isFiniteVector(v) || dot(v, v) < 1.0e-8) {
         v = n;
     }
@@ -492,7 +546,8 @@ float3 shadeSurface(FSInput input)
     float3 diffuseColor = base * (1.0 - metallic);
     float3 f0 = lerp(DIELECTRIC_F0, base, metallic);
 
-    float shadow = sampleDirectionalShadow(input.shadowCoord) * sampleCloudShadow(input.worldPos);
+    float shadow = sampleDirectionalShadow(input.shadowCoord, input.shadowCoordNext, input.shadowBlend.x)
+        * sampleCloudShadow(input.worldPos);
     float3 sunDir = normalize(frameView.lightDir.xyz);
     float3 sunRadiance = frameView.lightColor.rgb * shadow;
     float3 color = evaluateBrdf(n, v, sunDir, diffuseColor, f0, roughness) * sunRadiance;

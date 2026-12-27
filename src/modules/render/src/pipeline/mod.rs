@@ -7,6 +7,7 @@
 //! depth-prepass path; both share the same forward pass contract so material
 //! and draw submission code does not branch on the selected variant.
 
+mod batching;
 mod environment;
 mod lighting;
 mod scene;
@@ -17,22 +18,28 @@ pub use environment::{
     SkyEnvironment, SkyEnvironmentCapture, SkyEnvironmentDesc,
 };
 pub use lighting::{
-    FORWARD_CLUSTER_BUILD_PUSH_BYTES, FORWARD_CLUSTER_DEPTH_SLICES, FORWARD_CLUSTER_TILE_SIZE,
-    FORWARD_INDIRECT_COMMAND_BYTES, FORWARD_MAX_CLUSTER_LIGHT_INDICES, FORWARD_MAX_CLUSTERS,
-    FORWARD_MAX_POINT_LIGHTS, FORWARD_MAX_POINT_SHADOWS, FORWARD_MAX_SCENE_INSTANCES,
+    CsmSettings, FORWARD_CLUSTER_BUILD_PUSH_BYTES, FORWARD_CLUSTER_DEPTH_SLICES,
+    FORWARD_CLUSTER_TILE_SIZE, FORWARD_CSM_MAX_CASCADES, FORWARD_DEFAULT_SCENE_INSTANCE_CAPACITY,
+    FORWARD_INDIRECT_COMMAND_BYTES, FORWARD_LOW_END_SCENE_INSTANCE_CAPACITY,
+    FORWARD_MAX_CLUSTER_LIGHT_INDICES, FORWARD_MAX_CLUSTERS, FORWARD_MAX_POINT_LIGHTS,
+    FORWARD_MAX_POINT_SHADOWS, FORWARD_MAX_SCENE_INSTANCE_CAPACITY, FORWARD_MAX_SCENE_INSTANCES,
     FORWARD_POINT_SHADOW_DATA_BYTES, FORWARD_POINT_SHADOW_ENTRY_BYTES, FORWARD_SHADOW_ATLAS_WIDTH,
     FORWARD_SHADOW_CASCADE_COUNT, FORWARD_SHADOW_DATA_BYTES, FORWARD_SHADOW_MAP_SIZE,
-    FORWARD_SHADOW_PUSH_BYTES, FORWARD_VISIBILITY_CULL_PUSH_BYTES,
+    FORWARD_SHADOW_PUSH_BYTES, FORWARD_VISIBILITY_CULL_PUSH_BYTES, RenderCapacityStats,
+    clamp_scene_instance_capacity,
 };
 pub use scene::{
     BLOOM_DETAIL_SAMPLER_BINDING, BLOOM_DETAIL_TEXTURE_BINDING, BLOOM_SOURCE_SAMPLER_BINDING,
     BLOOM_SOURCE_TEXTURE_BINDING, BloomParameters, FORWARD_SCENE_FRAME_VIEW_SLOTS,
     FORWARD_SCENE_PUSH_BYTES, FXAA_PUSH_BYTES, FXAA_SAMPLER_BINDING, FXAA_TEXTURE_BINDING,
-    ForwardSceneRenderer, GpuMesh, PRESENT_BLIT_SAMPLER_BINDING, PRESENT_BLIT_TEXTURE_BINDING,
-    PointShadowSettings, SKY_PARAMS_BLOCK, SSAO_BLUR_SOURCE_SAMPLER_BINDING,
-    SSAO_BLUR_SOURCE_TEXTURE_BINDING, SSAO_DEPTH_SAMPLER_BINDING, SSAO_DEPTH_TEXTURE_BINDING,
-    SceneRendererError, SkyParameters, SsaoParameters, TONEMAP_PUSH_BYTES, TONEMAP_SAMPLER_BINDING,
-    TONEMAP_TEXTURE_BINDING,
+    ForwardSceneRenderer, GpuMesh, MOTION_VECTOR_PARAMS_BLOCK, PRESENT_BLIT_SAMPLER_BINDING,
+    PRESENT_BLIT_TEXTURE_BINDING, PointShadowSettings, SKY_PARAMS_BLOCK,
+    SSAO_BLUR_SOURCE_SAMPLER_BINDING, SSAO_BLUR_SOURCE_TEXTURE_BINDING, SSAO_DEPTH_SAMPLER_BINDING,
+    SSAO_DEPTH_TEXTURE_BINDING, SceneRendererError, SkyParameters, SsaoParameters, SubmissionStats,
+    TAA_HISTORY_SAMPLER_BINDING, TAA_HISTORY_TEXTURE_BINDING, TAA_MOTION_SAMPLER_BINDING,
+    TAA_MOTION_TEXTURE_BINDING, TAA_PUSH_BYTES, TAA_SCENE_SAMPLER_BINDING,
+    TAA_SCENE_TEXTURE_BINDING, TONEMAP_PUSH_BYTES, TONEMAP_SAMPLER_BINDING,
+    TONEMAP_TEXTURE_BINDING, TaaSettings,
 };
 pub use scene_bindings::{
     ClusterBuildBindings, FrameViewFieldOffsets, FrameViewLayout,
@@ -106,7 +113,7 @@ pub enum ColorPipeline {
 }
 
 /// Configuration for the default forward pipeline graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ForwardPipelineConfig {
     pub color_format: TextureFormat,
     pub depth_format: TextureFormat,
@@ -118,6 +125,7 @@ pub struct ForwardPipelineConfig {
     pub present_blit: bool,
     pub color_pipeline: ColorPipeline,
     pub fxaa: bool,
+    pub taa: bool,
     pub sky: bool,
     pub clouds: bool,
     pub ssao: bool,
@@ -127,6 +135,8 @@ pub struct ForwardPipelineConfig {
     pub point_shadow_max_lights: u32,
     /// Square face size of the point-shadow atlas (128 or 256).
     pub point_shadow_face_resolution: u32,
+    /// Directional cascade shadow-map settings.
+    pub csm: CsmSettings,
 }
 
 /// Scene-color format used by the HDR forward variant.
@@ -152,6 +162,9 @@ pub const FORWARD_SSAO_BLUR_PUSH_BYTES: u32 = 64;
 /// Format of the HDR bloom mip chain and composite targets.
 pub const FORWARD_BLOOM_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
+/// Format of the motion-vector prepass target (previous UV minus current UV).
+pub const FORWARD_MOTION_VECTOR_FORMAT: TextureFormat = TextureFormat::Rg16Float;
+
 /// Byte size of each bloom pass push constant block.
 pub const FORWARD_BLOOM_PUSH_BYTES: u32 = 64;
 
@@ -168,6 +181,7 @@ impl ForwardPipelineConfig {
             present_blit: false,
             color_pipeline: ColorPipeline::LdrDirect,
             fxaa: false,
+            taa: false,
             sky: false,
             clouds: false,
             ssao: false,
@@ -175,6 +189,7 @@ impl ForwardPipelineConfig {
             point_shadows: false,
             point_shadow_max_lights: 2,
             point_shadow_face_resolution: 256,
+            csm: CsmSettings::for_quality(ForwardQuality::Low),
         }
     }
 
@@ -194,6 +209,7 @@ impl ForwardPipelineConfig {
             present_blit: false,
             color_pipeline: ColorPipeline::LdrDirect,
             fxaa: false,
+            taa: false,
             sky: false,
             clouds: false,
             ssao: false,
@@ -201,6 +217,7 @@ impl ForwardPipelineConfig {
             point_shadows: false,
             point_shadow_max_lights: 2,
             point_shadow_face_resolution: 256,
+            csm: CsmSettings::for_quality(quality),
         }
     }
 
@@ -265,6 +282,20 @@ impl ForwardPipelineConfig {
     /// a scaled render target is antialiased before it is upsampled.
     pub const fn with_fxaa(mut self, enabled: bool) -> Self {
         self.fxaa = enabled;
+        self
+    }
+
+    /// Insert the motion-vector prepass and temporal AA pass on the HDR
+    /// depth-prepass path. Requests on the single-pass or LDR path are dropped
+    /// by [`ForwardPipeline::build`].
+    pub const fn with_taa(mut self, enabled: bool) -> Self {
+        self.taa = enabled;
+        self
+    }
+
+    /// Override the directional cascade shadow-map configuration.
+    pub const fn with_csm_settings(mut self, csm: CsmSettings) -> Self {
+        self.csm = csm;
         self
     }
 
@@ -339,6 +370,11 @@ pub struct ForwardPipeline {
     depth_resource: ResourceId,
     forward_pass: PassId,
     depth_prepass_pass: Option<PassId>,
+    motion_vector_pass: Option<PassId>,
+    motion_vector_resource: Option<ResourceId>,
+    taa_pass: Option<PassId>,
+    taa_history_resource: Option<ResourceId>,
+    taa_output_resource: Option<ResourceId>,
     cluster_build_pass: Option<PassId>,
     visibility_cull_pass: Option<PassId>,
     shadow_pass: Option<PassId>,
@@ -390,6 +426,10 @@ impl ForwardPipeline {
         // Bloom resolves half-float scene color before tone mapping, so it only
         // exists on the HDR path. LDR requests degrade to no bloom.
         config.bloom &= config.is_hdr();
+        // TAA consumes HDR scene color and prepass depth, so it only exists on
+        // the HDR depth-prepass topology.
+        config.taa &= config.is_hdr() && matches!(config.path, ForwardPath::DepthPrepass);
+        config.csm = config.csm.normalized();
         config.point_shadow_max_lights = config.point_shadow_max_lights.clamp(1, 4);
         config.point_shadow_face_resolution = if config.point_shadow_face_resolution <= 128 {
             128
@@ -546,6 +586,59 @@ impl ForwardPipeline {
         } else {
             None
         };
+        // Motion-vector prepass and TAA history/output targets. The history
+        // texture is supplied externally and alternates roles with the TAA
+        // output between frames, so their declared initial states match the
+        // layout each texture holds at the start of a frame.
+        let motion_vector_resource = if config.taa {
+            Some(
+                graph.create_resource(
+                    ResourceDesc::new(
+                        "forward.motion-vectors",
+                        ResourceKind::Texture2D,
+                        ResourceLifetime::Transient,
+                    )
+                    .with_size(SizeExpr::ViewportScale {
+                        numerator: 1,
+                        denominator: 1,
+                    })
+                    .with_formats([FORWARD_MOTION_VECTOR_FORMAT]),
+                )?,
+            )
+        } else {
+            None
+        };
+        let (taa_history_resource, taa_output_resource) = if config.taa {
+            let history = graph.create_resource(
+                ResourceDesc::new(
+                    "forward.taa-history",
+                    ResourceKind::Texture2D,
+                    ResourceLifetime::External,
+                )
+                .with_size(SizeExpr::ViewportScale {
+                    numerator: 1,
+                    denominator: 1,
+                })
+                .with_formats([FORWARD_HDR_SCENE_COLOR_FORMAT])
+                .with_initial_state(ResourceState::ColorAttachment),
+            )?;
+            let output = graph.create_resource(
+                ResourceDesc::new(
+                    "forward.taa-output",
+                    ResourceKind::Texture2D,
+                    ResourceLifetime::External,
+                )
+                .with_size(SizeExpr::ViewportScale {
+                    numerator: 1,
+                    denominator: 1,
+                })
+                .with_formats([FORWARD_HDR_SCENE_COLOR_FORMAT])
+                .with_initial_state(ResourceState::SampledRead),
+            )?;
+            (Some(history), Some(output))
+        } else {
+            (None, None)
+        };
         // Three-level HDR bloom chain. `mip0/1/2` hold thresholded and
         // downsampled highlights; `up1/up0` accumulate the tent upsample; the
         // full-resolution composite replaces the tonemap source so the tonemap
@@ -639,8 +732,8 @@ impl ForwardPipeline {
                         ResourceLifetime::External,
                     )
                     .with_size(SizeExpr::FixedExtent {
-                        width: FORWARD_SHADOW_ATLAS_WIDTH,
-                        height: FORWARD_SHADOW_MAP_SIZE,
+                        width: config.csm.atlas_width(),
+                        height: config.csm.map_resolution,
                         depth: 1,
                     })
                     .with_formats([TextureFormat::D32Float]),
@@ -749,47 +842,17 @@ impl ForwardPipeline {
         } else {
             None
         };
-        let (forward_pass, depth_prepass_pass, ssao_pass, ssao_blur_pass) = match config.path {
-            ForwardPath::SinglePass => {
-                let mut pass = PassDesc::new("forward.color", PassKind::Graphics)
-                    .write_with(
-                        color_target,
-                        ResourceAccess::ColorAttachmentWrite {
-                            load: color_load,
-                            store: color_store,
-                        },
-                    )
-                    .write_with(
-                        depth_resource,
-                        ResourceAccess::DepthStencilAttachmentWrite {
-                            load: if config.depth_clear {
-                                AttachmentLoadOp::Clear
-                            } else {
-                                AttachmentLoadOp::Load
+        let (forward_pass, depth_prepass_pass, ssao_pass, ssao_blur_pass, motion_vector_pass) =
+            match config.path {
+                ForwardPath::SinglePass => {
+                    let mut pass = PassDesc::new("forward.color", PassKind::Graphics)
+                        .write_with(
+                            color_target,
+                            ResourceAccess::ColorAttachmentWrite {
+                                load: color_load,
+                                store: color_store,
                             },
-                            store: AttachmentStoreOp::DontCare,
-                        },
-                    )
-                    .never_merge()
-                    .side_effect();
-                if let Some(shadow_map) = shadow_map_resource {
-                    pass = pass.read_with(shadow_map, ResourceAccess::SampledRead);
-                }
-                if let Some(cloud_shadow) = cloud_shadow_resource {
-                    pass = pass.read_with(cloud_shadow, ResourceAccess::SampledRead);
-                }
-                if let Some(ssao) = ssao_resource {
-                    pass = pass.read_with(ssao, ResourceAccess::SampledRead);
-                }
-                if let Some(atlas) = point_shadow_atlas_resource {
-                    pass = pass.read_with(atlas, ResourceAccess::SampledRead);
-                }
-                let forward_pass = graph.add_pass(pass)?;
-                (forward_pass, None, None, None)
-            }
-            ForwardPath::DepthPrepass => {
-                let depth_prepass_pass = graph.add_pass(
-                    PassDesc::new("forward.depth-prepass", PassKind::Graphics)
+                        )
                         .write_with(
                             depth_resource,
                             ResourceAccess::DepthStencilAttachmentWrite {
@@ -798,87 +861,172 @@ impl ForwardPipeline {
                                 } else {
                                     AttachmentLoadOp::Load
                                 },
-                                store: AttachmentStoreOp::Store,
+                                store: AttachmentStoreOp::DontCare,
                             },
                         )
                         .never_merge()
-                        .side_effect(),
-                )?;
-                // AO generation and blur run while the full-resolution depth is
-                // still the most recent content of the depth attachment. Both
-                // sample depth, which the graph transitions from the attachment
-                // layout to shader-read and back for the forward pass.
-                let (ssao_pass, ssao_blur_pass) =
-                    if let (Some(raw), Some(ao)) = (ssao_raw_resource, ssao_resource) {
-                        let generation = graph.add_pass(
-                            PassDesc::new("forward.ssao", PassKind::Graphics)
-                                .read_with(depth_resource, ResourceAccess::SampledRead)
-                                .write_with(
-                                    raw,
-                                    ResourceAccess::ColorAttachmentWrite {
-                                        load: AttachmentLoadOp::Clear,
-                                        store: AttachmentStoreOp::Store,
+                        .side_effect();
+                    if let Some(shadow_map) = shadow_map_resource {
+                        pass = pass.read_with(shadow_map, ResourceAccess::SampledRead);
+                    }
+                    if let Some(cloud_shadow) = cloud_shadow_resource {
+                        pass = pass.read_with(cloud_shadow, ResourceAccess::SampledRead);
+                    }
+                    if let Some(ssao) = ssao_resource {
+                        pass = pass.read_with(ssao, ResourceAccess::SampledRead);
+                    }
+                    if let Some(atlas) = point_shadow_atlas_resource {
+                        pass = pass.read_with(atlas, ResourceAccess::SampledRead);
+                    }
+                    let forward_pass = graph.add_pass(pass)?;
+                    (forward_pass, None, None, None, None)
+                }
+                ForwardPath::DepthPrepass => {
+                    let depth_prepass_pass = graph.add_pass(
+                        PassDesc::new("forward.depth-prepass", PassKind::Graphics)
+                            .write_with(
+                                depth_resource,
+                                ResourceAccess::DepthStencilAttachmentWrite {
+                                    load: if config.depth_clear {
+                                        AttachmentLoadOp::Clear
+                                    } else {
+                                        AttachmentLoadOp::Load
                                     },
-                                )
-                                .never_merge()
-                                .side_effect(),
-                        )?;
-                        let blur = graph.add_pass(
-                            PassDesc::new("forward.ssao-blur", PassKind::Graphics)
-                                .read_with(raw, ResourceAccess::SampledRead)
-                                .read_with(depth_resource, ResourceAccess::SampledRead)
-                                .write_with(
-                                    ao,
-                                    ResourceAccess::ColorAttachmentWrite {
-                                        load: AttachmentLoadOp::Clear,
-                                        store: AttachmentStoreOp::Store,
-                                    },
-                                )
-                                .never_merge()
-                                .side_effect(),
-                        )?;
-                        (Some(generation), Some(blur))
+                                    store: AttachmentStoreOp::Store,
+                                },
+                            )
+                            .never_merge()
+                            .side_effect(),
+                    )?;
+                    let motion_vector_pass = if let Some(motion_vectors) = motion_vector_resource {
+                        Some(
+                            graph.add_pass(
+                                PassDesc::new("forward.motion-vectors", PassKind::Graphics)
+                                    .write_with(
+                                        motion_vectors,
+                                        ResourceAccess::ColorAttachmentWrite {
+                                            load: AttachmentLoadOp::Clear,
+                                            store: AttachmentStoreOp::Store,
+                                        },
+                                    )
+                                    .write_with(
+                                        depth_resource,
+                                        ResourceAccess::DepthStencilAttachmentWrite {
+                                            load: AttachmentLoadOp::Load,
+                                            store: AttachmentStoreOp::Store,
+                                        },
+                                    )
+                                    .never_merge()
+                                    .side_effect(),
+                            )?,
+                        )
                     } else {
-                        (None, None)
+                        None
                     };
-                let mut pass = PassDesc::new("forward.color", PassKind::Graphics)
-                    .write_with(
-                        color_target,
-                        ResourceAccess::ColorAttachmentWrite {
-                            load: color_load,
-                            store: color_store,
-                        },
+                    // AO generation and blur run while the full-resolution depth is
+                    // still the most recent content of the depth attachment. Both
+                    // sample depth, which the graph transitions from the attachment
+                    // layout to shader-read and back for the forward pass.
+                    let (ssao_pass, ssao_blur_pass) =
+                        if let (Some(raw), Some(ao)) = (ssao_raw_resource, ssao_resource) {
+                            let generation = graph.add_pass(
+                                PassDesc::new("forward.ssao", PassKind::Graphics)
+                                    .read_with(depth_resource, ResourceAccess::SampledRead)
+                                    .write_with(
+                                        raw,
+                                        ResourceAccess::ColorAttachmentWrite {
+                                            load: AttachmentLoadOp::Clear,
+                                            store: AttachmentStoreOp::Store,
+                                        },
+                                    )
+                                    .never_merge()
+                                    .side_effect(),
+                            )?;
+                            let blur = graph.add_pass(
+                                PassDesc::new("forward.ssao-blur", PassKind::Graphics)
+                                    .read_with(raw, ResourceAccess::SampledRead)
+                                    .read_with(depth_resource, ResourceAccess::SampledRead)
+                                    .write_with(
+                                        ao,
+                                        ResourceAccess::ColorAttachmentWrite {
+                                            load: AttachmentLoadOp::Clear,
+                                            store: AttachmentStoreOp::Store,
+                                        },
+                                    )
+                                    .never_merge()
+                                    .side_effect(),
+                            )?;
+                            (Some(generation), Some(blur))
+                        } else {
+                            (None, None)
+                        };
+                    let mut pass = PassDesc::new("forward.color", PassKind::Graphics)
+                        .write_with(
+                            color_target,
+                            ResourceAccess::ColorAttachmentWrite {
+                                load: color_load,
+                                store: color_store,
+                            },
+                        )
+                        .write_with(
+                            depth_resource,
+                            ResourceAccess::DepthStencilAttachmentWrite {
+                                load: AttachmentLoadOp::Load,
+                                store: AttachmentStoreOp::DontCare,
+                            },
+                        )
+                        .never_merge()
+                        .side_effect();
+                    if let Some(shadow_map) = shadow_map_resource {
+                        pass = pass.read_with(shadow_map, ResourceAccess::SampledRead);
+                    }
+                    if let Some(cloud_shadow) = cloud_shadow_resource {
+                        pass = pass.read_with(cloud_shadow, ResourceAccess::SampledRead);
+                    }
+                    if let Some(ssao) = ssao_resource {
+                        pass = pass.read_with(ssao, ResourceAccess::SampledRead);
+                    }
+                    if let Some(atlas) = point_shadow_atlas_resource {
+                        pass = pass.read_with(atlas, ResourceAccess::SampledRead);
+                    }
+                    let forward_pass = graph.add_pass(pass)?;
+                    (
+                        forward_pass,
+                        Some(depth_prepass_pass),
+                        ssao_pass,
+                        ssao_blur_pass,
+                        motion_vector_pass,
                     )
-                    .write_with(
-                        depth_resource,
-                        ResourceAccess::DepthStencilAttachmentWrite {
-                            load: AttachmentLoadOp::Load,
-                            store: AttachmentStoreOp::DontCare,
-                        },
-                    )
-                    .never_merge()
-                    .side_effect();
-                if let Some(shadow_map) = shadow_map_resource {
-                    pass = pass.read_with(shadow_map, ResourceAccess::SampledRead);
                 }
-                if let Some(cloud_shadow) = cloud_shadow_resource {
-                    pass = pass.read_with(cloud_shadow, ResourceAccess::SampledRead);
-                }
-                if let Some(ssao) = ssao_resource {
-                    pass = pass.read_with(ssao, ResourceAccess::SampledRead);
-                }
-                if let Some(atlas) = point_shadow_atlas_resource {
-                    pass = pass.read_with(atlas, ResourceAccess::SampledRead);
-                }
-                let forward_pass = graph.add_pass(pass)?;
-                (
-                    forward_pass,
-                    Some(depth_prepass_pass),
-                    ssao_pass,
-                    ssao_blur_pass,
+            };
+        let post_color_source = taa_output_resource.or(hdr_scene_color_resource);
+        let taa_pass =
+            if let (Some(history), Some(output), Some(motion_vectors), Some(scene_color)) = (
+                taa_history_resource,
+                taa_output_resource,
+                motion_vector_resource,
+                hdr_scene_color_resource,
+            ) {
+                Some(
+                    graph.add_pass(
+                        PassDesc::new("forward.taa", PassKind::Graphics)
+                            .read_with(scene_color, ResourceAccess::SampledRead)
+                            .read_with(motion_vectors, ResourceAccess::SampledRead)
+                            .read_with(history, ResourceAccess::SampledRead)
+                            .write_with(
+                                output,
+                                ResourceAccess::ColorAttachmentWrite {
+                                    load: AttachmentLoadOp::Clear,
+                                    store: AttachmentStoreOp::Store,
+                                },
+                            )
+                            .never_merge()
+                            .side_effect(),
+                    )?,
                 )
-            }
-        };
+            } else {
+                None
+            };
         let (bloom_prefilter_pass, bloom_down_passes, bloom_up_passes, bloom_composite_pass) =
             if let (
                 Some(mip0),
@@ -895,7 +1043,7 @@ impl ForwardPipeline {
                 bloom_up_resources[0],
                 bloom_up_resources[1],
                 bloom_composite_resource,
-                hdr_scene_color_resource,
+                post_color_source,
             ) {
                 let prefilter = graph.add_pass(
                     PassDesc::new("forward.bloom-prefilter", PassKind::Graphics)
@@ -987,12 +1135,12 @@ impl ForwardPipeline {
             } else {
                 (None, [None, None], [None, None], None)
             };
-        let tonemap_pass = if let Some(hdr_scene_color) = hdr_scene_color_resource {
+        let tonemap_pass = if let Some(scene_source) = post_color_source {
             Some(
                 graph.add_pass(
                     PassDesc::new("forward.tonemap", PassKind::Graphics)
                         .read_with(
-                            bloom_composite_resource.unwrap_or(hdr_scene_color),
+                            bloom_composite_resource.unwrap_or(scene_source),
                             ResourceAccess::SampledRead,
                         )
                         .write_with(
@@ -1061,6 +1209,11 @@ impl ForwardPipeline {
             depth_resource,
             forward_pass,
             depth_prepass_pass,
+            motion_vector_pass,
+            motion_vector_resource,
+            taa_pass,
+            taa_history_resource,
+            taa_output_resource,
             cluster_build_pass,
             visibility_cull_pass,
             shadow_pass,
@@ -1098,6 +1251,11 @@ impl ForwardPipeline {
         depth_resource: ResourceId,
         forward_pass: PassId,
         depth_prepass_pass: Option<PassId>,
+        motion_vector_pass: Option<PassId>,
+        motion_vector_resource: Option<ResourceId>,
+        taa_pass: Option<PassId>,
+        taa_history_resource: Option<ResourceId>,
+        taa_output_resource: Option<ResourceId>,
         cluster_build_pass: Option<PassId>,
         visibility_cull_pass: Option<PassId>,
         shadow_pass: Option<PassId>,
@@ -1137,6 +1295,11 @@ impl ForwardPipeline {
             depth_resource,
             forward_pass,
             depth_prepass_pass,
+            motion_vector_pass,
+            motion_vector_resource,
+            taa_pass,
+            taa_history_resource,
+            taa_output_resource,
             cluster_build_pass,
             visibility_cull_pass,
             shadow_pass,
@@ -1202,6 +1365,42 @@ impl ForwardPipeline {
     /// Optional depth-only prepass pass.
     pub fn depth_prepass_pass(&self) -> Option<PassId> {
         self.depth_prepass_pass
+    }
+
+    /// Optional motion-vector prepass pass on the TAA path.
+    pub fn motion_vector_pass(&self) -> Option<PassId> {
+        self.motion_vector_pass
+    }
+
+    /// Transient `Rg16Float` motion-vector target written by the prepass.
+    pub fn motion_vector_resource(&self) -> Option<ResourceId> {
+        self.motion_vector_resource
+    }
+
+    /// Optional temporal AA pass after forward color and before bloom/tonemap.
+    pub fn taa_pass(&self) -> Option<PassId> {
+        self.taa_pass
+    }
+
+    /// External persistent TAA history texture sampled by the TAA pass.
+    pub fn taa_history_resource(&self) -> Option<ResourceId> {
+        self.taa_history_resource
+    }
+
+    /// External persistent TAA result texture consumed by bloom/tonemap; the
+    /// host swaps it with the history binding each frame.
+    pub fn taa_output_resource(&self) -> Option<ResourceId> {
+        self.taa_output_resource
+    }
+
+    /// Whether the built topology actually contains the TAA passes.
+    pub fn taa_enabled(&self) -> bool {
+        self.taa_pass.is_some()
+    }
+
+    /// Effective cascade shadow-map settings after build-time normalization.
+    pub fn csm_settings(&self) -> CsmSettings {
+        self.config.csm
     }
 
     /// Optional compute pass that builds per-cluster light lists.

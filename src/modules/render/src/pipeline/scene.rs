@@ -23,14 +23,14 @@ use resonate_rhi::{
 use thiserror::Error;
 
 use crate::execution::{ComputeRecordContext, PassRecorder, RenderPassRecordContext};
-use crate::extract::{MESH_INSTANCE_CAST_SHADOW, RenderFramePacket};
+use crate::extract::RenderFramePacket;
 use crate::graph::{PassId, ResourceId, ViewportExtent};
 use crate::material::{
     GpuMaterial, MaterialError, MaterialGpuError, MaterialInstance, MaterialShaderPair,
     PackedMaterialParameters, create_material_graphics_pipeline_with_depth_compare,
     validate_material_contract,
 };
-use crate::mesh::{RawMesh, RawVertex};
+use crate::mesh::{MeshSlab, MeshSlabError, RawMesh, RawVertex};
 use crate::pipeline_cache::RenderPipelineCache;
 use crate::shader::{
     BindingKindArtifact, CookedShader, ParameterBlockArtifact, ShaderArtifactError,
@@ -38,21 +38,21 @@ use crate::shader::{
 };
 use crate::texture::GpuTextureCache;
 
+use super::batching::{MeshDrawInfo, SceneDrawPlan, build_scene_draw_plan};
 use super::lighting::{
-    ClusterGrid, FORWARD_CLUSTER_BUILD_PUSH_BYTES, FORWARD_INDIRECT_COMMAND_BYTES,
-    FORWARD_MAX_POINT_LIGHTS, FORWARD_MAX_SCENE_INSTANCES, FORWARD_POINT_SHADOW_DATA_BYTES,
-    FORWARD_POINT_SHADOW_ENTRY_BYTES, FORWARD_SHADOW_ATLAS_WIDTH, FORWARD_SHADOW_MAP_SIZE,
-    FORWARD_SHADOW_PUSH_BYTES, FORWARD_VISIBILITY_CULL_PUSH_BYTES, ScenePassResources,
-    build_shadow_cascades, encode_cluster_build_push, encode_shadow_push,
-    encode_visibility_cull_push,
+    ClusterGrid, CsmSettings, FORWARD_CLUSTER_BUILD_PUSH_BYTES, FORWARD_INDIRECT_COMMAND_BYTES,
+    FORWARD_MAX_POINT_LIGHTS, FORWARD_POINT_SHADOW_DATA_BYTES, FORWARD_POINT_SHADOW_ENTRY_BYTES,
+    FORWARD_SHADOW_PUSH_BYTES, FORWARD_VISIBILITY_CULL_PUSH_BYTES, RenderCapacityStats,
+    ScenePassResources, encode_cluster_build_push, encode_shadow_push, encode_visibility_cull_push,
 };
 use super::scene_bindings::{
     ClusterBuildBindings, FrameViewLayout, SCENE_FRAME_VIEW_BLOCK, SceneBindingError,
     SceneBindingLayout, SceneBindingNames, VisibilityCullBindings, resolve_scene_material_binding,
 };
 
-/// Byte size of the forward scene push constant block: one scene-instance
-/// index into the Group 2 instance storage buffer.
+/// Byte size of the legacy forward scene push constant block. Instance
+/// indexing moved to `SV_StartInstanceLocation`, so the constant is retained
+/// only for API compatibility.
 pub const FORWARD_SCENE_PUSH_BYTES: u32 = 4;
 /// Number of frame-view uniform slots cycled across recorded frames.
 pub const FORWARD_SCENE_FRAME_VIEW_SLOTS: usize = 3;
@@ -90,6 +90,135 @@ pub const BLOOM_SOURCE_TEXTURE_BINDING: &str = "bloomSource";
 pub const BLOOM_SOURCE_SAMPLER_BINDING: &str = "bloomSampler";
 pub const BLOOM_DETAIL_TEXTURE_BINDING: &str = "bloomDetail";
 pub const BLOOM_DETAIL_SAMPLER_BINDING: &str = "bloomDetailSampler";
+/// Reflected binding names used by the temporal AA pass.
+pub const TAA_SCENE_TEXTURE_BINDING: &str = "taaColor";
+pub const TAA_SCENE_SAMPLER_BINDING: &str = "taaColorSampler";
+pub const TAA_MOTION_TEXTURE_BINDING: &str = "taaMotion";
+pub const TAA_MOTION_SAMPLER_BINDING: &str = "taaMotionSampler";
+pub const TAA_HISTORY_TEXTURE_BINDING: &str = "taaHistory";
+pub const TAA_HISTORY_SAMPLER_BINDING: &str = "taaHistorySampler";
+/// Byte size of the TAA push constant block: texel size plus blend parameters.
+pub const TAA_PUSH_BYTES: u32 = 32;
+/// Reflected uniform block name used by the motion-vector prepass.
+pub const MOTION_VECTOR_PARAMS_BLOCK: &str = "motionParams";
+const TAA_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
+const MOTION_VECTOR_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
+
+/// Tunable temporal-AA blend settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TaaSettings {
+    /// Current-frame weight for static pixels; lower values accumulate longer.
+    pub blend_min: f32,
+    /// Current-frame weight for moving pixels; higher values reject ghosts.
+    pub blend_max: f32,
+    /// Standard-deviation multiplier of the 3x3 YCoCg neighborhood clamp.
+    pub clamp_gamma: f32,
+}
+
+impl Default for TaaSettings {
+    fn default() -> Self {
+        Self {
+            blend_min: 0.015,
+            blend_max: 0.1,
+            clamp_gamma: 1.0,
+        }
+    }
+}
+
+impl TaaSettings {
+    /// Clamp the tunables to stable ranges.
+    pub fn normalized(mut self) -> Self {
+        let clamp = |value: f32, fallback: f32, min: f32, max: f32| {
+            if value.is_finite() {
+                value.clamp(min, max)
+            } else {
+                fallback
+            }
+        };
+        self.blend_min = clamp(self.blend_min, 0.015, 0.001, 0.25);
+        self.blend_max = clamp(self.blend_max, 0.1, self.blend_min, 0.5);
+        self.clamp_gamma = clamp(self.clamp_gamma, 1.0, 0.1, 4.0);
+        self
+    }
+}
+
+/// Per-frame and cumulative draw-submission counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SubmissionStats {
+    /// Camera-visible scene draw calls (forward color plus depth prepass).
+    pub scene_draw_calls: u32,
+    /// Forward color material batches submitted.
+    pub scene_batches: u32,
+    /// Forward color draw calls.
+    pub forward_draw_calls: u32,
+    /// Depth-prepass draw calls.
+    pub depth_prepass_draw_calls: u32,
+    /// Directional shadow draw calls.
+    pub shadow_draw_calls: u32,
+    /// Directional shadow batches submitted.
+    pub shadow_batches: u32,
+    /// Point-light shadow face draw calls.
+    pub point_shadow_draw_calls: u32,
+    /// Point-light shadow face batches submitted.
+    pub point_shadow_batches: u32,
+    /// Motion-vector prepass draw calls.
+    pub motion_vector_draw_calls: u32,
+    /// Temporal AA full-screen draws.
+    pub taa_draw_calls: u32,
+    /// Material binding switches in the forward color pass.
+    pub material_binds: u32,
+    /// Scene instances uploaded for this frame.
+    pub instances_uploaded: usize,
+    /// Effective scene instance capacity.
+    pub scene_instance_capacity: usize,
+    /// Uploaded shadow casters.
+    pub shadow_casters: usize,
+    /// Casters kept by each cascade after per-cascade frustum culling.
+    pub cascade_casters: [u32; 4],
+    /// Casters rejected by each cascade after per-cascade frustum culling.
+    pub cascade_culled: [u32; 4],
+}
+
+impl SubmissionStats {
+    /// Add another frame's counters into this cumulative sum. Capacity fields
+    /// keep the latest value instead of accumulating.
+    pub fn accumulate(&mut self, other: &Self) {
+        self.scene_draw_calls = self.scene_draw_calls.saturating_add(other.scene_draw_calls);
+        self.scene_batches = self.scene_batches.saturating_add(other.scene_batches);
+        self.forward_draw_calls = self
+            .forward_draw_calls
+            .saturating_add(other.forward_draw_calls);
+        self.depth_prepass_draw_calls = self
+            .depth_prepass_draw_calls
+            .saturating_add(other.depth_prepass_draw_calls);
+        self.shadow_draw_calls = self
+            .shadow_draw_calls
+            .saturating_add(other.shadow_draw_calls);
+        self.shadow_batches = self.shadow_batches.saturating_add(other.shadow_batches);
+        self.point_shadow_draw_calls = self
+            .point_shadow_draw_calls
+            .saturating_add(other.point_shadow_draw_calls);
+        self.point_shadow_batches = self
+            .point_shadow_batches
+            .saturating_add(other.point_shadow_batches);
+        self.motion_vector_draw_calls = self
+            .motion_vector_draw_calls
+            .saturating_add(other.motion_vector_draw_calls);
+        self.taa_draw_calls = self.taa_draw_calls.saturating_add(other.taa_draw_calls);
+        self.material_binds = self.material_binds.saturating_add(other.material_binds);
+        self.instances_uploaded = self
+            .instances_uploaded
+            .saturating_add(other.instances_uploaded);
+        self.scene_instance_capacity = other.scene_instance_capacity;
+        self.shadow_casters = self.shadow_casters.saturating_add(other.shadow_casters);
+        for index in 0..4 {
+            self.cascade_casters[index] =
+                self.cascade_casters[index].saturating_add(other.cascade_casters[index]);
+            self.cascade_culled[index] =
+                self.cascade_culled[index].saturating_add(other.cascade_culled[index]);
+        }
+    }
+}
 
 /// Tunable parameters of the procedural sky pass.
 ///
@@ -441,35 +570,26 @@ pub enum SceneRendererError {
     Bloom(String),
     #[error("sky environment error: {0}")]
     Environment(String),
+    #[error("motion vector error: {0}")]
+    MotionVector(String),
+    #[error("taa error: {0}")]
+    Taa(String),
 }
 
-/// Uploaded GPU vertex and index buffers for one mesh asset.
+/// Shared slab buffers and element ranges for one uploaded mesh asset.
+///
+/// `vertex_buffer` and `index_buffer` are the slab buffers shared by every
+/// mesh; `vertex_offset`/`index_offset` locate this mesh inside them.
 #[derive(Debug, Clone, Copy)]
 pub struct GpuMesh {
     pub vertex_buffer: BufferHandle,
     pub index_buffer: BufferHandle,
+    /// First vertex in the shared vertex slab.
+    pub vertex_offset: u32,
     pub vertex_count: u32,
+    /// First u32 index in the shared index slab.
+    pub index_offset: u32,
     pub index_count: u32,
-}
-
-impl GpuMesh {
-    fn destroy(self, device: &Device) -> Result<(), RhiError> {
-        let mut first_error = None;
-        if let Err(error) = device.destroy_buffer(self.index_buffer)
-            && first_error.is_none()
-        {
-            first_error = Some(error);
-        }
-        if let Err(error) = device.destroy_buffer(self.vertex_buffer)
-            && first_error.is_none()
-        {
-            first_error = Some(error);
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
 }
 
 pub(super) struct FrameViewResources {
@@ -595,6 +715,7 @@ impl FrameViewResources {
         ];
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_next(
         &mut self,
         device: &Device,
@@ -603,12 +724,14 @@ impl FrameViewResources {
         viewport: ViewportExtent,
         tint: [f32; 4],
         exposure: f32,
+        jittered_view_proj: Option<resonate_math::Mat4>,
     ) -> Result<usize, RhiError> {
         let slot = self.cursor;
         self.cursor = (self.cursor + 1) % self.slots.len();
         let packed = PackedMaterialParameters {
-            data: self.layout.encode(
+            data: self.layout.encode_with_view_proj(
                 view,
+                jittered_view_proj.unwrap_or(view.view_proj),
                 grid,
                 viewport,
                 tint,
@@ -652,7 +775,6 @@ impl FrameViewResources {
 struct PreparedFrame {
     frame_view_slot: usize,
     pass_buffers_slot: usize,
-    indirect_draws: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -682,6 +804,214 @@ struct ShadowShaderState {
     module: ShaderModuleHandle,
     pipeline_layout: PipelineLayoutHandle,
     push_stages: ShaderStageFlags,
+}
+
+/// Motion-vector prepass shader state: a reflected uniform block plus the
+/// per-slot scene-instance storage binding.
+struct MotionVectorShaderState {
+    vertex_module: ShaderModuleHandle,
+    fragment_module: ShaderModuleHandle,
+    pipeline_layout: PipelineLayoutHandle,
+    params_block: ParameterBlockArtifact,
+    params_group: u32,
+    storage_group: u32,
+    uniform_buffers: [BufferHandle; MOTION_VECTOR_SLOTS],
+    binding_sets: [BindingSetHandle; MOTION_VECTOR_SLOTS],
+}
+
+impl MotionVectorShaderState {
+    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+        let mut first_error = None;
+        for set in self.binding_sets {
+            if let Err(error) = device.destroy_binding_set(set)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        for buffer in self.uniform_buffers {
+            if let Err(error) = device.destroy_buffer(buffer)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn field_offset(&self, name: &str) -> Option<u32> {
+        self.params_block.field(name).and_then(|field| field.offset)
+    }
+
+    fn write_params(
+        &self,
+        device: &Device,
+        slot_index: usize,
+        view: &crate::extract::RenderView,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RhiError> {
+        let mut bytes = vec![0u8; self.params_block.size_bytes as usize];
+        for (index, column) in view.view_proj.cols.iter().enumerate() {
+            let name = format!("currentViewProj{index}");
+            let offset = self.field_offset(&name).ok_or_else(|| {
+                RhiError::InvalidArgument(format!(
+                    "motion-vector parameter block is missing field '{name}'"
+                ))
+            })?;
+            write_vec4(
+                &mut bytes,
+                offset as usize,
+                [column.x, column.y, column.z, column.w],
+            );
+        }
+        for (index, column) in view.previous_view_proj.cols.iter().enumerate() {
+            let name = format!("previousViewProj{index}");
+            let offset = self.field_offset(&name).ok_or_else(|| {
+                RhiError::InvalidArgument(format!(
+                    "motion-vector parameter block is missing field '{name}'"
+                ))
+            })?;
+            write_vec4(
+                &mut bytes,
+                offset as usize,
+                [column.x, column.y, column.z, column.w],
+            );
+        }
+        let offset = self.field_offset("jitterParams").ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "motion-vector parameter block is missing field 'jitterParams'".to_string(),
+            )
+        })?;
+        let width = width.max(1) as f32;
+        let height = height.max(1) as f32;
+        let scale = |value: f32| if value.is_finite() { value } else { 0.0 };
+        write_vec4(
+            &mut bytes,
+            offset as usize,
+            [
+                scale(view.jitter_pixels[0]) * 2.0 / width,
+                scale(view.jitter_pixels[1]) * 2.0 / height,
+                scale(view.previous_jitter_pixels[0]) * 2.0 / width,
+                scale(view.previous_jitter_pixels[1]) * 2.0 / height,
+            ],
+        );
+        let buffer = self.uniform_buffers[slot_index];
+        let mut mapping = device.map_buffer(buffer, 0, bytes.len() as u64)?;
+        mapping.copy_from_slice(&bytes);
+        mapping.flush()
+    }
+
+    fn bind<'a>(&self, encoder: &RenderPassEncoder<'a>, slot_index: usize) -> Result<(), RhiError> {
+        let set = self.binding_sets[slot_index];
+        // Frame-view parameter blocks use group-1 dynamic offsets; the
+        // motion-vector set packs its uniform block at offset zero.
+        let dynamic_offsets = [0u32];
+        encoder.bind_binding_set(self.params_group, set, &dynamic_offsets)?;
+        if self.storage_group != self.params_group {
+            encoder.bind_binding_set(self.storage_group, set, &[])?;
+        }
+        Ok(())
+    }
+}
+
+/// Three-source fullscreen shader state used by temporal AA: current color,
+/// motion vectors, and history.
+struct TripleSourceBindingSlot {
+    set: BindingSetHandle,
+}
+
+struct TripleSourceShaderState {
+    vertex_module: ShaderModuleHandle,
+    fragment_module: ShaderModuleHandle,
+    pipeline_layout: PipelineLayoutHandle,
+    binding_layout: BindingLayoutHandle,
+    textures: [(u32, u32); 3],
+    samplers: [(u32, u32); 3],
+    sampler_handles: [SamplerHandle; 3],
+    push_stages: ShaderStageFlags,
+    push_bytes: u32,
+    slots: Vec<TripleSourceBindingSlot>,
+}
+
+impl TripleSourceShaderState {
+    fn release_sets(&mut self, device: &Device) -> Result<(), RhiError> {
+        for slot in self.slots.drain(..) {
+            device.destroy_binding_set(slot.set)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_sets(&mut self, device: &Device) -> Result<(), RhiError> {
+        if !self.slots.is_empty() {
+            return Ok(());
+        }
+        let mut created = Vec::with_capacity(TAA_SLOTS);
+        for _ in 0..TAA_SLOTS {
+            match device.create_binding_set(self.binding_layout) {
+                Ok(set) => created.push(TripleSourceBindingSlot { set }),
+                Err(error) => {
+                    for slot in created {
+                        let _ = device.destroy_binding_set(slot.set);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        self.slots = created;
+        Ok(())
+    }
+
+    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+        let mut first_error = None;
+        for slot in self.slots {
+            if let Err(error) = device.destroy_binding_set(slot.set)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        for sampler in self.sampler_handles {
+            if let Err(error) = device.destroy_sampler(sampler)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn write_source(
+        &self,
+        device: &Device,
+        source: usize,
+        view: TextureViewHandle,
+    ) -> Result<(), RhiError> {
+        let writes = [
+            BindingSetWrite::new(
+                self.textures[source].0,
+                self.textures[source].1,
+                0,
+                BindingResource::TextureView(view),
+            ),
+            BindingSetWrite::new(
+                self.samplers[source].0,
+                self.samplers[source].1,
+                0,
+                BindingResource::Sampler(self.sampler_handles[source]),
+            ),
+        ];
+        for slot in &self.slots {
+            device.update_binding_set(slot.set, &writes)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -1163,6 +1493,41 @@ fn create_sampled_source_view(
     })
 }
 
+/// Bind one TAA sampled source, recreating its view only when the graph
+/// texture handle changes.
+#[allow(clippy::too_many_arguments)]
+fn set_taa_source(
+    device: &Device,
+    shader: Option<&TripleSourceShaderState>,
+    source: usize,
+    resource: Option<ResourceId>,
+    resources: &crate::execution::RenderResources,
+    texture_slot: &mut Option<TextureHandle>,
+    view_slot: &mut Option<TextureViewHandle>,
+) -> Result<(), RhiError> {
+    let Some(resource) = resource else {
+        return Ok(());
+    };
+    let Some(texture) = resources.get(resource).and_then(|gpu| gpu.as_texture()) else {
+        return Ok(());
+    };
+    if *texture_slot == Some(texture) && view_slot.is_some() {
+        return Ok(());
+    }
+    let view = create_sampled_source_view(device, texture)?;
+    if let Some(shader) = shader
+        && let Err(error) = shader.write_source(device, source, view)
+    {
+        let _ = device.destroy_texture_view(view);
+        return Err(error);
+    }
+    *texture_slot = Some(texture);
+    if let Some(previous) = view_slot.replace(view) {
+        device.destroy_texture_view(previous)?;
+    }
+    Ok(())
+}
+
 /// Copy a `float4` into a little-endian push-constant buffer.
 fn write_vec4(bytes: &mut [u8], offset: usize, values: [f32; 4]) {
     for (index, value) in values.iter().enumerate() {
@@ -1278,7 +1643,7 @@ impl SkyShaderState {
     ) -> Result<usize, RhiError> {
         let slot = self
             .frame_view
-            .prepare_next(device, view, grid, viewport, tint, exposure)?;
+            .prepare_next(device, view, grid, viewport, tint, exposure, None)?;
         debug_assert!(slot < self.params_slots.len());
         let data = encode_sky_parameters(&self.params_block, params, &view.view_proj)
             .map_err(|error| RhiError::InvalidArgument(error.to_string()))?;
@@ -1328,9 +1693,33 @@ pub struct ForwardSceneRenderer {
     materials: BTreeMap<u64, SceneMaterial>,
     frame_view: FrameViewResources,
     pass_buffers: ScenePassResources,
+    slab: MeshSlab,
+    draw_plan: Option<SceneDrawPlan>,
+    csm_settings: CsmSettings,
+    frame_stats: SubmissionStats,
+    cumulative_submission_stats: SubmissionStats,
     textures: GpuTextureCache,
     forward_pass: PassId,
     depth_prepass_pass: Option<PassId>,
+    motion_shader: Option<MotionVectorShaderState>,
+    motion_pass: Option<PassId>,
+    motion_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    taa_shader: Option<TripleSourceShaderState>,
+    taa_pass: Option<PassId>,
+    taa_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    taa_scene_resource: Option<ResourceId>,
+    taa_motion_resource: Option<ResourceId>,
+    taa_history_resource: Option<ResourceId>,
+    taa_scene_texture: Option<TextureHandle>,
+    taa_motion_texture: Option<TextureHandle>,
+    taa_history_texture: Option<TextureHandle>,
+    taa_scene_view: Option<TextureViewHandle>,
+    taa_motion_view: Option<TextureViewHandle>,
+    taa_history_view: Option<TextureViewHandle>,
+    taa_settings: TaaSettings,
+    history_reset_requested: bool,
+    last_taa_extent: Option<ViewportExtent>,
+    last_taa_frame: Option<u64>,
     cluster_compute: Option<ClusterComputePipeline>,
     cluster_build_pass: Option<PassId>,
     visibility_cull: Option<VisibilityCullPipeline>,
@@ -1389,7 +1778,6 @@ pub struct ForwardSceneRenderer {
     sky_parameters: SkyParameters,
     scene_viewport: Option<ViewportExtent>,
     scene_exposure: f32,
-    push_stages: ShaderStageFlags,
     pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
     depth_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
     shadow_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
@@ -1398,7 +1786,6 @@ pub struct ForwardSceneRenderer {
     prepared_compute: Option<PreparedComputeFrame>,
     frame_slot: Option<usize>,
     cull_dispatched: bool,
-    scratch_index_counts: Vec<u32>,
     meshes: BTreeMap<u64, GpuMesh>,
     packet: Option<RenderFramePacket>,
     tint: [f32; 4],
@@ -1471,16 +1858,6 @@ impl ForwardSceneRenderer {
         let material_block = block.clone();
         let scene_bindings =
             cleanup_on_error!(SceneBindingLayout::resolve(&shaders.layout, binding_names));
-        let push_stages = shaders
-            .layout
-            .push_constant_stages(0, FORWARD_SCENE_PUSH_BYTES);
-        if push_stages.is_empty() {
-            let _ = textures.destroy(device);
-            let _ = pipeline_cache.destroy(device);
-            return Err(SceneRendererError::Scene(format!(
-                "scene shader layout has no push constant range covering the {FORWARD_SCENE_PUSH_BYTES}-byte instance index"
-            )));
-        }
         let packed = cleanup_on_error!(material.pack(block));
         let binding_layout = cleanup_on_error!(
             pipeline_cache.binding_layout(device, shaders.layout.to_rhi_binding_layout())
@@ -1519,6 +1896,20 @@ impl ForwardSceneRenderer {
                     return Err(error);
                 }
             };
+        let slab = match MeshSlab::new(device) {
+            Ok(slab) => slab,
+            Err(error) => {
+                let _ = gpu_material.destroy(device);
+                let _ = frame_view.destroy(device);
+                let _ = pass_buffers.destroy(device);
+                let _ = textures.destroy(device);
+                let _ = pipeline_cache.destroy(device);
+                return match error {
+                    MeshSlabError::Rhi(error) => Err(error.into()),
+                    other => Err(SceneRendererError::Scene(other.to_string())),
+                };
+            }
+        };
         Ok(Self {
             pipeline_cache,
             shaders,
@@ -1531,9 +1922,33 @@ impl ForwardSceneRenderer {
             materials: BTreeMap::new(),
             frame_view,
             pass_buffers,
+            slab,
+            draw_plan: None,
+            csm_settings: CsmSettings::default(),
+            frame_stats: SubmissionStats::default(),
+            cumulative_submission_stats: SubmissionStats::default(),
             textures,
             forward_pass,
             depth_prepass_pass: None,
+            motion_shader: None,
+            motion_pass: None,
+            motion_pipeline: None,
+            taa_shader: None,
+            taa_pass: None,
+            taa_pipeline: None,
+            taa_scene_resource: None,
+            taa_motion_resource: None,
+            taa_history_resource: None,
+            taa_scene_texture: None,
+            taa_motion_texture: None,
+            taa_history_texture: None,
+            taa_scene_view: None,
+            taa_motion_view: None,
+            taa_history_view: None,
+            taa_settings: TaaSettings::default(),
+            history_reset_requested: false,
+            last_taa_extent: None,
+            last_taa_frame: None,
             cluster_compute: None,
             cluster_build_pass: None,
             visibility_cull: None,
@@ -1592,7 +2007,6 @@ impl ForwardSceneRenderer {
             sky_parameters: SkyParameters::default(),
             scene_viewport: None,
             scene_exposure: 1.0,
-            push_stages,
             pipeline: None,
             depth_pipeline: None,
             shadow_pipeline: None,
@@ -1601,11 +2015,116 @@ impl ForwardSceneRenderer {
             prepared_compute: None,
             frame_slot: None,
             cull_dispatched: false,
-            scratch_index_counts: Vec::with_capacity(FORWARD_MAX_SCENE_INSTANCES),
             meshes: BTreeMap::new(),
             packet: None,
             tint: [0.0; 4],
         })
+    }
+
+    /// Capacity/truncation diagnostics from the most recently prepared view.
+    pub fn capacity_stats(&self) -> RenderCapacityStats {
+        self.pass_buffers.capacity_stats()
+    }
+
+    /// Counters from the most recently recorded frame.
+    pub fn submission_stats(&self) -> SubmissionStats {
+        self.frame_stats
+    }
+
+    /// Counters accumulated over completed frames plus the current frame.
+    pub fn cumulative_submission_stats(&self) -> SubmissionStats {
+        let mut total = self.cumulative_submission_stats;
+        total.accumulate(&self.frame_stats);
+        total
+    }
+
+    /// Configure the per-view scene instance capacity. Must be called before
+    /// frames are recorded or after in-flight work has drained.
+    pub fn set_scene_instance_capacity(
+        &mut self,
+        device: &Device,
+        capacity: usize,
+    ) -> Result<(), RhiError> {
+        self.pass_buffers
+            .set_scene_instance_capacity(device, capacity)?;
+        self.prepared_frame = None;
+        self.prepared_pass_slot = None;
+        self.prepared_compute = None;
+        self.rebuild_draw_plan();
+        Ok(())
+    }
+
+    /// Configure directional cascade settings. Must be called before frames
+    /// are recorded or after in-flight work has drained.
+    pub fn set_csm_settings(
+        &mut self,
+        device: &Device,
+        settings: CsmSettings,
+    ) -> Result<(), RhiError> {
+        self.pass_buffers.set_csm_settings(device, settings)?;
+        self.csm_settings = self.pass_buffers.csm_settings();
+        self.prepared_frame = None;
+        self.prepared_pass_slot = None;
+        self.prepared_compute = None;
+        self.rebuild_draw_plan();
+        Ok(())
+    }
+
+    /// Active cascade shadow-map settings.
+    pub fn csm_settings(&self) -> CsmSettings {
+        self.csm_settings
+    }
+
+    /// Request one history reset on the next recorded TAA pass. Hosts call
+    /// this after resolution, quality, or camera-cut changes.
+    pub fn request_history_reset(&mut self) {
+        self.history_reset_requested = true;
+    }
+
+    /// Configure temporal-AA blend settings.
+    pub fn set_taa_settings(&mut self, settings: TaaSettings) {
+        self.taa_settings = settings.normalized();
+    }
+
+    /// Current temporal-AA blend settings.
+    pub fn taa_settings(&self) -> TaaSettings {
+        self.taa_settings
+    }
+
+    fn rebuild_draw_plan(&mut self) {
+        self.draw_plan = self.build_draw_plan();
+        if let Some(plan) = &self.draw_plan {
+            self.frame_stats.instances_uploaded = plan.instances_uploaded;
+            self.frame_stats.scene_instance_capacity = self.pass_buffers.scene_instance_capacity();
+            self.frame_stats.shadow_casters = plan.shadow_caster_count;
+        }
+    }
+
+    fn build_draw_plan(&self) -> Option<SceneDrawPlan> {
+        let view = self.packet.as_ref()?.primary_view()?;
+        let capacity = self.pass_buffers.scene_instance_capacity();
+        let gpu_cull = self.visibility_cull.is_some() && self.visibility_cull_pass.is_some();
+        let shadow_enabled = self.shadow_pass.is_some() && self.shadow_shader.is_some();
+        let point_shadows_enabled =
+            self.point_shadow_pass.is_some() && self.point_shadow_settings.normalized().enabled;
+        let materials = &self.materials;
+        let meshes = &self.meshes;
+        Some(build_scene_draw_plan(
+            view,
+            capacity,
+            gpu_cull,
+            shadow_enabled,
+            point_shadows_enabled,
+            self.csm_settings,
+            |id| materials.contains_key(&id),
+            |id| {
+                meshes.get(&id).map(|mesh| MeshDrawInfo {
+                    index_count: mesh.index_count,
+                    index_offset: mesh.index_offset,
+                    vertex_offset: mesh.vertex_offset,
+                })
+            },
+        ))
     }
 
     /// Register a material variant that shares the renderer's shader pair and
@@ -1644,6 +2163,7 @@ impl ForwardSceneRenderer {
         {
             previous.gpu_material.destroy(device)?;
         }
+        self.rebuild_draw_plan();
         Ok(())
     }
 
@@ -1651,6 +2171,7 @@ impl ForwardSceneRenderer {
     pub fn remove_material(&mut self, device: &Device, asset_id: u64) -> Result<bool, RhiError> {
         if let Some(material) = self.materials.remove(&asset_id) {
             material.gpu_material.destroy(device)?;
+            self.rebuild_draw_plan();
             Ok(true)
         } else {
             Ok(false)
@@ -1757,6 +2278,7 @@ impl ForwardSceneRenderer {
         self.pass_buffers
             .ensure_cull_binding_sets(device, compute_binding_layout, &bindings)?;
         self.visibility_cull = Some(VisibilityCullPipeline { pipeline });
+        self.rebuild_draw_plan();
         Ok(())
     }
 
@@ -1764,6 +2286,7 @@ impl ForwardSceneRenderer {
     /// writes indirect draw arguments.
     pub fn set_visibility_cull_pass(&mut self, pass: Option<PassId>) {
         self.visibility_cull_pass = pass;
+        self.rebuild_draw_plan();
     }
 
     /// Install the vertex shader used by the optional directional shadow map
@@ -1830,12 +2353,415 @@ impl ForwardSceneRenderer {
             push_stages,
         });
         self.shadow_pipeline = None;
+        self.rebuild_draw_plan();
         Ok(())
     }
 
     /// Configure the optional directional shadow depth pass.
     pub fn set_shadow_pass(&mut self, pass: Option<PassId>) {
         self.shadow_pass = pass;
+        self.rebuild_draw_plan();
+    }
+
+    /// Configure the motion-vector prepass shader pair used by temporal AA.
+    pub fn set_motion_vector_shader(
+        &mut self,
+        device: &Device,
+        vertex: CookedShader,
+        fragment: CookedShader,
+    ) -> Result<(), SceneRendererError> {
+        let error = SceneRendererError::MotionVector;
+        if vertex.stage != ShaderStageKind::Vertex || fragment.stage != ShaderStageKind::Fragment {
+            return Err(error(
+                "motion-vector shader pair must contain vertex and fragment stages".to_string(),
+            ));
+        }
+        let merged = ShaderLayoutArtifact::merge(&[&vertex.layout, &fragment.layout])?;
+        let params_block = merged
+            .parameter_blocks
+            .iter()
+            .find(|block| block.name == MOTION_VECTOR_PARAMS_BLOCK)
+            .cloned()
+            .ok_or_else(|| {
+                error(format!(
+                    "motion-vector shader is missing the '{MOTION_VECTOR_PARAMS_BLOCK}' block"
+                ))
+            })?;
+        let uniform = merged
+            .parameter_block_uniform_binding(&params_block)
+            .ok_or_else(|| {
+                error(format!(
+                    "motion-vector parameter block '{MOTION_VECTOR_PARAMS_BLOCK}' has no uniform binding"
+                ))
+            })?;
+        for name in [
+            "currentViewProj0",
+            "currentViewProj1",
+            "currentViewProj2",
+            "currentViewProj3",
+            "previousViewProj0",
+            "previousViewProj1",
+            "previousViewProj2",
+            "previousViewProj3",
+            "jitterParams",
+        ] {
+            let field = params_block.field(name).ok_or_else(|| {
+                error(format!(
+                    "motion-vector parameter block is missing field '{name}'"
+                ))
+            })?;
+            if field.slang_type != "float4" || field.offset.is_none() {
+                return Err(error(format!(
+                    "motion-vector parameter field '{name}' must be a reflected float4"
+                )));
+            }
+        }
+        let storage = merged
+            .bindings
+            .iter()
+            .find(|binding| binding.name == self.binding_names.scene_instances)
+            .ok_or_else(|| {
+                error(format!(
+                    "motion-vector shader is missing storage binding '{}'",
+                    self.binding_names.scene_instances
+                ))
+            })?;
+        let scene_binding = self.scene_bindings.scene_instances;
+        if storage.kind != BindingKindArtifact::StorageBuffer
+            || storage.group != scene_binding.group
+            || storage.binding != scene_binding.binding
+            || storage.count != 1
+            || storage.dynamic_offset
+        {
+            return Err(error(format!(
+                "motion-vector binding '{}' must match the sceneInstances slot ({}, {})",
+                storage.name, scene_binding.group, scene_binding.binding
+            )));
+        }
+        if merged.bindings.len() != 2 {
+            return Err(error(format!(
+                "motion-vector shader must declare exactly two bindings, found {}",
+                merged.bindings.len()
+            )));
+        }
+        let binding_layout = self
+            .pipeline_cache
+            .binding_layout(device, merged.to_rhi_binding_layout())?;
+        let pipeline_layout = self
+            .pipeline_cache
+            .pipeline_layout(device, merged.to_rhi_pipeline_layout(binding_layout))?;
+        let vertex_module = self
+            .pipeline_cache
+            .shader_module(device, vertex.to_rhi_shader_module_desc()?)?;
+        let fragment_module = self
+            .pipeline_cache
+            .shader_module(device, fragment.to_rhi_shader_module_desc()?)?;
+        let mut uniform_buffers = Vec::with_capacity(MOTION_VECTOR_SLOTS);
+        let mut binding_sets = Vec::with_capacity(MOTION_VECTOR_SLOTS);
+        let created = (|| -> Result<(), RhiError> {
+            for _ in 0..MOTION_VECTOR_SLOTS {
+                let buffer = device.create_buffer(BufferDesc {
+                    size: params_block.size_bytes as u64,
+                    usage: BufferUsage::UNIFORM,
+                    memory: MemoryKind::Upload,
+                    initial_state: BufferState::new(PipelineStage::NONE, AccessFlags::NONE),
+                })?;
+                uniform_buffers.push(buffer);
+            }
+            for (slot_index, &uniform_buffer) in uniform_buffers.iter().enumerate() {
+                let set = device.create_binding_set(binding_layout)?;
+                let writes = [
+                    BindingSetWrite::new(
+                        uniform.group,
+                        uniform.binding,
+                        0,
+                        BindingResource::Buffer {
+                            buffer: uniform_buffer,
+                            offset: 0,
+                            size: params_block.size_bytes as u64,
+                        },
+                    ),
+                    BindingSetWrite::new(
+                        scene_binding.group,
+                        scene_binding.binding,
+                        0,
+                        BindingResource::Buffer {
+                            buffer: self.pass_buffers.instance_buffer(slot_index),
+                            offset: 0,
+                            size: self.pass_buffers.scene_instance_capacity() as u64
+                                * super::lighting::FORWARD_SCENE_INSTANCE_BYTES as u64,
+                        },
+                    ),
+                ];
+                if let Err(cause) = device.update_binding_set(set, &writes) {
+                    let _ = device.destroy_binding_set(set);
+                    return Err(cause);
+                }
+                binding_sets.push(set);
+            }
+            Ok(())
+        })();
+        if let Err(cause) = created {
+            for set in binding_sets {
+                let _ = device.destroy_binding_set(set);
+            }
+            for buffer in uniform_buffers {
+                let _ = device.destroy_buffer(buffer);
+            }
+            return Err(cause.into());
+        }
+        let uniform_buffers: [BufferHandle; MOTION_VECTOR_SLOTS] = uniform_buffers
+            .try_into()
+            .expect("created MOTION_VECTOR_SLOTS uniform buffers");
+        let binding_sets: [BindingSetHandle; MOTION_VECTOR_SLOTS] = binding_sets
+            .try_into()
+            .expect("created MOTION_VECTOR_SLOTS binding sets");
+        if let Some(previous) = self.motion_shader.replace(MotionVectorShaderState {
+            vertex_module,
+            fragment_module,
+            pipeline_layout,
+            params_block,
+            params_group: uniform.group,
+            storage_group: scene_binding.group,
+            uniform_buffers,
+            binding_sets,
+        }) {
+            previous.destroy(device)?;
+        }
+        self.motion_pipeline = None;
+        Ok(())
+    }
+
+    /// Configure the optional motion-vector prepass pass.
+    pub fn set_motion_vector_pass(&mut self, pass: Option<PassId>) {
+        if self.motion_pass != pass {
+            self.reset_temporal_history();
+        }
+        self.motion_pass = pass;
+    }
+
+    /// Configure the fullscreen temporal AA shader pair.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_taa_shader(
+        &mut self,
+        device: &Device,
+        vertex: CookedShader,
+        fragment: CookedShader,
+    ) -> Result<(), SceneRendererError> {
+        let error = SceneRendererError::Taa;
+        if vertex.stage != ShaderStageKind::Vertex || fragment.stage != ShaderStageKind::Fragment {
+            return Err(error(
+                "TAA shader pair must contain vertex and fragment stages".to_string(),
+            ));
+        }
+        let merged = ShaderLayoutArtifact::merge(&[&vertex.layout, &fragment.layout])?;
+        let stages = merged.push_constant_stages(0, TAA_PUSH_BYTES);
+        if stages.is_empty() {
+            return Err(error(format!(
+                "TAA shader push constants must cover {TAA_PUSH_BYTES} bytes"
+            )));
+        }
+        let push_bytes = merged
+            .push_constants
+            .iter()
+            .filter(|range| range.offset == 0)
+            .map(|range| range.size)
+            .max()
+            .unwrap_or(TAA_PUSH_BYTES)
+            .max(TAA_PUSH_BYTES);
+        if merged.bindings.len() != 6 {
+            return Err(error(format!(
+                "TAA shader must declare exactly six bindings, found {}",
+                merged.bindings.len()
+            )));
+        }
+        let sources = [
+            (TAA_SCENE_TEXTURE_BINDING, TAA_SCENE_SAMPLER_BINDING),
+            (TAA_MOTION_TEXTURE_BINDING, TAA_MOTION_SAMPLER_BINDING),
+            (TAA_HISTORY_TEXTURE_BINDING, TAA_HISTORY_SAMPLER_BINDING),
+        ];
+        let mut textures = [(0u32, 0u32); 3];
+        let mut samplers = [(0u32, 0u32); 3];
+        for (index, (texture_name, sampler_name)) in sources.iter().enumerate() {
+            let texture = merged
+                .bindings
+                .iter()
+                .find(|binding| binding.name == *texture_name)
+                .ok_or_else(|| {
+                    error(format!(
+                        "TAA shader is missing texture binding '{texture_name}'"
+                    ))
+                })?;
+            let sampler = merged
+                .bindings
+                .iter()
+                .find(|binding| binding.name == *sampler_name)
+                .ok_or_else(|| {
+                    error(format!(
+                        "TAA shader is missing sampler binding '{sampler_name}'"
+                    ))
+                })?;
+            if texture.kind != BindingKindArtifact::SampledTexture
+                || texture.count != 1
+                || texture.dynamic_offset
+            {
+                return Err(error(format!(
+                    "TAA texture binding '{}' must be a single sampled texture",
+                    texture.name
+                )));
+            }
+            if sampler.kind != BindingKindArtifact::Sampler
+                || sampler.count != 1
+                || sampler.dynamic_offset
+            {
+                return Err(error(format!(
+                    "TAA sampler binding '{}' must be a single sampler",
+                    sampler.name
+                )));
+            }
+            textures[index] = (texture.group, texture.binding);
+            samplers[index] = (sampler.group, sampler.binding);
+        }
+        let binding_layout = self
+            .pipeline_cache
+            .binding_layout(device, merged.to_rhi_binding_layout())?;
+        let pipeline_layout = self
+            .pipeline_cache
+            .pipeline_layout(device, merged.to_rhi_pipeline_layout(binding_layout))?;
+        let vertex_module = self
+            .pipeline_cache
+            .shader_module(device, vertex.to_rhi_shader_module_desc()?)?;
+        let fragment_module = self
+            .pipeline_cache
+            .shader_module(device, fragment.to_rhi_shader_module_desc()?)?;
+        let filters = [
+            resonate_rhi::FilterMode::Linear,
+            resonate_rhi::FilterMode::Nearest,
+            resonate_rhi::FilterMode::Linear,
+        ];
+        let mut sampler_handles = Vec::with_capacity(3);
+        let mut slots = Vec::with_capacity(TAA_SLOTS);
+        let created = (|| -> Result<(), RhiError> {
+            for filter in filters {
+                let sampler = device.create_sampler(SamplerDesc {
+                    mag_filter: filter,
+                    min_filter: filter,
+                    mipmap_filter: resonate_rhi::FilterMode::Nearest,
+                    address_u: resonate_rhi::AddressMode::ClampToEdge,
+                    address_v: resonate_rhi::AddressMode::ClampToEdge,
+                    address_w: resonate_rhi::AddressMode::ClampToEdge,
+                    ..SamplerDesc::default()
+                })?;
+                sampler_handles.push(sampler);
+            }
+            for _ in 0..TAA_SLOTS {
+                let set = device.create_binding_set(binding_layout)?;
+                slots.push(TripleSourceBindingSlot { set });
+            }
+            Ok(())
+        })();
+        if let Err(cause) = created {
+            for slot in slots {
+                let _ = device.destroy_binding_set(slot.set);
+            }
+            for sampler in sampler_handles {
+                let _ = device.destroy_sampler(sampler);
+            }
+            return Err(cause.into());
+        }
+        let sampler_handles: [SamplerHandle; 3] = sampler_handles
+            .try_into()
+            .expect("created three TAA samplers");
+        if let Some(previous) = self.taa_shader.replace(TripleSourceShaderState {
+            vertex_module,
+            fragment_module,
+            pipeline_layout,
+            binding_layout,
+            textures,
+            samplers,
+            sampler_handles,
+            push_stages: stages,
+            push_bytes,
+            slots,
+        }) {
+            previous.destroy(device)?;
+        }
+        for view in [
+            self.taa_scene_view.take(),
+            self.taa_motion_view.take(),
+            self.taa_history_view.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            device.destroy_texture_view(view)?;
+        }
+        self.taa_scene_texture = None;
+        self.taa_motion_texture = None;
+        self.taa_history_texture = None;
+        self.taa_pipeline = None;
+        self.reset_temporal_history();
+        Ok(())
+    }
+
+    /// Configure the optional temporal AA pass. Toggling the pass invalidates
+    /// the temporal history so the next recorded frame starts from the current
+    /// image instead of blending with a disabled interval.
+    pub fn set_taa_pass(&mut self, pass: Option<PassId>) {
+        if self.taa_pass != pass {
+            self.reset_temporal_history();
+        }
+        self.taa_pass = pass;
+    }
+
+    fn reset_temporal_history(&mut self) {
+        self.history_reset_requested = true;
+        self.last_taa_frame = None;
+        self.last_taa_extent = None;
+    }
+
+    /// Point the TAA pass at its graph resources: current HDR scene color,
+    /// motion vectors, and the external persistent history texture.
+    pub fn set_taa_resources(
+        &mut self,
+        scene_color: Option<ResourceId>,
+        motion_vectors: Option<ResourceId>,
+        history: Option<ResourceId>,
+    ) {
+        if self.taa_scene_resource != scene_color
+            || self.taa_motion_resource != motion_vectors
+            || self.taa_history_resource != history
+        {
+            self.reset_temporal_history();
+        }
+        self.taa_scene_resource = scene_color;
+        self.taa_motion_resource = motion_vectors;
+        self.taa_history_resource = history;
+    }
+
+    /// Release TAA sampled views and descriptor sets before graph targets are
+    /// rebuilt or destroyed. Call only after in-flight frames have drained;
+    /// the next recorded TAA pass lazily recreates the binding sets.
+    pub fn release_taa_sources(&mut self, device: &Device) -> Result<(), RhiError> {
+        if let Some(shader) = self.taa_shader.as_mut() {
+            shader.release_sets(device)?;
+        }
+        for view in [
+            self.taa_scene_view.take(),
+            self.taa_motion_view.take(),
+            self.taa_history_view.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            device.destroy_texture_view(view)?;
+        }
+        self.taa_scene_texture = None;
+        self.taa_motion_texture = None;
+        self.taa_history_texture = None;
+        self.taa_pipeline = None;
+        self.reset_temporal_history();
+        Ok(())
     }
 
     /// Configure the fullscreen present blit shader. The shader must declare
@@ -2694,6 +3620,7 @@ impl ForwardSceneRenderer {
     /// transient resource owned by the render graph.
     pub fn set_point_shadow_pass(&mut self, pass: Option<PassId>) {
         self.point_shadow_pass = pass;
+        self.rebuild_draw_plan();
     }
 
     /// Point the point-light shadow pass at its transient atlas resource.
@@ -2705,6 +3632,7 @@ impl ForwardSceneRenderer {
     /// 1..=4 lights with a 128 or 256 texel face.
     pub fn set_point_shadow_settings(&mut self, settings: PointShadowSettings) {
         self.point_shadow_settings = settings.normalized();
+        self.rebuild_draw_plan();
     }
 
     /// Current point-light shadow tunables.
@@ -2819,6 +3747,21 @@ impl ForwardSceneRenderer {
         self.bloom_prefilter.set_source(device, texture)?;
         self.bloom_composite.set_source(device, 0, texture)?;
         Ok(())
+    }
+
+    /// Route the bloom prefilter/composite scene source, and the tonemap
+    /// source when no bloom composite exists, through a graph-resolved color
+    /// resource. Temporal AA passes use this to feed the alternating TAA output
+    /// into post-processing without the host rebinding texture handles per frame.
+    pub fn set_scene_color_resource(&mut self, resource: Option<ResourceId>) {
+        let Some(resource) = resource else {
+            return;
+        };
+        self.bloom_prefilter.resource = Some(resource);
+        self.bloom_composite.resources[0] = Some(resource);
+        if self.tonemap_resource.is_none() {
+            self.tonemap_resource = Some(resource);
+        }
     }
 
     /// Register the bloom graph resources: three mip levels, two upsample
@@ -3010,6 +3953,8 @@ impl ForwardSceneRenderer {
     }
 
     pub fn set_frame_packet(&mut self, packet: RenderFramePacket) {
+        let completed = std::mem::take(&mut self.frame_stats);
+        self.cumulative_submission_stats.accumulate(&completed);
         let slot = self.pass_buffers.allocate_frame_slot();
         self.frame_slot = Some(slot);
         self.packet = Some(packet);
@@ -3017,6 +3962,7 @@ impl ForwardSceneRenderer {
         self.prepared_pass_slot = None;
         self.prepared_compute = None;
         self.cull_dispatched = false;
+        self.rebuild_draw_plan();
     }
 
     pub fn set_tint(&mut self, tint: [f32; 4]) {
@@ -3050,66 +3996,50 @@ impl ForwardSceneRenderer {
         asset_id: u64,
         mesh: &RawMesh,
     ) -> Result<(), SceneRendererError> {
-        mesh.validate()
-            .map_err(|error| SceneRendererError::Scene(error.to_string()))?;
-        let vertex_count = u32::try_from(mesh.vertex_count())
-            .map_err(|_| SceneRendererError::Scene("mesh has too many vertices".to_string()))?;
-        let index_count = u32::try_from(mesh.index_count())
-            .map_err(|_| SceneRendererError::Scene("mesh has too many indices".to_string()))?;
-        let vertex_bytes = encode_vertices(mesh);
-        let index_bytes = encode_indices(mesh);
-        let vertex_buffer = device.create_buffer(BufferDesc {
-            size: vertex_bytes.len() as u64,
-            usage: BufferUsage::VERTEX,
-            memory: MemoryKind::Upload,
-            initial_state: BufferState::new(PipelineStage::NONE, AccessFlags::NONE),
-        })?;
-        let index_buffer = match device.create_buffer(BufferDesc {
-            size: index_bytes.len() as u64,
-            usage: BufferUsage::INDEX,
-            memory: MemoryKind::Upload,
-            initial_state: BufferState::new(PipelineStage::NONE, AccessFlags::NONE),
-        }) {
-            Ok(buffer) => buffer,
-            Err(error) => {
-                let _ = device.destroy_buffer(vertex_buffer);
-                return Err(error.into());
+        let upload = self
+            .slab
+            .upload(device, asset_id, mesh)
+            .map_err(|error| match error {
+                MeshSlabError::Rhi(error) => SceneRendererError::Rhi(error),
+                other => SceneRendererError::Scene(other.to_string()),
+            })?;
+        if upload.rebuilt {
+            self.meshes.clear();
+            for (id, allocation) in self.slab.allocations() {
+                self.meshes.insert(
+                    id,
+                    GpuMesh {
+                        vertex_buffer: self.slab.vertex_buffer(),
+                        index_buffer: self.slab.index_buffer(),
+                        vertex_offset: allocation.vertex_offset,
+                        vertex_count: allocation.vertex_count,
+                        index_offset: allocation.index_offset,
+                        index_count: allocation.index_count,
+                    },
+                );
             }
-        };
-        let upload = (|| -> Result<(), RhiError> {
-            {
-                let mut mapping = device.map_buffer(vertex_buffer, 0, vertex_bytes.len() as u64)?;
-                mapping.copy_from_slice(&vertex_bytes);
-                mapping.flush()?;
-            }
-            {
-                let mut mapping = device.map_buffer(index_buffer, 0, index_bytes.len() as u64)?;
-                mapping.copy_from_slice(&index_bytes);
-                mapping.flush()?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = upload {
-            let _ = device.destroy_buffer(index_buffer);
-            let _ = device.destroy_buffer(vertex_buffer);
-            return Err(error.into());
+        } else {
+            self.meshes.insert(
+                asset_id,
+                GpuMesh {
+                    vertex_buffer: self.slab.vertex_buffer(),
+                    index_buffer: self.slab.index_buffer(),
+                    vertex_offset: upload.allocation.vertex_offset,
+                    vertex_count: upload.allocation.vertex_count,
+                    index_offset: upload.allocation.index_offset,
+                    index_count: upload.allocation.index_count,
+                },
+            );
         }
-        let gpu_mesh = GpuMesh {
-            vertex_buffer,
-            index_buffer,
-            vertex_count,
-            index_count,
-        };
-        if let Some(previous) = self.meshes.insert(asset_id, gpu_mesh) {
-            previous.destroy(device)?;
-        }
+        self.rebuild_draw_plan();
         Ok(())
     }
 
     pub fn remove_mesh(&mut self, device: &Device, asset_id: u64) -> Result<(), RhiError> {
-        if let Some(mesh) = self.meshes.remove(&asset_id) {
-            mesh.destroy(device)?;
-        }
+        let _ = device;
+        self.slab.remove(asset_id);
+        self.meshes.remove(&asset_id);
+        self.rebuild_draw_plan();
         Ok(())
     }
 
@@ -3132,6 +4062,8 @@ impl ForwardSceneRenderer {
         self.ssao_pipeline = None;
         self.ssao_blur_pipeline = None;
         self.point_shadow_pipeline = None;
+        self.motion_pipeline = None;
+        self.taa_pipeline = None;
         self.bloom_prefilter.invalidate();
         for stage in &mut self.bloom_down {
             stage.invalidate();
@@ -3289,6 +4221,72 @@ impl ForwardSceneRenderer {
         Ok(pipeline)
     }
 
+    fn ensure_motion_vector_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.motion_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        let state = self.motion_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "motion-vector pass is configured without a shader".to_string(),
+            )
+        })?;
+        let render_pass_desc = device.render_pass_desc(render_pass)?;
+        let mut desc =
+            GraphicsPipelineDesc::new(state.pipeline_layout, state.vertex_module, render_pass);
+        desc.fragment_shader = Some(state.fragment_module);
+        desc.vertex_buffers = vec![shadow_vertex_layout()];
+        desc.color_targets = render_pass_desc
+            .color_attachments
+            .iter()
+            .map(|attachment| ColorTargetState::new(attachment.format))
+            .collect();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.depth_stencil = Some(DepthStencilState {
+            depth_test: true,
+            depth_write: false,
+            depth_compare: CompareOp::GreaterOrEqual,
+        });
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.motion_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    fn ensure_taa_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.taa_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        let state = self.taa_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument("TAA pass is configured without a shader".to_string())
+        })?;
+        let render_pass_desc = device.render_pass_desc(render_pass)?;
+        let mut desc =
+            GraphicsPipelineDesc::new(state.pipeline_layout, state.vertex_module, render_pass);
+        desc.fragment_shader = Some(state.fragment_module);
+        desc.color_targets = render_pass_desc
+            .color_attachments
+            .iter()
+            .map(|attachment| ColorTargetState::new(attachment.format))
+            .collect();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.taa_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
     fn record_shadow(&mut self, context: &RenderPassRecordContext<'_>) -> Result<(), RhiError> {
         let area = context.render_area;
         if area.width == 0 || area.height == 0 {
@@ -3322,15 +4320,20 @@ impl ForwardSceneRenderer {
             )
         })?;
         let grid = ClusterGrid::for_viewport(viewport);
+        let plan = self.draw_plan.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument("shadow pass requires a prepared draw plan".to_string())
+        })?;
         let prepared = if let Some(prepared) = self.prepared_frame {
             prepared
         } else {
-            let indirect_draws = self.cull_dispatched;
             let frame_slot = self.frame_slot.ok_or_else(|| {
                 RhiError::InvalidArgument("shadow pass requires a frame packet".to_string())
             })?;
             let point_shadow_data =
                 build_point_shadow_frame(view, self.point_shadow_settings).bytes;
+            let jittered = self
+                .taa_active()
+                .then(|| view.jittered_view_proj(viewport.width, viewport.height));
             let prepared = prepare_frame_slots(
                 &mut self.frame_view,
                 &mut self.pass_buffers,
@@ -3342,9 +4345,10 @@ impl ForwardSceneRenderer {
                 grid,
                 self.tint,
                 self.scene_exposure,
-                indirect_draws,
                 true,
                 &point_shadow_data,
+                plan,
+                jittered,
             )?;
             self.prepared_frame = Some(prepared);
             self.prepared_compute = None;
@@ -3354,13 +4358,33 @@ impl ForwardSceneRenderer {
         context.encoder.set_graphics_pipeline(pipeline)?;
         self.pass_buffers
             .bind_shadow_slot(context.encoder, prepared.pass_buffers_slot)?;
-        let cascades = build_shadow_cascades(view);
+        let cascades = plan.cascades_set;
         if !cascades.enabled {
             return Ok(());
         }
-        let map_size = FORWARD_SHADOW_MAP_SIZE;
-        debug_assert_eq!(area.width, FORWARD_SHADOW_ATLAS_WIDTH);
-        for (cascade, matrix) in cascades.matrices.iter().enumerate() {
+        let map_size = cascades.map_resolution;
+        debug_assert_eq!(area.width, cascades.atlas_width);
+        debug_assert_eq!(area.height, map_size);
+        let cascade_count = plan.cascade_count;
+        let cascade_plans = plan.cascades;
+        let indirect = self
+            .pass_buffers
+            .indirect_buffer(prepared.pass_buffers_slot);
+        let vertex_buffer = self.slab.vertex_buffer();
+        let index_buffer = self.slab.index_buffer();
+        context.encoder.set_vertex_buffer(0, vertex_buffer, 0)?;
+        context
+            .encoder
+            .set_index_buffer(index_buffer, 0, IndexFormat::Uint32)?;
+        let mut draws = 0u32;
+        for cascade in 0..cascade_count {
+            let cascade_plan = cascade_plans[cascade];
+            self.frame_stats.cascade_casters[cascade] = cascade_plan.casters;
+            self.frame_stats.cascade_culled[cascade] = cascade_plan.culled;
+            let range = cascade_plan.commands;
+            if range.command_count == 0 {
+                continue;
+            }
             let origin_x = cascade as u32 * map_size;
             context.encoder.set_viewport(Viewport {
                 x: origin_x as f32,
@@ -3376,29 +4400,19 @@ impl ForwardSceneRenderer {
                 width: map_size,
                 height: map_size,
             })?;
-            for (item_index, item) in view
-                .items
-                .iter()
-                .enumerate()
-                .take(FORWARD_MAX_SCENE_INSTANCES)
-            {
-                if item.flags & MESH_INSTANCE_CAST_SHADOW == 0 {
-                    continue;
-                }
-                let Some(mesh) = self.meshes.get(&item.mesh_asset_id) else {
-                    continue;
-                };
-                let push = encode_shadow_push(matrix, item_index as u32);
-                context.encoder.push_constants(push_stages, 0, &push)?;
-                context
-                    .encoder
-                    .set_vertex_buffer(0, mesh.vertex_buffer, 0)?;
-                context
-                    .encoder
-                    .set_index_buffer(mesh.index_buffer, 0, IndexFormat::Uint32)?;
-                context.encoder.draw_indexed(mesh.index_count, 1, 0, 0, 0)?;
-            }
+            let push = encode_shadow_push(&cascades.matrices[cascade], 0);
+            context.encoder.push_constants(push_stages, 0, &push)?;
+            context.encoder.draw_indexed_indirect_batch(
+                indirect,
+                range.byte_offset(),
+                range.command_count,
+                FORWARD_INDIRECT_COMMAND_BYTES as u32,
+            )?;
+            draws += 1;
         }
+        self.frame_stats.shadow_draw_calls =
+            self.frame_stats.shadow_draw_calls.saturating_add(draws);
+        self.frame_stats.shadow_batches = self.frame_stats.shadow_batches.saturating_add(draws);
         Ok(())
     }
 
@@ -3450,16 +4464,21 @@ impl ForwardSceneRenderer {
             )
         })?;
         let grid = ClusterGrid::for_viewport(viewport);
+        let plan = self.draw_plan.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument("point shadow pass requires a prepared draw plan".to_string())
+        })?;
         let prepared = if let Some(prepared) = self.prepared_frame {
             prepared
         } else {
-            let indirect_draws = self.cull_dispatched;
             let shadow_enabled = self.shadow_pass.is_some() && self.shadow_shader.is_some();
             let frame_slot = self.frame_slot.ok_or_else(|| {
                 RhiError::InvalidArgument("point shadow pass requires a frame packet".to_string())
             })?;
             let point_shadow_data =
                 build_point_shadow_frame(view, self.point_shadow_settings).bytes;
+            let jittered = self
+                .taa_active()
+                .then(|| view.jittered_view_proj(viewport.width, viewport.height));
             let prepared = prepare_frame_slots(
                 &mut self.frame_view,
                 &mut self.pass_buffers,
@@ -3471,9 +4490,10 @@ impl ForwardSceneRenderer {
                 grid,
                 self.tint,
                 self.scene_exposure,
-                indirect_draws,
                 shadow_enabled,
                 &point_shadow_data,
+                plan,
+                jittered,
             )?;
             self.prepared_frame = Some(prepared);
             self.prepared_compute = None;
@@ -3484,6 +4504,20 @@ impl ForwardSceneRenderer {
         self.pass_buffers
             .bind_shadow_slot(context.encoder, prepared.pass_buffers_slot)?;
         let frame = build_point_shadow_frame(view, settings);
+        let range = plan.shadow_all;
+        if range.command_count == 0 {
+            return Ok(());
+        }
+        let indirect = self
+            .pass_buffers
+            .indirect_buffer(prepared.pass_buffers_slot);
+        let vertex_buffer = self.slab.vertex_buffer();
+        let index_buffer = self.slab.index_buffer();
+        context.encoder.set_vertex_buffer(0, vertex_buffer, 0)?;
+        context
+            .encoder
+            .set_index_buffer(index_buffer, 0, IndexFormat::Uint32)?;
+        let mut draws = 0u32;
         for (slot, light) in frame.lights.iter().enumerate() {
             for (face_index, matrix) in light.matrices.iter().enumerate() {
                 let column = face_index as u32 % 3;
@@ -3504,30 +4538,23 @@ impl ForwardSceneRenderer {
                     width: face,
                     height: face,
                 })?;
-                for (item_index, item) in view
-                    .items
-                    .iter()
-                    .enumerate()
-                    .take(FORWARD_MAX_SCENE_INSTANCES)
-                {
-                    if item.flags & MESH_INSTANCE_CAST_SHADOW == 0 {
-                        continue;
-                    }
-                    let Some(mesh) = self.meshes.get(&item.mesh_asset_id) else {
-                        continue;
-                    };
-                    let push = encode_shadow_push(matrix, item_index as u32);
-                    context.encoder.push_constants(push_stages, 0, &push)?;
-                    context
-                        .encoder
-                        .set_vertex_buffer(0, mesh.vertex_buffer, 0)?;
-                    context
-                        .encoder
-                        .set_index_buffer(mesh.index_buffer, 0, IndexFormat::Uint32)?;
-                    context.encoder.draw_indexed(mesh.index_count, 1, 0, 0, 0)?;
-                }
+                let push = encode_shadow_push(matrix, 0);
+                context.encoder.push_constants(push_stages, 0, &push)?;
+                context.encoder.draw_indexed_indirect_batch(
+                    indirect,
+                    range.byte_offset(),
+                    range.command_count,
+                    FORWARD_INDIRECT_COMMAND_BYTES as u32,
+                )?;
+                draws += 1;
             }
         }
+        self.frame_stats.point_shadow_draw_calls = self
+            .frame_stats
+            .point_shadow_draw_calls
+            .saturating_add(draws);
+        self.frame_stats.point_shadow_batches =
+            self.frame_stats.point_shadow_batches.saturating_add(draws);
         Ok(())
     }
 
@@ -3562,16 +4589,21 @@ impl ForwardSceneRenderer {
             height: area.height,
         };
         let grid = ClusterGrid::for_viewport(viewport);
+        let plan = self.draw_plan.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument("depth prepass requires a prepared draw plan".to_string())
+        })?;
         let prepared = if let Some(prepared) = self.prepared_frame {
             prepared
         } else {
-            let indirect_draws = self.cull_dispatched;
             let shadow_enabled = self.shadow_pass.is_some() && self.shadow_shader.is_some();
             let frame_slot = self.frame_slot.ok_or_else(|| {
                 RhiError::InvalidArgument("scene pass requires a frame packet".to_string())
             })?;
             let point_shadow_data =
                 build_point_shadow_frame(view, self.point_shadow_settings).bytes;
+            let jittered = self
+                .taa_active()
+                .then(|| view.jittered_view_proj(viewport.width, viewport.height));
             let prepared = prepare_frame_slots(
                 &mut self.frame_view,
                 &mut self.pass_buffers,
@@ -3583,9 +4615,10 @@ impl ForwardSceneRenderer {
                 grid,
                 self.tint,
                 self.scene_exposure,
-                indirect_draws,
                 shadow_enabled,
                 &point_shadow_data,
+                plan,
+                jittered,
             )?;
             self.prepared_frame = Some(prepared);
             self.prepared_compute = None;
@@ -3600,37 +4633,26 @@ impl ForwardSceneRenderer {
         )?;
         self.gpu_material.bind(context.encoder)?;
         set_scene_viewport(context.encoder, area)?;
-        let indirect_buffer = prepared.indirect_draws.then(|| {
-            self.pass_buffers
-                .indirect_buffer(prepared.pass_buffers_slot)
-        });
-        let push_stages = self.push_stages;
-        for (item_index, item) in view.items.iter().enumerate() {
-            if item_index >= FORWARD_MAX_SCENE_INSTANCES {
-                break;
-            }
-            let Some(mesh) = self.meshes.get(&item.mesh_asset_id) else {
-                continue;
-            };
-            context.encoder.push_constants(
-                push_stages,
-                0,
-                &encode_instance_index(item_index as u32),
+        let range = plan.forward;
+        if range.command_count > 0 {
+            context
+                .encoder
+                .set_vertex_buffer(0, self.slab.vertex_buffer(), 0)?;
+            context
+                .encoder
+                .set_index_buffer(self.slab.index_buffer(), 0, IndexFormat::Uint32)?;
+            let indirect = self
+                .pass_buffers
+                .indirect_buffer(prepared.pass_buffers_slot);
+            context.encoder.draw_indexed_indirect_batch(
+                indirect,
+                range.byte_offset(),
+                range.command_count,
+                FORWARD_INDIRECT_COMMAND_BYTES as u32,
             )?;
-            context
-                .encoder
-                .set_vertex_buffer(0, mesh.vertex_buffer, 0)?;
-            context
-                .encoder
-                .set_index_buffer(mesh.index_buffer, 0, IndexFormat::Uint32)?;
-            if let Some(indirect_buffer) = indirect_buffer {
-                context.encoder.draw_indexed_indirect(
-                    indirect_buffer,
-                    item_index as u64 * FORWARD_INDIRECT_COMMAND_BYTES as u64,
-                )?;
-            } else {
-                context.encoder.draw_indexed(mesh.index_count, 1, 0, 0, 0)?;
-            }
+            self.frame_stats.depth_prepass_draw_calls =
+                self.frame_stats.depth_prepass_draw_calls.saturating_add(1);
+            self.frame_stats.scene_draw_calls = self.frame_stats.scene_draw_calls.saturating_add(1);
         }
         Ok(())
     }
@@ -3657,16 +4679,21 @@ impl ForwardSceneRenderer {
             height: area.height,
         };
         let grid = ClusterGrid::for_viewport(viewport);
+        let plan = self.draw_plan.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument("scene pass requires a prepared draw plan".to_string())
+        })?;
         let prepared = if let Some(prepared) = self.prepared_frame {
             prepared
         } else {
-            let indirect_draws = self.cull_dispatched;
             let shadow_enabled = self.shadow_pass.is_some() && self.shadow_shader.is_some();
             let frame_slot = self.frame_slot.ok_or_else(|| {
                 RhiError::InvalidArgument("scene pass requires a frame packet".to_string())
             })?;
             let point_shadow_data =
                 build_point_shadow_frame(view, self.point_shadow_settings).bytes;
+            let jittered = self
+                .taa_active()
+                .then(|| view.jittered_view_proj(viewport.width, viewport.height));
             let prepared = prepare_frame_slots(
                 &mut self.frame_view,
                 &mut self.pass_buffers,
@@ -3678,9 +4705,10 @@ impl ForwardSceneRenderer {
                 grid,
                 self.tint,
                 self.scene_exposure,
-                indirect_draws,
                 shadow_enabled,
                 &point_shadow_data,
+                plan,
+                jittered,
             )?;
             self.prepared_frame = Some(prepared);
             self.prepared_compute = None;
@@ -3693,49 +4721,225 @@ impl ForwardSceneRenderer {
             context.encoder,
             prepared,
         )?;
-        self.gpu_material.bind(context.encoder)?;
         set_scene_viewport(context.encoder, area)?;
-        let indirect_buffer = prepared.indirect_draws.then(|| {
-            self.pass_buffers
-                .indirect_buffer(prepared.pass_buffers_slot)
-        });
-        let push_stages = self.push_stages;
-        let mut current_material: Option<u64> = None;
-        for (item_index, item) in view.items.iter().enumerate() {
-            if item_index >= FORWARD_MAX_SCENE_INSTANCES {
-                break;
-            }
-            let Some(mesh) = self.meshes.get(&item.mesh_asset_id) else {
+        let indirect = self
+            .pass_buffers
+            .indirect_buffer(prepared.pass_buffers_slot);
+        let mut current_material: Option<Option<u64>> = None;
+        let mut draws = 0u32;
+        let mut material_binds = 0u32;
+        let vertex_buffer = self.slab.vertex_buffer();
+        let index_buffer = self.slab.index_buffer();
+        let mut buffers_bound = false;
+        for batch in &plan.batches {
+            if batch.commands.command_count == 0 {
                 continue;
-            };
-            let desired_material = self
-                .materials
-                .contains_key(&item.material_asset_id)
-                .then_some(item.material_asset_id);
-            if desired_material != current_material {
-                match desired_material.and_then(|id| self.materials.get(&id)) {
+            }
+            let desired = batch.material;
+            if current_material != Some(desired) {
+                match desired.and_then(|id| self.materials.get(&id)) {
                     Some(material) => material.gpu_material.bind(context.encoder)?,
                     None => self.gpu_material.bind(context.encoder)?,
                 }
-                current_material = desired_material;
+                current_material = Some(desired);
+                material_binds += 1;
             }
-            let push_data = encode_instance_index(item_index as u32);
-            context.encoder.push_constants(push_stages, 0, &push_data)?;
+            if !buffers_bound {
+                context.encoder.set_vertex_buffer(0, vertex_buffer, 0)?;
+                context
+                    .encoder
+                    .set_index_buffer(index_buffer, 0, IndexFormat::Uint32)?;
+                buffers_bound = true;
+            }
+            context.encoder.draw_indexed_indirect_batch(
+                indirect,
+                batch.commands.byte_offset(),
+                batch.commands.command_count,
+                FORWARD_INDIRECT_COMMAND_BYTES as u32,
+            )?;
+            draws += 1;
+        }
+        self.frame_stats.forward_draw_calls =
+            self.frame_stats.forward_draw_calls.saturating_add(draws);
+        self.frame_stats.scene_batches = self.frame_stats.scene_batches.saturating_add(draws);
+        self.frame_stats.scene_draw_calls = self.frame_stats.scene_draw_calls.saturating_add(draws);
+        self.frame_stats.material_binds = self
+            .frame_stats
+            .material_binds
+            .saturating_add(material_binds);
+        Ok(())
+    }
+
+    fn record_motion_vector(
+        &mut self,
+        context: &RenderPassRecordContext<'_>,
+    ) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        self.refresh_forward_bindings(context.device, context.resources)?;
+        let Some(packet) = self.packet.as_ref() else {
+            return Ok(());
+        };
+        let Some(view) = packet.primary_view() else {
+            return Ok(());
+        };
+        let pipeline = self
+            .motion_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| {
+                RhiError::InvalidArgument("motion-vector pipeline is not initialized".into())
+            })?;
+        let viewport = ViewportExtent {
+            width: area.width,
+            height: area.height,
+        };
+        let grid = ClusterGrid::for_viewport(viewport);
+        let plan = self.draw_plan.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument("motion-vector pass requires a draw plan".to_string())
+        })?;
+        let prepared = if let Some(prepared) = self.prepared_frame {
+            prepared
+        } else {
+            let shadow_enabled = self.shadow_pass.is_some() && self.shadow_shader.is_some();
+            let frame_slot = self.frame_slot.ok_or_else(|| {
+                RhiError::InvalidArgument("motion-vector pass requires a frame packet".to_string())
+            })?;
+            let point_shadow_data =
+                build_point_shadow_frame(view, self.point_shadow_settings).bytes;
+            let jittered = Some(view.jittered_view_proj(viewport.width, viewport.height));
+            let prepared = prepare_frame_slots(
+                &mut self.frame_view,
+                &mut self.pass_buffers,
+                &mut self.prepared_pass_slot,
+                context.device,
+                frame_slot,
+                view,
+                viewport,
+                grid,
+                self.tint,
+                self.scene_exposure,
+                shadow_enabled,
+                &point_shadow_data,
+                plan,
+                jittered,
+            )?;
+            self.prepared_frame = Some(prepared);
+            self.prepared_compute = None;
+            self.cull_dispatched = false;
+            prepared
+        };
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        {
+            let state = self.motion_shader.as_ref().ok_or_else(|| {
+                RhiError::InvalidArgument(
+                    "motion-vector pass is configured without a shader".to_string(),
+                )
+            })?;
+            state.write_params(
+                context.device,
+                prepared.pass_buffers_slot,
+                view,
+                area.width,
+                area.height,
+            )?;
+            state.bind(context.encoder, prepared.pass_buffers_slot)?;
+        }
+        set_scene_viewport(context.encoder, area)?;
+        let range = plan.forward;
+        if range.command_count > 0 {
             context
                 .encoder
-                .set_vertex_buffer(0, mesh.vertex_buffer, 0)?;
+                .set_vertex_buffer(0, self.slab.vertex_buffer(), 0)?;
             context
                 .encoder
-                .set_index_buffer(mesh.index_buffer, 0, IndexFormat::Uint32)?;
-            if let Some(indirect_buffer) = indirect_buffer {
-                context.encoder.draw_indexed_indirect(
-                    indirect_buffer,
-                    item_index as u64 * FORWARD_INDIRECT_COMMAND_BYTES as u64,
-                )?;
-            } else {
-                context.encoder.draw_indexed(mesh.index_count, 1, 0, 0, 0)?;
+                .set_index_buffer(self.slab.index_buffer(), 0, IndexFormat::Uint32)?;
+            let indirect = self
+                .pass_buffers
+                .indirect_buffer(prepared.pass_buffers_slot);
+            context.encoder.draw_indexed_indirect_batch(
+                indirect,
+                range.byte_offset(),
+                range.command_count,
+                FORWARD_INDIRECT_COMMAND_BYTES as u32,
+            )?;
+            self.frame_stats.motion_vector_draw_calls =
+                self.frame_stats.motion_vector_draw_calls.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn record_taa(&mut self, context: &RenderPassRecordContext<'_>) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        self.refresh_taa_sources(context.device, context.resources)?;
+        let Some(packet) = self.packet.as_ref() else {
+            return Ok(());
+        };
+        let pipeline = self
+            .taa_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| RhiError::InvalidArgument("TAA pipeline is not initialized".into()))?;
+        let viewport = ViewportExtent {
+            width: area.width,
+            height: area.height,
+        };
+        let reset = self.history_reset_requested
+            || packet.reset_history
+            || self.last_taa_extent != Some(viewport)
+            || self.last_taa_frame.is_none()
+            || packet.frame_number
+                != self
+                    .last_taa_frame
+                    .map(|last| last.wrapping_add(1))
+                    .unwrap_or(u64::MAX);
+        let settings = self.taa_settings.normalized();
+        let slot_index = self.frame_slot.unwrap_or(0) % TAA_SLOTS;
+        let state = self.taa_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument("TAA pass is configured without a shader".to_string())
+        })?;
+        let mut push = vec![0u8; state.push_bytes as usize];
+        write_vec4(
+            &mut push,
+            0,
+            [
+                1.0 / area.width.max(1) as f32,
+                1.0 / area.height.max(1) as f32,
+                0.0,
+                0.0,
+            ],
+        );
+        write_vec4(
+            &mut push,
+            16,
+            [
+                if reset { 1.0 } else { 0.0 },
+                settings.blend_min,
+                settings.blend_max,
+                settings.clamp_gamma,
+            ],
+        );
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        let set = state.slots[slot_index].set;
+        let mut bound_group = None;
+        for (group, _) in state.textures {
+            if bound_group != Some(group) {
+                context.encoder.bind_binding_set(group, set, &[])?;
+                bound_group = Some(group);
             }
         }
+        context
+            .encoder
+            .push_constants(state.push_stages, 0, &push)?;
+        set_scene_viewport(context.encoder, area)?;
+        context.encoder.draw(3, 1, 0, 0)?;
+        self.frame_stats.taa_draw_calls = self.frame_stats.taa_draw_calls.saturating_add(1);
+        self.last_taa_extent = Some(viewport);
+        self.last_taa_frame = Some(packet.frame_number);
+        self.history_reset_requested = false;
         Ok(())
     }
 
@@ -4406,6 +5610,49 @@ impl ForwardSceneRenderer {
         Ok(())
     }
 
+    fn taa_active(&self) -> bool {
+        self.taa_pass.is_some() && self.taa_shader.is_some()
+    }
+
+    /// Refresh the three TAA sampled sources from the graph resources.
+    fn refresh_taa_sources(
+        &mut self,
+        device: &Device,
+        resources: &crate::execution::RenderResources,
+    ) -> Result<(), RhiError> {
+        if let Some(shader) = self.taa_shader.as_mut() {
+            shader.ensure_sets(device)?;
+        }
+        set_taa_source(
+            device,
+            self.taa_shader.as_ref(),
+            0,
+            self.taa_scene_resource,
+            resources,
+            &mut self.taa_scene_texture,
+            &mut self.taa_scene_view,
+        )?;
+        set_taa_source(
+            device,
+            self.taa_shader.as_ref(),
+            1,
+            self.taa_motion_resource,
+            resources,
+            &mut self.taa_motion_texture,
+            &mut self.taa_motion_view,
+        )?;
+        set_taa_source(
+            device,
+            self.taa_shader.as_ref(),
+            2,
+            self.taa_history_resource,
+            resources,
+            &mut self.taa_history_texture,
+            &mut self.taa_history_view,
+        )?;
+        Ok(())
+    }
+
     /// Refresh every Group 2 descriptor that depends on a transient target.
     fn refresh_forward_bindings(
         &mut self,
@@ -4569,22 +5816,40 @@ impl ForwardSceneRenderer {
         self.pipeline = None;
         self.depth_pipeline = None;
         self.shadow_pipeline = None;
+        self.motion_pipeline = None;
+        self.taa_pipeline = None;
         self.present_blit_pipeline = None;
         self.tonemap_pipeline = None;
         self.fxaa_pipeline = None;
         self.sky_pipeline = None;
         self.cloud_shadow_pipeline = None;
         let mut first_error = None;
-        for mesh in self.meshes.values() {
-            record_error(&mut first_error, mesh.destroy(device));
-        }
         self.meshes.clear();
         for material in self.materials.into_values() {
             record_error(&mut first_error, material.gpu_material.destroy(device));
         }
         record_error(&mut first_error, self.gpu_material.destroy(device));
         record_error(&mut first_error, self.frame_view.destroy(device));
+        // The motion shader's binding sets reference pass-buffer instance
+        // storage, so release those sets before the slot buffers.
+        if let Some(shader) = self.motion_shader.take() {
+            record_error(&mut first_error, shader.destroy(device));
+        }
+        if let Some(shader) = self.taa_shader.take() {
+            record_error(&mut first_error, shader.destroy(device));
+        }
         record_error(&mut first_error, self.pass_buffers.destroy(device));
+        for view in [
+            self.taa_scene_view.take(),
+            self.taa_motion_view.take(),
+            self.taa_history_view.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            record_error(&mut first_error, device.destroy_texture_view(view));
+        }
+        record_error(&mut first_error, self.slab.destroy(device));
         record_error(&mut first_error, self.textures.destroy(device));
         if let Some(blit) = self.present_blit_shader.take() {
             record_error(&mut first_error, blit.destroy(device));
@@ -4684,14 +5949,11 @@ impl PassRecorder for ForwardSceneRenderer {
         } else {
             self.prepared_frame = None;
             self.cull_dispatched = false;
-            self.scratch_index_counts.clear();
-            for item in view.items.iter().take(FORWARD_MAX_SCENE_INSTANCES) {
-                let index_count = self
-                    .meshes
-                    .get(&item.mesh_asset_id)
-                    .map_or(0, |mesh| mesh.index_count);
-                self.scratch_index_counts.push(index_count);
-            }
+            let plan = self.draw_plan.as_ref().ok_or_else(|| {
+                RhiError::InvalidArgument(
+                    "compute scene pass requires a prepared draw plan".to_string(),
+                )
+            })?;
             let gpu_cluster_build =
                 self.cluster_compute.is_some() && self.cluster_build_pass.is_some();
             let shadow_enabled = self.shadow_pass.is_some() && self.shadow_shader.is_some();
@@ -4707,9 +5969,9 @@ impl PassRecorder for ForwardSceneRenderer {
                 viewport,
                 grid,
                 gpu_cluster_build,
-                &self.scratch_index_counts,
                 shadow_enabled,
                 &point_shadow_data,
+                plan,
             )?;
             let prepared = PreparedComputeFrame {
                 frame_number: packet.frame_number,
@@ -4782,6 +6044,14 @@ impl PassRecorder for ForwardSceneRenderer {
         if Some(context.pass) == self.depth_prepass_pass {
             self.ensure_depth_pipeline(context.device, context.render_pass)?;
             return self.record_depth_prepass(context);
+        }
+        if Some(context.pass) == self.motion_pass {
+            self.ensure_motion_vector_pipeline(context.device, context.render_pass)?;
+            return self.record_motion_vector(context);
+        }
+        if Some(context.pass) == self.taa_pass {
+            self.ensure_taa_pipeline(context.device, context.render_pass)?;
+            return self.record_taa(context);
         }
         if Some(context.pass) == self.present_blit_pass {
             self.ensure_present_blit_pipeline(context.device, context.render_pass)?;
@@ -4865,36 +6135,42 @@ fn prepare_frame_slots(
     grid: ClusterGrid,
     tint: [f32; 4],
     exposure: f32,
-    indirect_draws: bool,
     shadow_enabled: bool,
     point_shadow_data: &[u8],
+    plan: &SceneDrawPlan,
+    jittered_view_proj: Option<resonate_math::Mat4>,
 ) -> Result<PreparedFrame, RhiError> {
-    let frame_view_slot = frame_view.prepare_next(device, view, grid, viewport, tint, exposure)?;
-    let (pass_buffers_slot, used_prepared) = match prepared_pass_slot.take() {
-        Some((slot, prepared_viewport)) if prepared_viewport == viewport => (slot, true),
+    let frame_view_slot = frame_view.prepare_next(
+        device,
+        view,
+        grid,
+        viewport,
+        tint,
+        exposure,
+        jittered_view_proj,
+    )?;
+    let pass_buffers_slot = match prepared_pass_slot.take() {
+        Some((slot, prepared_viewport)) if prepared_viewport == viewport => slot,
         Some((_, prepared_viewport)) => {
             return Err(RhiError::InvalidArgument(format!(
                 "compute scene pass viewport {}x{} does not match the render area {}x{}",
                 prepared_viewport.width, prepared_viewport.height, viewport.width, viewport.height
             )));
         }
-        None => (
-            pass_buffers.prepare_next(
-                device,
-                slot_index,
-                view,
-                viewport,
-                grid,
-                shadow_enabled,
-                point_shadow_data,
-            )?,
-            false,
-        ),
+        None => pass_buffers.prepare_next(
+            device,
+            slot_index,
+            view,
+            viewport,
+            grid,
+            shadow_enabled,
+            point_shadow_data,
+            plan,
+        )?,
     };
     Ok(PreparedFrame {
         frame_view_slot,
         pass_buffers_slot,
-        indirect_draws: indirect_draws && used_prepared,
     })
 }
 
@@ -4954,34 +6230,6 @@ fn set_scene_viewport(encoder: &RenderPassEncoder<'_>, area: Rect2D) -> Result<(
         max_depth: 1.0,
     })?;
     encoder.set_scissor(area)
-}
-
-fn encode_vertices(mesh: &RawMesh) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(mesh.vertex_count() * RawVertex::BYTES);
-    for vertex in &mesh.vertices {
-        for value in vertex.position {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        for value in vertex.normal {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        for value in vertex.uv {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    bytes
-}
-
-fn encode_indices(mesh: &RawMesh) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(mesh.index_count() * 4);
-    for index in &mesh.indices {
-        bytes.extend_from_slice(&index.to_le_bytes());
-    }
-    bytes
-}
-
-fn encode_instance_index(index: u32) -> [u8; FORWARD_SCENE_PUSH_BYTES as usize] {
-    index.to_le_bytes()
 }
 
 const SKY_PARAMETER_FIELDS: [&str; 9] = [
@@ -5211,10 +6459,14 @@ mod tests {
         RenderView {
             view_id: 0,
             view_proj: resonate_math::Mat4::IDENTITY,
+            previous_view_proj: resonate_math::Mat4::IDENTITY,
             world_position: resonate_math::Vec3::ZERO,
             clear_color: [0.0; 4],
             layer_mask: u32::MAX,
+            jitter_pixels: [0.0, 0.0],
+            previous_jitter_pixels: [0.0, 0.0],
             items: Vec::new(),
+            shadow_casters: Vec::new(),
             lights,
         }
     }

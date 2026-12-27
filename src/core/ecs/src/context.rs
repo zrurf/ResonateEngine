@@ -72,6 +72,13 @@ impl AccessSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReportedSystemError {
+    pub status: Option<i32>,
+    pub block: Option<u32>,
+    pub message: String,
+}
+
 /// Per-system execution context.
 pub struct SystemContext {
     world: WorldPtr,
@@ -81,6 +88,7 @@ pub struct SystemContext {
     phase: Phase,
     info: SystemExecutionInfo,
     extensions: Vec<Arc<dyn Any + Send + Sync>>,
+    reported_errors: Vec<ReportedSystemError>,
 }
 
 impl fmt::Debug for SystemContext {
@@ -109,11 +117,29 @@ impl SystemContext {
             phase,
             info,
             extensions,
+            reported_errors: Vec::new(),
         }
     }
 
     pub(crate) fn into_commands(self) -> CommandBuffer {
         self.commands
+    }
+
+    pub(crate) fn take_reported_errors(&mut self) -> Vec<ReportedSystemError> {
+        std::mem::take(&mut self.reported_errors)
+    }
+
+    /// Report a system failure without panicking.
+    ///
+    /// Any commands queued by the failing system are discarded by the
+    /// scheduler. In-place component writes performed before the failure may
+    /// already be visible and are not rolled back.
+    pub fn report_failure(&mut self, status: i32, block: Option<u32>, message: impl Into<String>) {
+        self.reported_errors.push(ReportedSystemError {
+            status: Some(status),
+            block,
+            message: message.into(),
+        });
     }
 
     /// Stable identifier of the executing system.
@@ -171,7 +197,19 @@ impl SystemContext {
     }
 
     /// Start a checked query with the system's declared access.
-    pub fn query(&self, filter: QueryFilter) -> Result<QueryIter<'_>, EcsError> {
+    ///
+    /// The mutable borrow prevents a second iterator from being created while
+    /// the first is alive, so query rows cannot alias each other:
+    ///
+    /// ```compile_fail
+    /// fn overlapping_queries(ctx: &mut resonate_ecs::SystemContext) {
+    ///     let first = ctx.query(resonate_ecs::QueryFilter::new()).unwrap();
+    ///     let second = ctx.query(resonate_ecs::QueryFilter::new()).unwrap();
+    ///     drop(first);
+    ///     drop(second);
+    /// }
+    /// ```
+    pub fn query(&mut self, filter: QueryFilter) -> Result<QueryIter<'_>, EcsError> {
         // SAFETY: world pointer valid for the system execution window.
         let world = unsafe { &*self.world.0 };
         for type_id in filter.with.iter().chain(filter.without.iter()) {
@@ -179,9 +217,11 @@ impl SystemContext {
                 return Err(EcsError::UnknownComponent(*type_id));
             }
         }
+        let relation_types = world.relations.keys().copied().collect();
         let access = Arc::new(QueryAccess {
             reads: self.access.reads.clone(),
             writes: self.access.writes.clone(),
+            relation_types,
             read_any: false,
         });
         // SAFETY: the context borrow keeps the world structurally stable for
@@ -190,7 +230,7 @@ impl SystemContext {
     }
 
     /// Collect matching entities in deterministic block order.
-    pub fn query_entities(&self, filter: QueryFilter) -> Result<Vec<Entity>, EcsError> {
+    pub fn query_entities(&mut self, filter: QueryFilter) -> Result<Vec<Entity>, EcsError> {
         Ok(self.query(filter)?.map(|row| row.entity()).collect())
     }
 
@@ -224,7 +264,11 @@ impl SystemContext {
             if !self.access.can_read_component(*type_id) {
                 return Err(EcsError::UndeclaredRead(*type_id));
             }
-            write_mask.push(self.access.can_write_component(*type_id));
+            let writable = self.access.can_write_component(*type_id);
+            if writable && world.relations.contains_key(type_id) {
+                return Err(EcsError::RelationRequiresCommand(*type_id));
+            }
+            write_mask.push(writable);
         }
         world.visit_blocks_with_columns(&filter, column_types, &write_mask, &mut visitor)
     }

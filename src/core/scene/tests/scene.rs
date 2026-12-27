@@ -1,4 +1,8 @@
-use resonate_ecs::World;
+use std::sync::{Arc, Mutex};
+
+use resonate_ecs::{
+    CommandBuffer, ComponentValue, EcsError, Entity, Phase, QueryFilter, SystemSpec, World,
+};
 use resonate_scene::{
     Scene, SceneError, child_of_type_id, document_root_type_id, node_meta_type_id,
 };
@@ -144,4 +148,118 @@ fn rejects_invalid_documents_without_creating_entities() {
         Err(SceneError::InvalidDocument(_))
     ));
     assert_eq!(world.entity_count(), 0);
+}
+
+fn entity_bytes(entity: Entity) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(8);
+    bytes.extend_from_slice(&entity.index().to_ne_bytes());
+    bytes.extend_from_slice(&entity.generation().to_ne_bytes());
+    bytes
+}
+
+#[test]
+fn hierarchy_relations_stay_consistent_across_reparent_despawn_and_reuse() {
+    let mut world = World::new();
+    let mut scene = Scene::new(&mut world).unwrap();
+    let commit = scene
+        .load_xml(&mut world, "test.rscene", SCENE_XML)
+        .unwrap();
+    let root = commit.root;
+    let left = scene.entity_for_key(1, "left").unwrap();
+    let right = scene.entity_for_key(1, "right").unwrap();
+    let grandchild = scene.entity_for_key(1, "grandchild").unwrap();
+    let components = scene.components();
+
+    let mut buffer = CommandBuffer::new();
+    buffer.set_component(
+        left,
+        ComponentValue::new(components.child_of, entity_bytes(right)),
+    );
+    buffer.set_component(
+        left,
+        ComponentValue::new(components.node_order, 9u32.to_ne_bytes().to_vec()),
+    );
+    let result = world.commit_one(&mut buffer);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(scene.parent(&world, left), Some(right));
+    assert_eq!(scene.children(&world, root), vec![right]);
+    assert_eq!(scene.children(&world, right), vec![grandchild, left]);
+
+    // Raw component/block writes cannot desynchronize the reverse relation index.
+    let errors = Arc::new(Mutex::new(Vec::<EcsError>::new()));
+    let captured = Arc::clone(&errors);
+    let replacement = entity_bytes(root);
+    world
+        .add_system(
+            SystemSpec::new("scene.reject-bypass", Phase::Update)
+                .reads(components.child_of)
+                .writes(components.child_of),
+            move |ctx| {
+                if let Err(error) = ctx.write_component(left, components.child_of, &replacement) {
+                    captured.lock().unwrap().push(error);
+                }
+                match ctx.query(QueryFilter::new().with(components.child_of)) {
+                    Ok(iter) => {
+                        for mut row in iter {
+                            if let Err(error) = row.write(components.child_of, &replacement) {
+                                captured.lock().unwrap().push(error);
+                            }
+                        }
+                    }
+                    Err(error) => captured.lock().unwrap().push(error),
+                }
+                let visit = ctx.visit_query_blocks(
+                    QueryFilter::new().with(components.child_of),
+                    &[components.child_of],
+                    |_| panic!("relation columns must not be exposed as writable blocks"),
+                );
+                if let Err(error) = visit {
+                    captured.lock().unwrap().push(error);
+                }
+            },
+        )
+        .unwrap();
+    let run = world.run_phase(Phase::Update, None).unwrap();
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    let errors = errors.lock().unwrap();
+    assert_eq!(errors.len(), 5);
+    assert!(
+        errors
+            .iter()
+            .all(|error| *error == EcsError::RelationRequiresCommand(components.child_of))
+    );
+    assert_eq!(scene.parent(&world, left), Some(right));
+    assert_eq!(scene.children(&world, root), vec![right]);
+
+    // Removing the parent detaches surviving children and clears reverse entries.
+    let mut buffer = CommandBuffer::new();
+    buffer.despawn(right);
+    let result = world.commit_one(&mut buffer);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(!world.is_alive(right));
+    assert_eq!(scene.parent(&world, left), None);
+    assert_eq!(scene.parent(&world, grandchild), None);
+    assert!(world.component_bytes(left, components.child_of).is_none());
+    assert!(
+        world
+            .component_bytes(grandchild, components.child_of)
+            .is_none()
+    );
+    assert!(world.relations_of(components.child_of, right).is_empty());
+    assert!(scene.children(&world, right).is_empty());
+
+    // Reusing the freed slot must not resurrect the old parent handle.
+    let mut buffer = CommandBuffer::new();
+    buffer.spawn([ComponentValue::new(
+        components.node_order,
+        0u32.to_ne_bytes().to_vec(),
+    )]);
+    let result = world.commit_one(&mut buffer);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let reused = result.spawned[0];
+    assert_eq!(reused.index(), right.index());
+    assert_ne!(reused, right);
+    assert_eq!(scene.parent(&world, left), None);
+    assert_eq!(scene.parent(&world, grandchild), None);
+    assert!(scene.children(&world, reused).is_empty());
 }

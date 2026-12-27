@@ -30,7 +30,8 @@ pub use windows::{WindowDesc, WindowsPlatform};
 mod android;
 #[cfg(target_os = "android")]
 pub use android::{
-    ANDROID_LOG_ERROR, ANDROID_LOG_INFO, AndroidPlatform, android_jstring_to_string, android_log,
+    ANDROID_LOG_ERROR, ANDROID_LOG_INFO, ANDROID_LOG_WARN, AndroidPlatform,
+    android_jstring_to_string, android_log,
 };
 
 /// Monotonic platform timestamp in nanoseconds.

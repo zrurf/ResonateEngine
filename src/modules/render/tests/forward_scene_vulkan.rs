@@ -492,6 +492,7 @@ fn run_forward_scene_vulkan_case(
             bounds_center: Vec3::ZERO,
             bounds_radius: 1.0,
             flags: 0,
+            previous_transform: resonate_math::Mat4::IDENTITY,
         },
         RenderItem {
             entity: 2,
@@ -501,8 +502,28 @@ fn run_forward_scene_vulkan_case(
             bounds_center: Vec3::new(-0.825, 0.0, 0.5),
             bounds_radius: 0.5,
             flags: 0,
+            previous_transform: resonate_math::Mat4::IDENTITY,
         },
     ];
+    // A second instance of the secondary mesh/material with a distinct
+    // transform proves per-item firstInstance indexing inside one material
+    // batch; its batch has two commands but still submits one draw call.
+    let translated_secondary = Mat4::from_trs(
+        Vec3::new(1.55, -0.15, 0.0),
+        resonate_math::Quat::IDENTITY,
+        Vec3::new(1.0, 1.0, 1.0),
+    )
+    .unwrap();
+    items.push(RenderItem {
+        entity: 4,
+        mesh_asset_id: 2,
+        material_asset_id: 2,
+        transform: translated_secondary,
+        bounds_center: Vec3::new(0.725, -0.15, 0.5),
+        bounds_radius: 0.5,
+        flags: 0,
+        previous_transform: translated_secondary,
+    });
     if gpu_visibility_cull {
         // Geometry covers the screen center, but its bounding sphere lies far
         // outside the view frustum. If GPU culling fails to zero instanceCount,
@@ -515,8 +536,10 @@ fn run_forward_scene_vulkan_case(
             bounds_center: Vec3::new(100.0, 100.0, 0.0),
             bounds_radius: 1.0,
             flags: 0,
+            previous_transform: resonate_math::Mat4::IDENTITY,
         });
     }
+    let uploaded_instances = items.len();
     renderer.set_frame_packet(RenderFramePacket {
         frame_number: 1,
         time_seconds: 0.0,
@@ -529,12 +552,16 @@ fn run_forward_scene_vulkan_case(
             clear_color: [0.0; 4],
             layer_mask: u32::MAX,
             items,
+            shadow_casters: Vec::new(),
             lights: vec![RenderLight::Point {
                 position: Vec3::new(0.0, 0.0, 1.0),
                 radius: 2.0,
                 color: Vec3::new(0.0, 0.0, 1.0),
                 intensity: 2.0,
             }],
+            previous_view_proj: Mat4::IDENTITY,
+            jitter_pixels: [0.0, 0.0],
+            previous_jitter_pixels: [0.0, 0.0],
         }],
         stats: RenderExtractStats::default(),
     });
@@ -557,6 +584,27 @@ fn run_forward_scene_vulkan_case(
         device.wait_fence(fence, value).unwrap();
     }
     frame.destroy(&device).unwrap();
+    let submission = renderer.submission_stats();
+    assert_eq!(
+        submission.scene_batches, 2,
+        "two materials must collapse into two batches regardless of instance count"
+    );
+    assert_eq!(submission.forward_draw_calls, 2);
+    assert_eq!(submission.material_binds, 2);
+    assert_eq!(
+        submission.depth_prepass_draw_calls,
+        u32::from(depth_prepass)
+    );
+    assert_eq!(
+        submission.scene_draw_calls,
+        2 + u32::from(depth_prepass),
+        "forward batches plus the single depth-prepass batch"
+    );
+    assert_eq!(submission.instances_uploaded, uploaded_instances);
+    assert_eq!(
+        submission.scene_instance_capacity,
+        resonate_render::pipeline::FORWARD_DEFAULT_SCENE_INSTANCE_CAPACITY
+    );
 
     let readback_size = 64u64 * 64 * 4;
     let readback = device
@@ -644,6 +692,16 @@ fn run_forward_scene_vulkan_case(
         assert!(
             secondary_pixel[1] > secondary_pixel[0].saturating_add(30),
             "secondary material should switch material bindings: {secondary_pixel:?}"
+        );
+        let translated = ((32 * 64 + 55) * 4) as usize;
+        let translated_pixel = &mapping[translated..translated + 4];
+        assert!(
+            translated_pixel[1] > 40,
+            "translated secondary instance should render green: {translated_pixel:?}"
+        );
+        assert!(
+            translated_pixel[1] > translated_pixel[0].saturating_add(30),
+            "second material group instance should share its material binding: {translated_pixel:?}"
         );
     }
     device.destroy_fence(fence).unwrap();

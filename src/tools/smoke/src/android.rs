@@ -14,6 +14,7 @@ use crate::window_preview::ColorPipelineRequest;
 use crate::window_preview::IblMode;
 use crate::window_preview::PointShadowMode;
 use crate::window_preview::PreviewOptions;
+use crate::window_preview::ShadowCascadesOption;
 use crate::window_preview::SkyMode;
 use crate::window_preview::SsaoMode;
 use crate::window_preview::renderer;
@@ -46,6 +47,8 @@ impl AndroidEngineRunner for SmokeRunner {
             // mapping, and dynamic resolution so a 60 fps target is met by
             // scaling instead of stalling at 30 fps.
             antialias: AntialiasMode::Auto,
+            shadow_cascades: ShadowCascadesOption::Default,
+            shadow_map_size: None,
             color_pipeline: ColorPipelineRequest::Auto,
             sky: SkyMode::Auto,
             ibl: IblMode::Auto,

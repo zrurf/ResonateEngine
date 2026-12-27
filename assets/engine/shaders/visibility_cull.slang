@@ -7,6 +7,10 @@ struct InstanceData {
     float4 model1;
     float4 model2;
     float4 model3;
+    float4 previousModel0;
+    float4 previousModel1;
+    float4 previousModel2;
+    float4 previousModel3;
     float4 bounds;
 };
 
@@ -62,7 +66,10 @@ void csCullInstances(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThread
         return;
     }
 
-    InstanceData instance = sceneInstances[index];
+    // Commands are grouped by material rather than instance order, so the
+    // indirect command stores the scene-instance index in firstInstance.
+    uint sceneIndex = indirectCommands[index * 5u + 4u];
+    InstanceData instance = sceneInstances[sceneIndex];
     bool visible = true;
     float radius = instance.bounds.w;
     if (radius > 0.0) {

@@ -8,7 +8,10 @@ use resonate_schemas::RegistryError;
 use thiserror::Error;
 
 use super::components::{RenderExtractComponents, register_render_extract_components};
-use super::packet::{RenderExtractRequest, RenderFramePacket, extract_frame, extract_from_context};
+use super::packet::{
+    ExtractHistory, RenderExtractRequest, RenderFramePacket, extract_from_context,
+    extract_with_history,
+};
 
 /// Errors from setting up or running the RenderExtract system.
 #[derive(Debug, Error)]
@@ -22,6 +25,7 @@ pub enum RenderExtractError {
 struct ExtractorShared {
     request: RenderExtractRequest,
     packet: RenderFramePacket,
+    history: ExtractHistory,
 }
 
 /// Owns RenderExtract components, the scheduled ECS system, and the latest
@@ -49,6 +53,7 @@ impl RenderExtractor {
             shared: Arc::new(Mutex::new(ExtractorShared {
                 request: RenderExtractRequest::default(),
                 packet: RenderFramePacket::default(),
+                history: ExtractHistory::default(),
             })),
         })
     }
@@ -71,11 +76,9 @@ impl RenderExtractor {
             let mut guard = shared.lock();
             let mut request = guard.request;
             request.frame_number = context.frame_number();
-            match extract_from_context(context, &components, &request) {
+            match extract_from_context(context, &components, &request, &mut guard.history) {
                 Ok(packet) => guard.packet = packet,
-                Err(error) => {
-                    panic!("RenderExtract query failed: {error}");
-                }
+                Err(error) => panic!("RenderExtract query failed: {error}"),
             }
         })?)
     }
@@ -97,7 +100,8 @@ impl RenderExtractor {
     /// Run extraction immediately against `world` and update the shared packet.
     pub fn extract_now(&self, world: &World) -> RenderFramePacket {
         let mut guard = self.shared.lock();
-        let packet = extract_frame(world, &self.components, &guard.request);
+        let request = guard.request;
+        let packet = extract_with_history(world, &self.components, &request, &mut guard.history);
         guard.packet = packet.clone();
         packet
     }

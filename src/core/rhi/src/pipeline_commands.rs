@@ -14,7 +14,7 @@ use crate::state::{
 };
 use crate::types::{
     BufferUsage, CommandListState, DispatchCommand, DrawCommand, IndexFormat, IndirectDispatch,
-    IndirectDraw, IndirectDrawKind, RecordedCommand, Rect2D, Viewport,
+    IndirectDraw, IndirectDrawBatch, IndirectDrawKind, RecordedCommand, Rect2D, Viewport,
 };
 
 impl Device {
@@ -777,6 +777,50 @@ impl Device {
         offset: u64,
         indexed: bool,
     ) -> Result<(), RhiError> {
+        let argument_size = if indexed { 20 } else { 16 };
+        self.record_indirect_draw(list, buffer, offset, 1, argument_size, indexed, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn command_draw_indirect_batch(
+        &self,
+        list: CommandListHandle,
+        buffer: BufferHandle,
+        offset: u64,
+        count: u32,
+        stride: u32,
+        indexed: bool,
+    ) -> Result<(), RhiError> {
+        if count == 0 {
+            return Err(RhiError::InvalidArgument(
+                "indirect draw count must be greater than zero".to_string(),
+            ));
+        }
+        let argument_size = if indexed { 20 } else { 16 };
+        if u64::from(stride) < argument_size {
+            return Err(RhiError::InvalidArgument(format!(
+                "indirect draw stride {stride} is smaller than the {argument_size}-byte argument"
+            )));
+        }
+        if !stride.is_multiple_of(4) {
+            return Err(RhiError::InvalidArgument(
+                "indirect draw stride must be a multiple of 4".to_string(),
+            ));
+        }
+        self.record_indirect_draw(list, buffer, offset, count, stride, indexed, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_indirect_draw(
+        &self,
+        list: CommandListHandle,
+        buffer: BufferHandle,
+        offset: u64,
+        count: u32,
+        stride: u32,
+        indexed: bool,
+        batched: bool,
+    ) -> Result<(), RhiError> {
         let state = self.lock_state();
         let (command_list, _) = require_render_encoder(&state, list, "draw_indirect")?;
         let pipeline_handle = command_list
@@ -814,7 +858,7 @@ impl Device {
             ));
         }
         let argument_size = if indexed { 20 } else { 16 };
-        validate_indirect_argument_buffer(&state, buffer, offset, argument_size)?;
+        validate_indirect_argument_batch(&state, buffer, offset, count, stride, argument_size)?;
         let kind = if indexed {
             IndirectDrawKind::DrawIndexed
         } else {
@@ -822,20 +866,37 @@ impl Device {
         };
         drop(state);
         if let Some(backend) = &self.backend_device {
-            backend.command_draw_indirect(list, buffer, offset, indexed)?;
+            if batched {
+                backend
+                    .command_draw_indirect_batch(list, buffer, offset, count, stride, indexed)?;
+            } else {
+                backend.command_draw_indirect(list, buffer, offset, indexed)?;
+            }
         }
         let mut state = self.lock_state();
         let command_list = state
             .command_lists
             .get_mut(list)
             .expect("validated command list remains present");
-        command_list
-            .commands
-            .push(RecordedCommand::DrawIndirect(IndirectDraw {
-                kind,
-                buffer,
-                offset,
-            }));
+        if batched {
+            command_list
+                .commands
+                .push(RecordedCommand::DrawIndirectBatch(IndirectDrawBatch {
+                    kind,
+                    buffer,
+                    offset,
+                    count,
+                    stride,
+                }));
+        } else {
+            command_list
+                .commands
+                .push(RecordedCommand::DrawIndirect(IndirectDraw {
+                    kind,
+                    buffer,
+                    offset,
+                }));
+        }
         Ok(())
     }
 
@@ -907,6 +968,24 @@ fn validate_indirect_argument_buffer(
     offset: u64,
     argument_size: u64,
 ) -> Result<(), RhiError> {
+    validate_indirect_argument_batch(
+        state,
+        buffer,
+        offset,
+        1,
+        argument_size as u32,
+        argument_size,
+    )
+}
+
+fn validate_indirect_argument_batch(
+    state: &DeviceState,
+    buffer: BufferHandle,
+    offset: u64,
+    count: u32,
+    stride: u32,
+    argument_size: u64,
+) -> Result<(), RhiError> {
     let desc = state
         .buffers
         .get(buffer)
@@ -923,9 +1002,28 @@ fn validate_indirect_argument_buffer(
             "indirect argument offset must be a multiple of 4".to_string(),
         ));
     }
-    let end = offset.checked_add(argument_size).ok_or_else(|| {
-        RhiError::InvalidArgument("indirect argument range overflows u64".to_string())
-    })?;
+    if count == 0 {
+        return Err(RhiError::InvalidArgument(
+            "indirect draw count must be greater than zero".to_string(),
+        ));
+    }
+    if u64::from(stride) < argument_size {
+        return Err(RhiError::InvalidArgument(format!(
+            "indirect draw stride {stride} is smaller than the {argument_size}-byte argument"
+        )));
+    }
+    if !stride.is_multiple_of(4) {
+        return Err(RhiError::InvalidArgument(
+            "indirect draw stride must be a multiple of 4".to_string(),
+        ));
+    }
+    let spacing = u64::from(count - 1).checked_mul(u64::from(stride));
+    let end = spacing
+        .and_then(|spacing| offset.checked_add(spacing))
+        .and_then(|last| last.checked_add(argument_size))
+        .ok_or_else(|| {
+            RhiError::InvalidArgument("indirect argument range overflows u64".to_string())
+        })?;
     if end > desc.size {
         return Err(RhiError::InvalidArgument(format!(
             "indirect argument range [{offset}, {end}) exceeds buffer size {}",

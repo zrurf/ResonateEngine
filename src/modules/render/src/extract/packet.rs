@@ -1,5 +1,7 @@
 //! RenderExtract frame packet and CPU visibility pass.
 
+use std::collections::BTreeMap;
+
 use resonate_ecs::{EcsError, Entity, QueryFilter, SystemContext, World};
 use resonate_math::{Mat4, Vec3, Vec4};
 
@@ -42,18 +44,51 @@ pub struct RenderExtractStats {
     pub culled_item_count: usize,
     pub directional_light_count: usize,
     pub point_light_count: usize,
+    /// Mesh instances kept for shadow rendering, including off-camera casters.
+    pub shadow_caster_count: usize,
 }
 
 /// One camera/view packet entry with CPU-filtered render items and lights.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderView {
     pub view_id: u32,
+    /// Current unjittered view-projection matrix.
     pub view_proj: Mat4,
+    /// Previous frame's unjittered view-projection matrix, or `view_proj` on
+    /// a history reset / first frame.
+    pub previous_view_proj: Mat4,
     pub world_position: Vec3,
     pub clear_color: [f32; 4],
     pub layer_mask: u32,
+    /// Subpixel jitter for this frame in framebuffer pixels, centered in
+    /// `[-0.5, 0.5)` and applied only when a temporal AA consumer asks for it.
+    pub jitter_pixels: [f32; 2],
+    /// Subpixel jitter of the previous frame for temporal reprojection.
+    pub previous_jitter_pixels: [f32; 2],
+    /// Camera-visible items, already frustum culled and layer filtered.
     pub items: Vec<RenderItem>,
+    /// Shadow-casting items for this view. This includes visible items with
+    /// `MESH_INSTANCE_CAST_SHADOW` plus casters outside the camera frustum so
+    /// their shadows still reach visible receivers.
+    pub shadow_casters: Vec<RenderItem>,
     pub lights: Vec<RenderLight>,
+}
+
+impl RenderView {
+    /// View-projection with this frame's subpixel jitter applied in clip space.
+    pub fn jittered_view_proj(&self, width: u32, height: u32) -> Mat4 {
+        apply_view_jitter(self.view_proj, self.jitter_pixels, width, height)
+    }
+
+    /// Previous frame's view-projection with its jitter applied in clip space.
+    pub fn previous_jittered_view_proj(&self, width: u32, height: u32) -> Mat4 {
+        apply_view_jitter(
+            self.previous_view_proj,
+            self.previous_jitter_pixels,
+            width,
+            height,
+        )
+    }
 }
 
 /// One visible mesh instance reference for rendering.
@@ -63,6 +98,9 @@ pub struct RenderItem {
     pub mesh_asset_id: u64,
     pub material_asset_id: u64,
     pub transform: Mat4,
+    /// Previous frame's transform for this entity; falls back to `transform`
+    /// for new entities and history resets.
+    pub previous_transform: Mat4,
     pub bounds_center: Vec3,
     pub bounds_radius: f32,
     pub flags: u32,
@@ -86,20 +124,39 @@ pub enum RenderLight {
 
 #[derive(Debug, Default)]
 struct SceneSnapshot {
-    cameras: Vec<CameraComponent>,
+    cameras: Vec<(Entity, CameraComponent)>,
     meshes: Vec<(Entity, MeshInstanceComponent)>,
     directional_lights: Vec<DirectionalLightComponent>,
     point_lights: Vec<PointLightComponent>,
 }
 
+/// Cross-frame state kept by a stateful extractor for temporal contracts.
+#[derive(Debug, Default)]
+pub(crate) struct ExtractHistory {
+    last_frame_number: Option<u64>,
+    last_cameras: Vec<u64>,
+    last_view_projs: Vec<Mat4>,
+    last_jitters: Vec<[f32; 2]>,
+    last_transforms: BTreeMap<u64, Mat4>,
+    jitter_counter: u64,
+}
+
 type ComponentVisitor<'a> = dyn FnMut(Entity, &[u8]) -> Result<(), EcsError> + 'a;
 
 trait ComponentSource {
-    fn for_each(&self, type_id: u64, visitor: &mut ComponentVisitor<'_>) -> Result<(), EcsError>;
+    fn for_each(
+        &mut self,
+        type_id: u64,
+        visitor: &mut ComponentVisitor<'_>,
+    ) -> Result<(), EcsError>;
 }
 
-impl ComponentSource for World {
-    fn for_each(&self, type_id: u64, visitor: &mut ComponentVisitor<'_>) -> Result<(), EcsError> {
+impl ComponentSource for &World {
+    fn for_each(
+        &mut self,
+        type_id: u64,
+        visitor: &mut ComponentVisitor<'_>,
+    ) -> Result<(), EcsError> {
         let filter = QueryFilter::new().with(type_id);
         for row in self.query(&filter) {
             let bytes = row.read(type_id)?;
@@ -109,10 +166,14 @@ impl ComponentSource for World {
     }
 }
 
-struct ContextSource<'a>(&'a SystemContext);
+struct ContextSource<'a>(&'a mut SystemContext);
 
 impl ComponentSource for ContextSource<'_> {
-    fn for_each(&self, type_id: u64, visitor: &mut ComponentVisitor<'_>) -> Result<(), EcsError> {
+    fn for_each(
+        &mut self,
+        type_id: u64,
+        visitor: &mut ComponentVisitor<'_>,
+    ) -> Result<(), EcsError> {
         let filter = QueryFilter::new().with(type_id);
         for row in self.0.query(filter)? {
             let bytes = row.read(type_id)?;
@@ -123,13 +184,13 @@ impl ComponentSource for ContextSource<'_> {
 }
 
 fn collect_scene(
-    source: &dyn ComponentSource,
+    source: &mut dyn ComponentSource,
     components: &RenderExtractComponents,
 ) -> Result<SceneSnapshot, EcsError> {
     let mut scene = SceneSnapshot::default();
-    source.for_each(components.camera, &mut |_, bytes| {
+    source.for_each(components.camera, &mut |entity, bytes| {
         if let Some(camera) = CameraComponent::decode(bytes) {
-            scene.cameras.push(camera);
+            scene.cameras.push((entity, camera));
         }
         Ok(())
     })?;
@@ -154,7 +215,11 @@ fn collect_scene(
     Ok(scene)
 }
 
-fn build_packet(scene: SceneSnapshot, request: &RenderExtractRequest) -> RenderFramePacket {
+fn build_packet(
+    scene: SceneSnapshot,
+    request: &RenderExtractRequest,
+    history: &mut ExtractHistory,
+) -> RenderFramePacket {
     let mut views = Vec::new();
     let mut stats = RenderExtractStats {
         item_count: scene.meshes.len(),
@@ -162,32 +227,83 @@ fn build_packet(scene: SceneSnapshot, request: &RenderExtractRequest) -> RenderF
         point_light_count: scene.point_lights.len(),
         ..Default::default()
     };
-    for (view_index, camera) in scene.cameras.iter().enumerate() {
-        if camera.flags & CAMERA_FLAG_DISABLED != 0 {
-            continue;
-        }
+    let active_cameras: Vec<(u64, CameraComponent)> = scene
+        .cameras
+        .iter()
+        .filter(|(_, camera)| camera.flags & CAMERA_FLAG_DISABLED == 0)
+        .map(|(entity, camera)| (entity.to_raw(), *camera))
+        .collect();
+    let camera_ids: Vec<u64> = active_cameras.iter().map(|(id, _)| *id).collect();
+    let frame_continuous = history
+        .last_frame_number
+        .is_some_and(|previous| request.frame_number == previous.wrapping_add(1));
+    let mut reset = request.reset_history
+        || !frame_continuous
+        || history.last_cameras != camera_ids
+        || history.last_view_projs.len() != active_cameras.len()
+        || history.last_jitters.len() != active_cameras.len();
+    if reset {
+        history.jitter_counter = 0;
+    }
+    let sample_index = history.jitter_counter.saturating_add(1);
+    let jitter = halton_jitter(sample_index);
+    for (view_index, (_, camera)) in active_cameras.iter().enumerate() {
         let frustum = Frustum::from_view_proj(camera.view_proj);
+        let previous_view_proj = if reset {
+            camera.view_proj
+        } else {
+            history
+                .last_view_projs
+                .get(view_index)
+                .copied()
+                .unwrap_or(camera.view_proj)
+        };
+        let previous_jitter = if reset {
+            jitter
+        } else {
+            history
+                .last_jitters
+                .get(view_index)
+                .copied()
+                .unwrap_or(jitter)
+        };
         let mut items = Vec::new();
+        let mut shadow_casters = Vec::new();
         for (entity, mesh) in &scene.meshes {
-            if !mesh.is_visible()
-                || (mesh.layer_mask & camera.layer_mask) == 0
-                || (mesh.bounds_radius > 0.0
-                    && !frustum.intersects_sphere(mesh.bounds_center, mesh.bounds_radius))
-            {
-                stats.culled_item_count += 1;
-                continue;
-            }
-            items.push(RenderItem {
-                entity: entity.to_raw(),
+            let visible = mesh.is_visible() && (mesh.layer_mask & camera.layer_mask) != 0;
+            let in_frustum = mesh.bounds_radius <= 0.0
+                || frustum.intersects_sphere(mesh.bounds_center, mesh.bounds_radius);
+            let raw_entity = entity.to_raw();
+            let previous_transform = if reset {
+                mesh.model
+            } else {
+                history
+                    .last_transforms
+                    .get(&raw_entity)
+                    .copied()
+                    .unwrap_or(mesh.model)
+            };
+            let item = RenderItem {
+                entity: raw_entity,
                 mesh_asset_id: mesh.mesh_asset_id,
                 material_asset_id: mesh.material_asset_id,
                 transform: mesh.model,
+                previous_transform,
                 bounds_center: mesh.bounds_center,
                 bounds_radius: mesh.bounds_radius,
                 flags: mesh.flags,
-            });
-            stats.visible_item_count += 1;
+            };
+            if visible && in_frustum {
+                items.push(item);
+                stats.visible_item_count += 1;
+            } else {
+                stats.culled_item_count += 1;
+            }
+            if visible && mesh.flags & crate::extract::MESH_INSTANCE_CAST_SHADOW != 0 {
+                shadow_casters.push(item);
+            }
         }
+        stats.shadow_caster_count += shadow_casters.len();
         let mut lights =
             Vec::with_capacity(scene.directional_lights.len() + scene.point_lights.len());
         for light in &scene.directional_lights {
@@ -208,43 +324,207 @@ fn build_packet(scene: SceneSnapshot, request: &RenderExtractRequest) -> RenderF
         views.push(RenderView {
             view_id: view_index as u32,
             view_proj: camera.view_proj,
+            previous_view_proj,
             world_position: camera.world_position,
             clear_color: camera.clear_color,
             layer_mask: camera.layer_mask,
+            jitter_pixels: jitter,
+            previous_jitter_pixels: previous_jitter,
             items,
+            shadow_casters,
             lights,
         });
     }
     stats.view_count = views.len();
+    if !views.is_empty() {
+        // A reset is derived from the history contract; explicit requests are
+        // always preserved so consumers see why history must be discarded.
+        if request.reset_history {
+            reset = true;
+        }
+        history.jitter_counter = sample_index;
+    }
+    history.last_frame_number = Some(request.frame_number);
+    history.last_cameras = camera_ids;
+    history.last_view_projs = views.iter().map(|view| view.view_proj).collect();
+    history.last_jitters = views.iter().map(|view| view.jitter_pixels).collect();
+    history.last_transforms = scene
+        .meshes
+        .iter()
+        .map(|(entity, mesh)| (entity.to_raw(), mesh.model))
+        .collect();
     RenderFramePacket {
         frame_number: request.frame_number,
         time_seconds: request.time_seconds,
         delta_seconds: request.delta_seconds,
-        reset_history: request.reset_history,
+        reset_history: reset,
         views,
         stats,
     }
 }
 
-/// Run RenderExtract directly against an ECS world.
+/// First `index` (1-based) sample of the Van der Corput radical inverse in
+/// `base`, in `[0, 1)`. Index zero returns zero.
+pub fn halton(mut index: u64, base: u32) -> f32 {
+    if base < 2 {
+        return 0.0;
+    }
+    let base_u64 = u64::from(base);
+    let mut result = 0.0f32;
+    let mut fraction = 1.0f32;
+    while index > 0 {
+        fraction /= base as f32;
+        result += fraction * (index % base_u64) as f32;
+        index /= base_u64;
+    }
+    result
+}
+
+/// Centered Halton(2, 3) subpixel jitter in framebuffer pixels, in
+/// `[-0.5, 0.5)`.
+pub fn halton_jitter(index: u64) -> [f32; 2] {
+    [halton(index, 2) - 0.5, halton(index, 3) - 0.5]
+}
+
+/// Apply a subpixel jitter given in framebuffer pixels to a clip-space
+/// view-projection matrix. Positive x/y move the rendered image right/down.
+pub fn apply_view_jitter(
+    view_proj: Mat4,
+    jitter_pixels: [f32; 2],
+    width: u32,
+    height: u32,
+) -> Mat4 {
+    if !jitter_pixels[0].is_finite() || !jitter_pixels[1].is_finite() || width == 0 || height == 0 {
+        return view_proj;
+    }
+    let jx = jitter_pixels[0] * 2.0 / width as f32;
+    let jy = jitter_pixels[1] * 2.0 / height as f32;
+    let jittered = view_proj.cols.map(|column| {
+        Vec4::new(
+            column.x + jx * column.w,
+            column.y + jy * column.w,
+            column.z,
+            column.w,
+        )
+    });
+    Mat4::from_cols(jittered[0], jittered[1], jittered[2], jittered[3])
+}
+
+/// Project a world position into normalized frame-buffer UV coordinates
+/// `[0, 1]` with `(0, 0)` at the top-left, matching the motion-vector shader.
+pub fn projected_uv(view_proj: Mat4, world_position: Vec3) -> Option<[f32; 2]> {
+    let clip = view_proj.mul_vec4(Vec4::from_vec3(world_position, 1.0));
+    if clip.w <= 1.0e-6 || !clip.w.is_finite() {
+        return None;
+    }
+    let uv = [clip.x / clip.w * 0.5 + 0.5, clip.y / clip.w * 0.5 + 0.5];
+    if uv[0].is_finite() && uv[1].is_finite() {
+        Some(uv)
+    } else {
+        None
+    }
+}
+
+/// Framebuffer UV of a local-space point after the model and unjittered
+/// view-projection transforms plus the subpixel jitter offset.
+pub fn jittered_point_uv(
+    view_proj: Mat4,
+    jitter_pixels: [f32; 2],
+    transform: Mat4,
+    local_position: Vec3,
+    width: u32,
+    height: u32,
+) -> Option<[f32; 2]> {
+    let world = transform.transform_point(local_position);
+    let uv = projected_uv(view_proj, world)?;
+    let width = width.max(1) as f32;
+    let height = height.max(1) as f32;
+    Some([
+        uv[0] + jitter_pixels[0] / width,
+        uv[1] + jitter_pixels[1] / height,
+    ])
+}
+
+/// CPU reference for the motion-vector prepass convention: previous frame UV
+/// minus current frame UV, both including their respective subpixel jitters,
+/// so adding the result to the current pixel UV lands on the previous frame's
+/// sampling position.
+#[allow(clippy::too_many_arguments)]
+pub fn motion_vector_uv(
+    current_view_proj: Mat4,
+    previous_view_proj: Mat4,
+    current_jitter_pixels: [f32; 2],
+    previous_jitter_pixels: [f32; 2],
+    current_transform: Mat4,
+    previous_transform: Mat4,
+    local_position: Vec3,
+    width: u32,
+    height: u32,
+) -> [f32; 2] {
+    let current = jittered_point_uv(
+        current_view_proj,
+        current_jitter_pixels,
+        current_transform,
+        local_position,
+        width,
+        height,
+    );
+    let previous = jittered_point_uv(
+        previous_view_proj,
+        previous_jitter_pixels,
+        previous_transform,
+        local_position,
+        width,
+        height,
+    );
+    match (previous, current) {
+        (Some(previous), Some(current)) => {
+            let motion = [previous[0] - current[0], previous[1] - current[1]];
+            if motion[0].is_finite() && motion[1].is_finite() {
+                motion
+            } else {
+                [0.0, 0.0]
+            }
+        }
+        _ => [0.0, 0.0],
+    }
+}
+
+/// Run RenderExtract directly against an ECS world without cross-frame state.
 pub fn extract_frame(
     world: &World,
     components: &RenderExtractComponents,
     request: &RenderExtractRequest,
 ) -> RenderFramePacket {
-    match collect_scene(world, components) {
-        Ok(scene) => build_packet(scene, request),
+    let mut source = world;
+    let mut history = ExtractHistory::default();
+    match collect_scene(&mut source, components) {
+        Ok(scene) => build_packet(scene, request, &mut history),
         Err(_) => RenderFramePacket::default(),
     }
 }
 
 pub(crate) fn extract_from_context(
-    context: &SystemContext,
+    context: &mut SystemContext,
     components: &RenderExtractComponents,
     request: &RenderExtractRequest,
+    history: &mut ExtractHistory,
 ) -> Result<RenderFramePacket, EcsError> {
-    let scene = collect_scene(&ContextSource(context), components)?;
-    Ok(build_packet(scene, request))
+    let scene = collect_scene(&mut ContextSource(context), components)?;
+    Ok(build_packet(scene, request, history))
+}
+
+pub(crate) fn extract_with_history(
+    world: &World,
+    components: &RenderExtractComponents,
+    request: &RenderExtractRequest,
+    history: &mut ExtractHistory,
+) -> RenderFramePacket {
+    let mut source = world;
+    match collect_scene(&mut source, components) {
+        Ok(scene) => build_packet(scene, request, history),
+        Err(_) => RenderFramePacket::default(),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -848,6 +848,17 @@ pub struct IndirectDraw {
     pub offset: u64,
 }
 
+/// Batched indirect draw command referencing `count` argument structs spaced
+/// by `stride` bytes starting at `offset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IndirectDrawBatch {
+    pub kind: IndirectDrawKind,
+    pub buffer: crate::BufferHandle,
+    pub offset: u64,
+    pub count: u32,
+    pub stride: u32,
+}
+
 /// Indirect dispatch command referencing argument data in a buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IndirectDispatch {
@@ -884,6 +895,7 @@ pub enum RecordedCommand {
     SetScissor(Rect2D),
     Draw(DrawCommand),
     DrawIndirect(IndirectDraw),
+    DrawIndirectBatch(IndirectDrawBatch),
     Dispatch(DispatchCommand),
     DispatchIndirect(IndirectDispatch),
     WriteTimestamp {

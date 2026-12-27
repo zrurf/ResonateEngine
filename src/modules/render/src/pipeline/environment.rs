@@ -426,7 +426,7 @@ impl SkyEnvironmentCapture {
         let grid = ClusterGrid::for_viewport(viewport);
         let slot = self
             .frame_view
-            .prepare_next(device, view, grid, viewport, [0.0; 4], 1.0)?;
+            .prepare_next(device, view, grid, viewport, [0.0; 4], 1.0, None)?;
         let data = encode_sky_parameters(&self.params_block, &self.parameters, &view.view_proj)?;
         self.params_slots[slot]
             .write_parameters(

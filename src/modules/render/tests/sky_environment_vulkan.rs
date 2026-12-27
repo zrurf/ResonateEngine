@@ -282,10 +282,14 @@ fn capture_view() -> RenderView {
     RenderView {
         view_id: 0,
         view_proj: Mat4::IDENTITY,
+        previous_view_proj: Mat4::IDENTITY,
         world_position: Vec3::new(0.0, 0.0, 3.4),
         clear_color: [0.0; 4],
         layer_mask: u32::MAX,
+        jitter_pixels: [0.0, 0.0],
+        previous_jitter_pixels: [0.0, 0.0],
         items: Vec::new(),
+        shadow_casters: Vec::new(),
         lights: vec![RenderLight::Directional {
             direction: Vec3::new(0.4, 0.8, 0.6),
             color: Vec3::new(1.0, 0.95, 0.9),

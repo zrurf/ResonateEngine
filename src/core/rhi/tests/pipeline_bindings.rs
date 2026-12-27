@@ -4,12 +4,13 @@ use resonate_rhi::{
     ClearColorValue, ColorAttachmentDesc, ColorTargetState, CommandPoolDesc, ComputePipelineDesc,
     DepthStencilAttachmentDesc, DepthStencilState as ResonateDepthState, Device, DeviceDesc,
     DispatchCommand, DrawCommand, DynamicState, FramebufferAttachment, FramebufferDesc,
-    GraphicsPipelineDesc, IndexFormat, IndirectDispatch, IndirectDraw, IndirectDrawKind, Instance,
-    InstanceDesc, MemoryKind, PipelineLayoutDesc, PipelineStage, PrimitiveState, PushConstantRange,
-    RecordedCommand, Rect2D, RenderPassBeginInfo, RenderPassDesc, RhiError, SamplerDesc,
-    ShaderModuleDesc, ShaderStage, ShaderStageFlags, TextureAspect, TextureDesc, TextureDimension,
-    TextureFormat, TextureLayout, TextureState, TextureUsage, TextureViewDesc, TextureViewType,
-    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode, Viewport,
+    GraphicsPipelineDesc, IndexFormat, IndirectDispatch, IndirectDraw, IndirectDrawBatch,
+    IndirectDrawKind, Instance, InstanceDesc, MemoryKind, PipelineLayoutDesc, PipelineStage,
+    PrimitiveState, PushConstantRange, RecordedCommand, Rect2D, RenderPassBeginInfo,
+    RenderPassDesc, RhiError, SamplerDesc, ShaderModuleDesc, ShaderStage, ShaderStageFlags,
+    TextureAspect, TextureDesc, TextureDimension, TextureFormat, TextureLayout, TextureState,
+    TextureUsage, TextureViewDesc, TextureViewType, VertexAttribute, VertexBufferLayout,
+    VertexFormat, VertexStepMode, Viewport,
 };
 
 fn device() -> Device {
@@ -884,6 +885,10 @@ fn encoders_record_validated_bindings_draws_and_dispatches() {
         Err(RhiError::InvalidArgument(_))
     ));
     assert!(matches!(
+        encode.draw_indexed_indirect_batch(indirect_buffer, 0, 2, 20),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    assert!(matches!(
         encode.bind_binding_set(0, graphics_set, &[0]),
         Err(RhiError::InvalidArgument(_))
     ));
@@ -987,6 +992,9 @@ fn encoders_record_validated_bindings_draws_and_dispatches() {
     encode.draw_indirect(indirect_buffer, 0).unwrap();
     encode.draw_indirect(indirect_buffer, 48).unwrap();
     encode.draw_indexed_indirect(indirect_buffer, 4).unwrap();
+    encode
+        .draw_indexed_indirect_batch(indirect_buffer, 0, 3, 20)
+        .unwrap();
     assert!(matches!(
         encode.draw_indirect(vertex_buffer, 0),
         Err(RhiError::InvalidArgument(_))
@@ -997,6 +1005,30 @@ fn encoders_record_validated_bindings_draws_and_dispatches() {
     ));
     assert!(matches!(
         encode.draw_indexed_indirect(indirect_buffer, 48),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        encode.draw_indexed_indirect_batch(indirect_buffer, 0, 0, 20),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        encode.draw_indexed_indirect_batch(indirect_buffer, 0, 2, 16),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        encode.draw_indexed_indirect_batch(indirect_buffer, 0, 2, 22),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        encode.draw_indexed_indirect_batch(indirect_buffer, 2, 2, 20),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        encode.draw_indexed_indirect_batch(indirect_buffer, 0, 4, 20),
+        Err(RhiError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        encode.draw_indexed_indirect_batch(vertex_buffer, 0, 2, 20),
         Err(RhiError::InvalidArgument(_))
     ));
     encode.end().unwrap();
@@ -1112,6 +1144,15 @@ fn encoders_record_validated_bindings_draws_and_dispatches() {
             kind: IndirectDrawKind::DrawIndexed,
             buffer: indirect_buffer,
             offset: 4,
+        }))
+    );
+    assert!(
+        commands.contains(&RecordedCommand::DrawIndirectBatch(IndirectDrawBatch {
+            kind: IndirectDrawKind::DrawIndexed,
+            buffer: indirect_buffer,
+            offset: 0,
+            count: 3,
+            stride: 20,
         }))
     );
     assert!(

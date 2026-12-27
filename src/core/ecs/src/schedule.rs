@@ -57,6 +57,13 @@ impl Phase {
     }
 }
 
+/// Cached phase dependency plan; rebuilt only when the system set changes.
+#[derive(Debug)]
+pub(crate) struct SchedulePlan {
+    pub topo_order: Vec<SystemId>,
+    pub predecessors: BTreeMap<SystemId, BTreeSet<SystemId>>,
+}
+
 /// Immutable frame/tick metadata exposed to systems during one phase run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SystemExecutionInfo {
@@ -173,7 +180,7 @@ pub(crate) struct SystemEntry {
     pub(crate) spec: SystemSpec,
     pub(crate) runner: Mutex<SystemRunner>,
     pub(crate) commands: Mutex<CommandBuffer>,
-    pub(crate) last_error: Mutex<Option<String>>,
+    pub(crate) errors: Mutex<Vec<SystemError>>,
 }
 
 impl fmt::Debug for SystemEntry {
@@ -226,9 +233,10 @@ impl World {
                 spec,
                 runner: Mutex::new(Box::new(runner)),
                 commands: Mutex::new(CommandBuffer::new()),
-                last_error: Mutex::new(None),
+                errors: Mutex::new(Vec::new()),
             },
         );
+        self.schedule_cache.clear();
         Ok(id)
     }
 
@@ -287,58 +295,70 @@ impl World {
         if ids.is_empty() {
             return Ok(PhaseRun::default());
         }
-        let name_to_id: BTreeMap<String, SystemId> = self
-            .systems
-            .iter()
-            .map(|(id, entry)| (entry.spec.name.clone(), *id))
-            .collect();
-        // Validate ordering references resolve to existing systems in this phase.
-        for id in &ids {
-            let entry = &self.systems[id];
-            for target in entry.spec.after.iter().chain(entry.spec.before.iter()) {
-                let Some(target_id) = name_to_id.get(target) else {
-                    return Err(EcsError::UnknownSystem(target.clone()));
-                };
-                if let Some(target_entry) = self.systems.get(target_id)
-                    && target_entry.spec.phase != phase
-                    && *target_id != *id
-                {
-                    continue;
+        let plan = if let Some(plan) = self.schedule_cache.get(&phase) {
+            Arc::clone(plan)
+        } else {
+            let name_to_id: BTreeMap<String, SystemId> = self
+                .systems
+                .iter()
+                .map(|(id, entry)| (entry.spec.name.clone(), *id))
+                .collect();
+            // Validate ordering references resolve to existing systems in this phase.
+            for id in &ids {
+                let entry = &self.systems[id];
+                for target in entry.spec.after.iter().chain(entry.spec.before.iter()) {
+                    let Some(target_id) = name_to_id.get(target) else {
+                        return Err(EcsError::UnknownSystem(target.clone()));
+                    };
+                    if let Some(target_entry) = self.systems.get(target_id)
+                        && target_entry.spec.phase != phase
+                        && *target_id != *id
+                    {
+                        continue;
+                    }
                 }
             }
-        }
-        let mut successors: BTreeMap<SystemId, BTreeSet<SystemId>> = BTreeMap::new();
-        let mut predecessors: BTreeMap<SystemId, BTreeSet<SystemId>> = BTreeMap::new();
-        let mut add_edge = |from: SystemId, to: SystemId| {
-            successors.entry(from).or_default().insert(to);
-            predecessors.entry(to).or_default().insert(from);
+            let mut successors: BTreeMap<SystemId, BTreeSet<SystemId>> = BTreeMap::new();
+            let mut predecessors: BTreeMap<SystemId, BTreeSet<SystemId>> = BTreeMap::new();
+            let mut add_edge = |from: SystemId, to: SystemId| {
+                successors.entry(from).or_default().insert(to);
+                predecessors.entry(to).or_default().insert(from);
+            };
+            for (index, a_id) in ids.iter().enumerate() {
+                for b_id in ids.iter().skip(index + 1) {
+                    let a = &self.systems[a_id];
+                    let b = &self.systems[b_id];
+                    let a_before_b = a.spec.before.iter().any(|name| name == &b.spec.name)
+                        || b.spec.after.iter().any(|name| name == &a.spec.name)
+                        || emits_consumed(&a.spec, &b.spec);
+                    let b_before_a = b.spec.before.iter().any(|name| name == &a.spec.name)
+                        || a.spec.after.iter().any(|name| name == &b.spec.name)
+                        || emits_consumed(&b.spec, &a.spec);
+                    if a_before_b {
+                        add_edge(*a_id, *b_id);
+                    }
+                    if b_before_a {
+                        add_edge(*b_id, *a_id);
+                    }
+                    if !a_before_b && !b_before_a && specs_conflict(&a.spec, &b.spec) {
+                        // Canonical tie-break by ascending SystemId.
+                        add_edge(*a_id, *b_id);
+                    }
+                }
+            }
+            let topo_order = topological_order(&ids, &successors, &predecessors, &self.systems)?;
+            for id in &topo_order {
+                predecessors.entry(*id).or_default();
+            }
+            let plan = Arc::new(SchedulePlan {
+                topo_order,
+                predecessors,
+            });
+            self.schedule_cache.insert(phase, Arc::clone(&plan));
+            plan
         };
-        for (index, a_id) in ids.iter().enumerate() {
-            for b_id in ids.iter().skip(index + 1) {
-                let a = &self.systems[a_id];
-                let b = &self.systems[b_id];
-                let a_before_b = a.spec.before.iter().any(|name| name == &b.spec.name)
-                    || b.spec.after.iter().any(|name| name == &a.spec.name)
-                    || emits_consumed(&a.spec, &b.spec);
-                let b_before_a = b.spec.before.iter().any(|name| name == &a.spec.name)
-                    || a.spec.after.iter().any(|name| name == &b.spec.name)
-                    || emits_consumed(&b.spec, &a.spec);
-                if a_before_b {
-                    add_edge(*a_id, *b_id);
-                }
-                if b_before_a {
-                    add_edge(*b_id, *a_id);
-                }
-                if !a_before_b && !b_before_a && specs_conflict(&a.spec, &b.spec) {
-                    // Canonical tie-break by ascending SystemId.
-                    add_edge(*a_id, *b_id);
-                }
-            }
-        }
-        let topo_order = topological_order(&ids, &successors, &predecessors, &self.systems)?;
-        for id in &topo_order {
-            predecessors.entry(*id).or_default();
-        }
+        let topo_order = &plan.topo_order;
+        let predecessors = &plan.predecessors;
 
         if let Some(runtime) = runtime {
             let mut completed: BTreeSet<SystemId> = BTreeSet::new();
@@ -395,14 +415,14 @@ impl World {
             }
         } else {
             let world_ptr = WorldPtr(self as *mut World);
-            for system_id in &topo_order {
+            for system_id in topo_order {
                 run_system_raw(world_ptr, *system_id, info, extensions.clone());
             }
         }
 
         let mut buffers = Vec::with_capacity(topo_order.len());
         let mut errors = Vec::new();
-        for system_id in &topo_order {
+        for system_id in topo_order {
             let Some(entry) = self.systems.get(system_id) else {
                 continue;
             };
@@ -410,17 +430,11 @@ impl World {
                 let mut guard = entry.commands.lock();
                 std::mem::take(&mut *guard)
             };
-            let error = entry.last_error.lock().take();
-            if let Some(message) = error {
-                errors.push(SystemError {
-                    system: entry.spec.name.clone(),
-                    message,
-                });
-            }
+            errors.extend(std::mem::take(&mut *entry.errors.lock()));
             buffers.push(buffer);
         }
         Ok(PhaseRun {
-            executed: topo_order,
+            executed: topo_order.clone(),
             buffers,
             errors,
         })
@@ -498,16 +512,20 @@ fn run_system_raw(
     let access = Arc::new(AccessSpec::from_spec(&entry.spec));
     let mut context =
         SystemContext::new(world, access, system_id, entry.spec.phase, info, extensions);
+    entry.errors.lock().clear();
     let result = {
         let mut runner = entry.runner.lock();
         let runner = &mut *runner;
         catch_unwind(AssertUnwindSafe(|| runner(&mut context)))
     };
-    let commands = context.into_commands();
-    {
+    let reported = context.take_reported_errors();
+    let failed = result.is_err() || !reported.is_empty();
+    if !failed {
+        let commands = context.into_commands();
         let mut guard = entry.commands.lock();
         guard.commands.extend(commands.commands);
     }
+    let mut errors = entry.errors.lock();
     if let Err(payload) = result {
         let message = if let Some(text) = payload.downcast_ref::<&'static str>() {
             (*text).to_string()
@@ -516,6 +534,21 @@ fn run_system_raw(
         } else {
             "non-string panic payload".to_string()
         };
-        *entry.last_error.lock() = Some(message);
+        errors.push(SystemError {
+            system: entry.spec.name.clone(),
+            message,
+            frame_number: info.frame_number,
+            status: None,
+            block: None,
+        });
+    }
+    for error in reported {
+        errors.push(SystemError {
+            system: entry.spec.name.clone(),
+            message: error.message,
+            frame_number: info.frame_number,
+            status: error.status,
+            block: error.block,
+        });
     }
 }

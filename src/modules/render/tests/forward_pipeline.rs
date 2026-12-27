@@ -1340,3 +1340,212 @@ fn forward_pipeline_rejects_invalid_format_contracts() {
         .is_ok()
     );
 }
+
+#[test]
+fn forward_pipeline_taa_orders_motion_and_resolve_between_depth_and_tonemap() {
+    let config = ForwardPipelineConfig::new(TextureFormat::Bgra8UnormSrgb, TextureFormat::D32Float)
+        .with_path(ForwardPath::DepthPrepass)
+        .with_color_pipeline(ColorPipeline::Hdr)
+        .with_taa(true);
+    let pipeline = ForwardPipeline::build(config).unwrap();
+    assert!(pipeline.taa_enabled());
+    assert!(pipeline.config().taa);
+    let motion_pass = pipeline.motion_vector_pass().expect("motion prepass");
+    let motion_resource = pipeline.motion_vector_resource().expect("motion target");
+    let taa_pass = pipeline.taa_pass().expect("TAA pass");
+    let history = pipeline.taa_history_resource().expect("TAA history");
+    let output = pipeline.taa_output_resource().expect("TAA output");
+    let hdr = pipeline
+        .hdr_scene_color_resource()
+        .expect("HDR scene color");
+
+    let graph = pipeline.graph();
+    let viewport = ViewportExtent {
+        width: 320,
+        height: 180,
+    };
+    let caps = DeviceCaps::null();
+    let (plan, resolution) = pipeline.compile(viewport, &caps).unwrap();
+    let order: Vec<&str> = plan
+        .passes()
+        .iter()
+        .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+        .collect();
+    let position = |name: &str| {
+        order
+            .iter()
+            .position(|candidate| *candidate == name)
+            .unwrap_or_else(|| panic!("pass {name} missing from {order:?}"))
+    };
+    assert!(position("forward.depth-prepass") < position("forward.motion-vectors"));
+    assert!(position("forward.motion-vectors") < position("forward.color"));
+    assert!(position("forward.color") < position("forward.taa"));
+    assert!(position("forward.taa") < position("forward.tonemap"));
+
+    let motion = graph.pass(motion_pass).unwrap();
+    assert_eq!(
+        motion.writes,
+        vec![motion_resource, pipeline.depth_resource()]
+    );
+    let taa = graph.pass(taa_pass).unwrap();
+    assert!(taa.reads.contains(&hdr));
+    assert!(taa.reads.contains(&motion_resource));
+    assert!(taa.reads.contains(&history));
+    assert_eq!(taa.writes, vec![output]);
+    let tonemap = graph
+        .pass(pipeline.tonemap_pass().expect("HDR tonemap"))
+        .unwrap();
+    assert!(tonemap.reads.contains(&output));
+    assert!(!tonemap.reads.contains(&hdr));
+
+    assert_eq!(
+        resolution.resource_format(motion_resource),
+        Some(TextureFormat::Rg16Float)
+    );
+    assert_eq!(
+        resolution.resource_format(history),
+        Some(TextureFormat::Rgba16Float)
+    );
+    assert_eq!(
+        resolution.resource_format(output),
+        Some(TextureFormat::Rgba16Float)
+    );
+    for resource in [motion_resource, history, output] {
+        match resolution.resource_size(resource) {
+            Some(ResourceSize::TextureExtent(extent)) => {
+                assert_eq!((extent.width, extent.height), (320, 180));
+            }
+            other => panic!("unexpected temporal resource size: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn forward_pipeline_drops_taa_on_single_pass_and_ldr_paths() {
+    for config in [
+        ForwardPipelineConfig::new(TextureFormat::Bgra8UnormSrgb, TextureFormat::D32Float)
+            .with_path(ForwardPath::SinglePass)
+            .with_color_pipeline(ColorPipeline::Hdr)
+            .with_taa(true),
+        ForwardPipelineConfig::new(TextureFormat::Bgra8UnormSrgb, TextureFormat::D32Float)
+            .with_path(ForwardPath::DepthPrepass)
+            .with_color_pipeline(ColorPipeline::LdrTonemapped)
+            .with_taa(true),
+        ForwardPipelineConfig::new(TextureFormat::Bgra8UnormSrgb, TextureFormat::D32Float)
+            .with_path(ForwardPath::DepthPrepass)
+            .with_color_pipeline(ColorPipeline::LdrDirect)
+            .with_taa(true),
+    ] {
+        let pipeline = ForwardPipeline::build(config).unwrap();
+        assert!(!pipeline.config().taa);
+        assert!(!pipeline.taa_enabled());
+        assert!(pipeline.motion_vector_pass().is_none());
+        assert!(pipeline.motion_vector_resource().is_none());
+        assert!(pipeline.taa_pass().is_none());
+        assert!(pipeline.taa_history_resource().is_none());
+        assert!(pipeline.taa_output_resource().is_none());
+        let graph = pipeline.graph();
+        assert!(graph.pass_id("forward.motion-vectors").is_none());
+        assert!(graph.pass_id("forward.taa").is_none());
+    }
+}
+
+#[test]
+fn forward_pipeline_taa_feeds_bloom_and_tonemap_from_taa_output() {
+    let config = ForwardPipelineConfig::new(TextureFormat::Bgra8UnormSrgb, TextureFormat::D32Float)
+        .with_path(ForwardPath::DepthPrepass)
+        .with_color_pipeline(ColorPipeline::Hdr)
+        .with_taa(true)
+        .with_bloom(true);
+    let pipeline = ForwardPipeline::build(config).unwrap();
+    let graph = pipeline.graph();
+    let viewport = ViewportExtent {
+        width: 160,
+        height: 90,
+    };
+    let (plan, _) = pipeline.compile(viewport, &DeviceCaps::null()).unwrap();
+    let order: Vec<&str> = plan
+        .passes()
+        .iter()
+        .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+        .collect();
+    let position = |name: &str| {
+        order
+            .iter()
+            .position(|candidate| *candidate == name)
+            .unwrap()
+    };
+    assert!(position("forward.taa") < position("forward.bloom-prefilter"));
+    assert!(position("forward.bloom-composite") < position("forward.tonemap"));
+    let output = pipeline.taa_output_resource().unwrap();
+    let prefilter = graph
+        .pass(pipeline.bloom_prefilter_pass().unwrap())
+        .unwrap();
+    assert!(prefilter.reads.contains(&output));
+    let composite = graph
+        .pass(pipeline.bloom_composite_pass().unwrap())
+        .unwrap();
+    assert!(composite.reads.contains(&output));
+}
+
+#[test]
+fn forward_pipeline_csm_settings_drive_shadow_atlas_extent() {
+    for (cascade_count, map_resolution, expected_width) in
+        [(2u32, 1024u32, 2048u32), (3, 2048, 6144), (4, 2048, 8192)]
+    {
+        let config = ForwardPipelineConfig::new(TextureFormat::Bgra8Unorm, TextureFormat::D32Float)
+            .with_directional_shadow(true)
+            .with_csm_settings(resonate_render::pipeline::CsmSettings {
+                cascade_count,
+                map_resolution,
+                ..resonate_render::pipeline::CsmSettings::default()
+            });
+        let pipeline = ForwardPipeline::build(config).unwrap();
+        let shadow = pipeline.shadow_map_resource().expect("shadow atlas");
+        let graph = pipeline.graph();
+        let viewport = ViewportExtent {
+            width: 64,
+            height: 64,
+        };
+        let (plan, resolution) = pipeline.compile(viewport, &DeviceCaps::null()).unwrap();
+        assert!(plan.passes().contains(&pipeline.shadow_pass().unwrap()));
+        match resolution.resource_size(shadow) {
+            Some(ResourceSize::TextureExtent(extent)) => {
+                assert_eq!(extent.width, expected_width);
+                assert_eq!(extent.height, map_resolution);
+                assert_eq!(extent.depth, 1);
+            }
+            other => panic!("unexpected shadow atlas size: {other:?}"),
+        }
+        assert_eq!(
+            resolution.resource_format(shadow),
+            Some(TextureFormat::D32Float)
+        );
+        assert_eq!(
+            graph.resource(shadow).unwrap().kind,
+            resonate_render::graph::ResourceKind::Texture2D
+        );
+    }
+}
+
+#[test]
+fn low_end_quality_defaults_keep_single_pass_without_taa_or_bloom() {
+    let config = ForwardPipelineConfig::for_quality(
+        TextureFormat::Bgra8UnormSrgb,
+        TextureFormat::D32Float,
+        ForwardQuality::Low,
+    );
+    assert_eq!(config.path, ForwardPath::SinglePass);
+    assert!(!config.taa);
+    assert!(!config.bloom);
+    assert!(!config.fxaa);
+    assert_eq!(config.csm.cascade_count, 2);
+    assert_eq!(config.csm.map_resolution, 1024);
+    let pipeline = ForwardPipeline::build(config).unwrap();
+    assert_eq!(pipeline.path(), ForwardPath::SinglePass);
+    assert!(!pipeline.taa_enabled());
+    assert!(pipeline.depth_prepass_pass().is_none());
+    assert!(pipeline.motion_vector_pass().is_none());
+    assert!(pipeline.ssao_pass().is_none());
+    assert!(pipeline.bloom_prefilter_pass().is_none());
+}

@@ -46,6 +46,8 @@ pub enum EcsError {
     InvalidLayout(String),
     #[error("invalid relation layout for component 0x{0:016x}")]
     InvalidRelationLayout(u64),
+    #[error("relation component 0x{0:016x} must be modified through commands")]
+    RelationRequiresCommand(u64),
     #[error("archetype has {0} components, exceeding the supported 64 columns")]
     TooManyComponents(usize),
     #[error("storage allocation failed: {0}")]
@@ -63,10 +65,16 @@ pub struct CommandError {
     pub message: String,
 }
 
-/// Error recorded when a system closure panics.
+/// Error recorded when a system panics or reports a managed failure.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
-#[error("system '{system}' panicked: {message}")]
+#[error("system '{system}' failed: {message}")]
 pub struct SystemError {
     pub system: String,
     pub message: String,
+    /// Frame number supplied to the failed system invocation.
+    pub frame_number: u64,
+    /// Managed status code, when the failure came through the managed ABI.
+    pub status: Option<i32>,
+    /// Zero-based visited block index, when the failure came from a block callback.
+    pub block: Option<u32>,
 }

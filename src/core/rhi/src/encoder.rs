@@ -133,6 +133,21 @@ impl<'a> RenderPassEncoder<'a> {
             .command_draw_indirect(self.list, buffer, offset, true)
     }
 
+    /// Record a contiguous batch of indexed indirect draws from `buffer`.
+    ///
+    /// Each command is a 20-byte `DrawIndexedIndirectCommand` at
+    /// `offset + index * stride`, matching `vkCmdDrawIndexedIndirect`.
+    pub fn draw_indexed_indirect_batch(
+        &self,
+        buffer: BufferHandle,
+        offset: u64,
+        count: u32,
+        stride: u32,
+    ) -> Result<(), RhiError> {
+        self.device
+            .command_draw_indirect_batch(self.list, buffer, offset, count, stride, true)
+    }
+
     pub fn write_timestamp(
         &self,
         pool: QueryPoolHandle,

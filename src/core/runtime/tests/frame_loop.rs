@@ -201,13 +201,19 @@ fn pause_skips_ticks_but_keeps_frame_phases_and_alpha() {
 #[test]
 fn system_panics_are_reported_and_frame_continues() {
     let observed = Arc::new(Mutex::new(Vec::new()));
-    let (world, _) = setup_world(observed);
+    let (world, marker) = setup_world(observed);
     let mut session = Session::new(world, Duration::from_millis(100)).unwrap();
     session
         .world_mut()
         .add_system(
-            SystemSpec::new("panic", Phase::FixedUpdate).main_thread(true),
-            |_| panic!("boom"),
+            SystemSpec::new("panic", Phase::FixedUpdate)
+                .reads(marker)
+                .main_thread(true),
+            move |ctx| {
+                ctx.commands()
+                    .spawn([ComponentValue::new(marker, 9u32.to_ne_bytes())]);
+                panic!("boom");
+            },
         )
         .unwrap();
     let report = session
@@ -215,7 +221,13 @@ fn system_panics_are_reported_and_frame_continues() {
         .unwrap();
     assert_eq!(report.system_errors.len(), 1);
     assert_eq!(report.system_errors[0].system, "panic");
+    assert_eq!(report.system_errors[0].message, "boom");
+    assert_eq!(report.system_errors[0].frame_number, 1);
+    assert_eq!(report.system_errors[0].status, None);
+    assert_eq!(report.system_errors[0].block, None);
+    assert!(report.frame_aborted);
     assert_eq!(report.commits, 3);
+    // Commands queued before the panic are discarded with the failed system.
     assert_eq!(session.world().entity_count(), 1);
 }
 

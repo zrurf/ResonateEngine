@@ -383,7 +383,8 @@ impl FrameViewLayout {
         })
     }
 
-    /// Encode one frame's scene-wide data at the reflected field offsets.
+    /// Encode one frame's scene-wide data at the reflected field offsets using
+    /// the view's unjittered projection.
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &self,
@@ -396,8 +397,37 @@ impl FrameViewLayout {
         cloud: [f32; 4],
         ssao: [f32; 4],
     ) -> Vec<u8> {
+        self.encode_with_view_proj(
+            view,
+            view.view_proj,
+            grid,
+            viewport,
+            tint,
+            exposure,
+            environment,
+            cloud,
+            ssao,
+        )
+    }
+
+    /// Encode one frame's scene-wide data using an explicit projection matrix,
+    /// which lets temporal AA supply its jittered projection without mutating
+    /// the view packet.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_view_proj(
+        &self,
+        view: &RenderView,
+        view_proj: resonate_math::Mat4,
+        grid: ClusterGrid,
+        viewport: ViewportExtent,
+        tint: [f32; 4],
+        exposure: f32,
+        environment: [f32; 4],
+        cloud: [f32; 4],
+        ssao: [f32; 4],
+    ) -> Vec<u8> {
         let mut bytes = vec![0u8; self.block_size as usize];
-        for (column, offset) in view.view_proj.cols.iter().zip(self.fields.view_proj) {
+        for (column, offset) in view_proj.cols.iter().zip(self.fields.view_proj) {
             write_vec4(&mut bytes, offset, [column.x, column.y, column.z, column.w]);
         }
         let (light_direction, light_color) = directional_light(view);
@@ -1471,7 +1501,11 @@ mod tests {
             clear_color: [0.0; 4],
             layer_mask: u32::MAX,
             items: Vec::new(),
+            shadow_casters: Vec::new(),
             lights: Vec::new(),
+            previous_view_proj: Mat4::IDENTITY,
+            jitter_pixels: [0.0, 0.0],
+            previous_jitter_pixels: [0.0, 0.0],
         };
         let grid = ClusterGrid::for_viewport(ViewportExtent {
             width: 8,
@@ -1526,7 +1560,11 @@ mod tests {
             clear_color: [0.0; 4],
             layer_mask: u32::MAX,
             items: Vec::new(),
+            shadow_casters: Vec::new(),
             lights: Vec::new(),
+            previous_view_proj: resonate_math::Mat4::IDENTITY,
+            jitter_pixels: [0.0, 0.0],
+            previous_jitter_pixels: [0.0, 0.0],
         };
         let grid = ClusterGrid::for_viewport(ViewportExtent {
             width: 64,
@@ -1576,7 +1614,11 @@ mod tests {
             clear_color: [0.0; 4],
             layer_mask: u32::MAX,
             items: Vec::new(),
+            shadow_casters: Vec::new(),
             lights: Vec::new(),
+            previous_view_proj: Mat4::IDENTITY,
+            jitter_pixels: [0.0, 0.0],
+            previous_jitter_pixels: [0.0, 0.0],
         };
         let grid = ClusterGrid::for_viewport(ViewportExtent {
             width: 8,
@@ -1615,7 +1657,11 @@ mod tests {
             clear_color: [0.0; 4],
             layer_mask: u32::MAX,
             items: Vec::new(),
+            shadow_casters: Vec::new(),
             lights: Vec::new(),
+            previous_view_proj: Mat4::IDENTITY,
+            jitter_pixels: [0.0, 0.0],
+            previous_jitter_pixels: [0.0, 0.0],
         };
         let grid = ClusterGrid::for_viewport(ViewportExtent {
             width: 8,
@@ -1654,7 +1700,11 @@ mod tests {
             clear_color: [0.0; 4],
             layer_mask: u32::MAX,
             items: Vec::new(),
+            shadow_casters: Vec::new(),
             lights: Vec::new(),
+            previous_view_proj: Mat4::IDENTITY,
+            jitter_pixels: [0.0, 0.0],
+            previous_jitter_pixels: [0.0, 0.0],
         };
         let grid = ClusterGrid::for_viewport(ViewportExtent {
             width: 8,

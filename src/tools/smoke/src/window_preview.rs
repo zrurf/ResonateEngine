@@ -10,20 +10,48 @@ const PREVIEW_POINT_SHADOW_FACE_RESOLUTION: u32 = 256;
 /// Screen-space antialiasing mode requested for the preview output chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AntialiasMode {
-    /// Pick from the device class and quality tier.
+    /// Pick from the device class, quality tier, and output path.
     Auto,
     None,
     Fxaa,
+    Taa,
 }
 
 impl AntialiasMode {
     fn parse(value: &str) -> Result<Self, String> {
         match value {
             "auto" => Ok(Self::Auto),
-            "none" => Ok(Self::None),
+            "none" | "off" => Ok(Self::None),
             "fxaa" => Ok(Self::Fxaa),
+            "taa" => Ok(Self::Taa),
             other => Err(format!(
-                "invalid --aa mode '{other}', expected auto, none or fxaa"
+                "invalid --aa mode '{other}', expected auto, off/none, fxaa or taa"
+            )),
+        }
+    }
+}
+
+/// Requested directional cascade-shadow configuration for the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowCascadesOption {
+    /// Use the quality-tier defaults.
+    Default,
+    /// Disable the directional shadow pass.
+    Off,
+    /// Explicit cascade count (2..=4).
+    Count(u32),
+}
+
+impl ShadowCascadesOption {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "auto" | "default" => Ok(Self::Default),
+            "off" | "0" => Ok(Self::Off),
+            "2" | "3" | "4" => Ok(Self::Count(value.parse::<u32>().map_err(|_| {
+                format!("invalid --shadow-cascades value '{value}', expected off, 2, 3 or 4")
+            })?)),
+            other => Err(format!(
+                "invalid --shadow-cascades value '{other}', expected off, 2, 3 or 4"
             )),
         }
     }
@@ -214,6 +242,8 @@ pub struct PreviewOptions {
     pub render_scale: f32,
     pub exposure: f32,
     pub antialias: AntialiasMode,
+    pub shadow_cascades: ShadowCascadesOption,
+    pub shadow_map_size: Option<u32>,
     pub color_pipeline: ColorPipelineRequest,
     pub sky: SkyMode,
     pub ibl: IblMode,
@@ -240,6 +270,8 @@ impl Default for PreviewOptions {
             render_scale: 1.0,
             exposure: 1.0,
             antialias: AntialiasMode::Auto,
+            shadow_cascades: ShadowCascadesOption::Default,
+            shadow_map_size: None,
             color_pipeline: ColorPipelineRequest::Auto,
             sky: SkyMode::Auto,
             ibl: IblMode::Auto,
@@ -352,6 +384,28 @@ impl PreviewOptions {
                         .get(index)
                         .ok_or_else(|| "--aa requires a value".to_string())?;
                     options.antialias = AntialiasMode::parse(value)?;
+                }
+                "--shadow-cascades" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--shadow-cascades requires a value".to_string())?;
+                    options.shadow_cascades = ShadowCascadesOption::parse(value)?;
+                }
+                "--shadow-map-size" => {
+                    index += 1;
+                    let value = args
+                        .get(index)
+                        .ok_or_else(|| "--shadow-map-size requires a value".to_string())?;
+                    let size = value
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid --shadow-map-size value '{value}'"))?;
+                    if !matches!(size, 1024 | 2048 | 4096) {
+                        return Err(format!(
+                            "--shadow-map-size must be 1024, 2048 or 4096, got {value}"
+                        ));
+                    }
+                    options.shadow_map_size = Some(size);
                 }
                 "--color-pipeline" => {
                     index += 1;
@@ -476,7 +530,7 @@ pub(crate) mod renderer {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    use resonate_ecs::{CommandBuffer, ComponentValue, Entity, Phase, World};
+    use resonate_ecs::{CommandBuffer, ComponentValue, Entity, Phase, SystemExecutionInfo, World};
     use resonate_math::{Mat4, Quat, Vec3, look_at_rh_zup, perspective_rh_reverse_z};
     use resonate_platform::{PlatformBackend, PlatformEventKind};
     use resonate_render::execution::{
@@ -495,9 +549,10 @@ pub(crate) mod renderer {
     };
     use resonate_render::mesh::{RawMesh, parse_raw_mesh_json};
     use resonate_render::pipeline::{
-        ColorPipeline, ForwardPipeline, ForwardPipelineConfig, ForwardQuality,
-        ForwardSceneRenderer, PointShadowSettings, SkyEnvironmentCapture, SkyEnvironmentDesc,
-        SkyParameters,
+        ColorPipeline, CsmSettings, FORWARD_DEFAULT_SCENE_INSTANCE_CAPACITY,
+        FORWARD_LOW_END_SCENE_INSTANCE_CAPACITY, ForwardPipeline, ForwardPipelineConfig,
+        ForwardQuality, ForwardSceneRenderer, PointShadowSettings, SkyEnvironmentCapture,
+        SkyEnvironmentDesc, SkyParameters,
     };
     use resonate_render::pipeline_cache::PipelineCacheBlob;
     use resonate_render::presentation::{
@@ -515,7 +570,7 @@ pub(crate) mod renderer {
     use super::{
         AntialiasMode, BloomMode, CloudMode, ColorPipelineRequest, IblMode,
         PREVIEW_POINT_SHADOW_FACE_RESOLUTION, PREVIEW_POINT_SHADOW_MAX_LIGHTS, PointShadowMode,
-        PreviewOptions, SkyMode, SsaoMode,
+        PreviewOptions, ShadowCascadesOption, SkyMode, SsaoMode,
     };
 
     /// Cooked shaders used by the one-shot environment capture and prefilter.
@@ -536,6 +591,8 @@ pub(crate) mod renderer {
             cluster_shader_source: &'a str,
             visibility_cull_shader_source: &'a str,
             shadow_shader_source: &'a str,
+            motion_vector_shader_source: &'a str,
+            taa_shader_source: &'a str,
             blit_shader_source: &'a str,
             tonemap_shader_source: &'a str,
             fxaa_shader_source: &'a str,
@@ -558,6 +615,10 @@ pub(crate) mod renderer {
             cluster_shader: Option<Box<CookedShader>>,
             visibility_cull_shader: Option<Box<CookedShader>>,
             shadow_shader: Option<Box<CookedShader>>,
+            motion_vector_vertex_shader: Option<Box<CookedShader>>,
+            motion_vector_fragment_shader: Option<Box<CookedShader>>,
+            taa_vertex_shader: Option<Box<CookedShader>>,
+            taa_fragment_shader: Option<Box<CookedShader>>,
             blit_vertex_shader: Option<Box<CookedShader>>,
             blit_fragment_shader: Option<Box<CookedShader>>,
             tonemap_vertex_shader: Option<Box<CookedShader>>,
@@ -614,6 +675,7 @@ pub(crate) mod renderer {
         mesh_entity: Entity,
         mesh_bounds: (Vec3, f32),
         started: Instant,
+        last_update: Option<Instant>,
         frame_number: u64,
     }
 
@@ -671,6 +733,7 @@ pub(crate) mod renderer {
                 mesh_entity,
                 mesh_bounds: (Vec3::ZERO, 2.0),
                 started: Instant::now(),
+                last_update: None,
                 frame_number: 0,
             })
         }
@@ -707,8 +770,14 @@ pub(crate) mod renderer {
         }
 
         fn update(&mut self, recorder: &mut ForwardSceneRenderer) -> Result<(), Box<dyn Error>> {
-            let time = self.started.elapsed().as_secs_f32();
-            self.frame_number = self.frame_number.wrapping_add(1);
+            let now = Instant::now();
+            let time = now.duration_since(self.started).as_secs_f32();
+            let delta_seconds = self
+                .last_update
+                .map(|previous| now.duration_since(previous).as_secs_f32())
+                .unwrap_or(0.0);
+            self.last_update = Some(now);
+            self.frame_number = self.frame_number.saturating_add(1);
             let rotation = Quat::from_euler_xyz(Vec3::new(0.45, time * 0.9, time * 0.35));
             let model =
                 Mat4::from_trs(Vec3::new(0.0, 0.0, 0.0), rotation, Vec3::new(1.0, 1.0, 1.0))?;
@@ -729,10 +798,17 @@ pub(crate) mod renderer {
             self.extractor.set_request(RenderExtractRequest {
                 frame_number: self.frame_number,
                 time_seconds: time,
-                delta_seconds: 0.016,
+                delta_seconds,
                 reset_history: false,
             });
-            let run = self.world.run_phase(Phase::RenderExtract, None)?;
+            let run = self.world.run_phase_with_info(
+                Phase::RenderExtract,
+                None,
+                SystemExecutionInfo {
+                    frame_number: self.frame_number,
+                    tick_id: 0,
+                },
+            )?;
             if let Some(error) = run.errors.first() {
                 return Err(format!("preview render extract failed: {}", error.message).into());
             }
@@ -778,6 +854,14 @@ pub(crate) mod renderer {
                 shadow_shader_source: include_str!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/../../../assets/engine/shaders/shadow.slang"
+                )),
+                motion_vector_shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/motion_vector.slang"
+                )),
+                taa_shader_source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../assets/engine/shaders/taa.slang"
                 )),
                 blit_shader_source: include_str!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
@@ -903,6 +987,10 @@ pub(crate) mod renderer {
         let mut cluster = None;
         let mut visibility_cull = None;
         let mut shadow = None;
+        let mut motion_vector_vertex = None;
+        let mut motion_vector_fragment = None;
+        let mut taa_vertex = None;
+        let mut taa_fragment = None;
         let mut blit_vertex = None;
         let mut blit_fragment = None;
         let mut tonemap_vertex = None;
@@ -946,6 +1034,10 @@ pub(crate) mod renderer {
                         ShaderStageKind::Vertex => {
                             if shader.entry_point == "vsShadow" {
                                 shadow = Some(shader);
+                            } else if shader.entry_point == "vsMotionVector" {
+                                motion_vector_vertex = Some(shader);
+                            } else if shader.entry_point == "vsTaa" {
+                                taa_vertex = Some(shader);
                             } else if shader.entry_point == "vsBlit" {
                                 blit_vertex = Some(shader);
                             } else if shader.entry_point == "vsTonemap" {
@@ -969,7 +1061,11 @@ pub(crate) mod renderer {
                             }
                         }
                         ShaderStageKind::Fragment => {
-                            if shader.entry_point == "fsBlit" {
+                            if shader.entry_point == "fsMotionVector" {
+                                motion_vector_fragment = Some(shader);
+                            } else if shader.entry_point == "fsTaa" {
+                                taa_fragment = Some(shader);
+                            } else if shader.entry_point == "fsBlit" {
                                 blit_fragment = Some(shader);
                             } else if shader.entry_point == "fsTonemap" {
                                 tonemap_fragment = Some(shader);
@@ -1048,6 +1144,10 @@ pub(crate) mod renderer {
             cluster_shader: cluster.map(Box::new),
             visibility_cull_shader: visibility_cull.map(Box::new),
             shadow_shader: shadow.map(Box::new),
+            motion_vector_vertex_shader: motion_vector_vertex.map(Box::new),
+            motion_vector_fragment_shader: motion_vector_fragment.map(Box::new),
+            taa_vertex_shader: taa_vertex.map(Box::new),
+            taa_fragment_shader: taa_fragment.map(Box::new),
             blit_vertex_shader: blit_vertex.map(Box::new),
             blit_fragment_shader: blit_fragment.map(Box::new),
             tonemap_vertex_shader: tonemap_vertex.map(Box::new),
@@ -1242,6 +1342,27 @@ pub(crate) mod renderer {
             } => !shadow_shader_source.trim().is_empty(),
             PreviewAssets::Cooked { shadow_shader, .. } => shadow_shader.is_some(),
         };
+        let has_motion_vector = match &assets {
+            PreviewAssets::SlangSource {
+                motion_vector_shader_source,
+                ..
+            } => !motion_vector_shader_source.trim().is_empty(),
+            PreviewAssets::Cooked {
+                motion_vector_vertex_shader,
+                motion_vector_fragment_shader,
+                ..
+            } => motion_vector_vertex_shader.is_some() && motion_vector_fragment_shader.is_some(),
+        };
+        let has_taa = match &assets {
+            PreviewAssets::SlangSource {
+                taa_shader_source, ..
+            } => !taa_shader_source.trim().is_empty(),
+            PreviewAssets::Cooked {
+                taa_vertex_shader,
+                taa_fragment_shader,
+                ..
+            } => taa_vertex_shader.is_some() && taa_fragment_shader.is_some(),
+        };
         let has_blit = match &assets {
             PreviewAssets::SlangSource {
                 blit_shader_source, ..
@@ -1427,14 +1548,33 @@ pub(crate) mod renderer {
             has_forward_ldr,
             options.color_pipeline,
         );
-        let fxaa = resolve_fxaa(
+        let taa_targets_supported = {
+            let hdr = device
+                .caps()
+                .format_features
+                .get(TextureFormat::Rgba16Float);
+            let motion = device.caps().format_features.get(TextureFormat::Rg16Float);
+            hdr.color_attachment
+                && hdr.sampled
+                && hdr.linear_filter
+                && motion.color_attachment
+                && motion.sampled
+        };
+        let (taa, fxaa) = resolve_antialias(
             &device,
             format,
             has_fxaa,
+            has_motion_vector,
+            has_taa,
+            taa_targets_supported,
+            color_pipeline,
+            matches!(quality, ForwardQuality::Main | ForwardQuality::High),
             options.antialias,
             adapter.device_type,
             quality,
         );
+        let (csm, directional_shadow) =
+            resolve_csm_settings(&device, quality, has_shadow, &options);
         let sky_enabled = resolve_sky(has_sky, options.sky);
         let ibl_enabled = resolve_ibl(
             sky_enabled,
@@ -1481,10 +1621,12 @@ pub(crate) mod renderer {
             ForwardPipelineConfig::for_quality(format, depth_format, quality)
                 .with_cluster_build_compute(has_cluster_compute)
                 .with_visibility_cull(has_visibility_cull)
-                .with_directional_shadow(has_shadow)
+                .with_directional_shadow(directional_shadow)
                 .with_present_blit(present_blit)
                 .with_color_pipeline(color_pipeline)
                 .with_fxaa(fxaa)
+                .with_taa(taa)
+                .with_csm_settings(csm)
                 .with_sky(sky_enabled)
                 .with_clouds(clouds_enabled)
                 .with_ssao(ssao_enabled)
@@ -1496,15 +1638,16 @@ pub(crate) mod renderer {
                 ),
         )?;
         log_startup(&format!(
-            "forward pipeline: {:?} (depth {:?}, {} passes, cluster compute {}, visibility cull {}, directional shadow {}, present blit {}, color pipeline {:?}, fxaa {}, sky {}, clouds {}, ssao {}, bloom {}, render scale {:.2}, exposure {:.2})",
+            "forward pipeline: {:?} (depth {:?}, {} passes, cluster compute {}, visibility cull {}, directional shadow {}, present blit {}, color pipeline {:?}, taa {}, fxaa {}, sky {}, clouds {}, ssao {}, bloom {}, render scale {:.2}, exposure {:.2})",
             forward.path(),
             depth_format,
             forward.graph().pass_count(),
             if has_cluster_compute { "on" } else { "off" },
             if has_visibility_cull { "on" } else { "off" },
-            if has_shadow { "on" } else { "off" },
+            if directional_shadow { "on" } else { "off" },
             if present_blit { "on" } else { "off" },
             color_pipeline,
+            if taa { "on" } else { "off" },
             if fxaa { "on" } else { "off" },
             if sky_enabled { "on" } else { "off" },
             if clouds_enabled { "on" } else { "off" },
@@ -1565,6 +1708,8 @@ pub(crate) mod renderer {
             cluster_shader,
             visibility_cull_shader,
             shadow_shader,
+            motion_vector_shaders,
+            taa_shaders,
             blit_shaders,
             tonemap_shaders,
             fxaa_shaders,
@@ -1580,6 +1725,8 @@ pub(crate) mod renderer {
                 cluster_shader_source,
                 visibility_cull_shader_source,
                 shadow_shader_source,
+                motion_vector_shader_source,
+                taa_shader_source,
                 blit_shader_source,
                 tonemap_shader_source,
                 fxaa_shader_source,
@@ -1651,6 +1798,41 @@ pub(crate) mod renderer {
                         "vsShadow",
                         ShaderStageKind::Vertex,
                     )?)
+                };
+                let motion_vector_shaders = if taa && !motion_vector_shader_source.trim().is_empty()
+                {
+                    let vertex = slangc.compile_vulkan_spirv_source(
+                        motion_vector_shader_source,
+                        "motion_vector",
+                        "vsMotionVector",
+                        ShaderStageKind::Vertex,
+                    )?;
+                    let fragment = slangc.compile_vulkan_spirv_source(
+                        motion_vector_shader_source,
+                        "motion_vector",
+                        "fsMotionVector",
+                        ShaderStageKind::Fragment,
+                    )?;
+                    Some((vertex, fragment))
+                } else {
+                    None
+                };
+                let taa_shaders = if taa && !taa_shader_source.trim().is_empty() {
+                    let vertex = slangc.compile_vulkan_spirv_source(
+                        taa_shader_source,
+                        "taa",
+                        "vsTaa",
+                        ShaderStageKind::Vertex,
+                    )?;
+                    let fragment = slangc.compile_vulkan_spirv_source(
+                        taa_shader_source,
+                        "taa",
+                        "fsTaa",
+                        ShaderStageKind::Fragment,
+                    )?;
+                    Some((vertex, fragment))
+                } else {
+                    None
                 };
                 let blit_shaders = if blit_shader_source.trim().is_empty() {
                     None
@@ -1884,6 +2066,8 @@ pub(crate) mod renderer {
                     cluster_shader,
                     visibility_cull_shader,
                     shadow_shader,
+                    motion_vector_shaders,
+                    taa_shaders,
                     blit_shaders,
                     tonemap_shaders,
                     fxaa_shaders,
@@ -1902,6 +2086,10 @@ pub(crate) mod renderer {
                 cluster_shader,
                 visibility_cull_shader,
                 shadow_shader,
+                motion_vector_vertex_shader,
+                motion_vector_fragment_shader,
+                taa_vertex_shader,
+                taa_fragment_shader,
                 blit_vertex_shader,
                 blit_fragment_shader,
                 tonemap_vertex_shader,
@@ -1937,6 +2125,15 @@ pub(crate) mod renderer {
                 // points reflect the same vertex contract and frame-view block.
                 let forward_ldr_fragment = forward_ldr_fragment.map(|shader| *shader);
                 let material = MaterialInstance::from_cooked(&material)?;
+                let motion_vector_shaders =
+                    match (motion_vector_vertex_shader, motion_vector_fragment_shader) {
+                        (Some(vertex), Some(fragment)) => Some((*vertex, *fragment)),
+                        _ => None,
+                    };
+                let taa_shaders = match (taa_vertex_shader, taa_fragment_shader) {
+                    (Some(vertex), Some(fragment)) => Some((*vertex, *fragment)),
+                    _ => None,
+                };
                 let blit_shaders = match (blit_vertex_shader, blit_fragment_shader) {
                     (Some(vertex), Some(fragment)) => Some((*vertex, *fragment)),
                     _ => None,
@@ -2057,6 +2254,8 @@ pub(crate) mod renderer {
                     cluster_shader.map(|shader| *shader),
                     visibility_cull_shader.map(|shader| *shader),
                     shadow_shader.map(|shader| *shader),
+                    motion_vector_shaders,
+                    taa_shaders,
                     blit_shaders,
                     tonemap_shaders,
                     fxaa_shaders,
@@ -2105,6 +2304,19 @@ pub(crate) mod renderer {
             recorder.set_shadow_shader(&device, shadow_shader)?;
             recorder.set_shadow_pass(forward.shadow_pass());
         }
+        // Reconfigure the slot ring and shadow atlas before any frame is
+        // recorded so the renderer matches the graph's fixed atlas extent.
+        recorder.set_csm_settings(&device, csm)?;
+        let scene_capacity = if adapter.device_type == DeviceType::DiscreteGpu {
+            FORWARD_DEFAULT_SCENE_INSTANCE_CAPACITY
+        } else {
+            FORWARD_LOW_END_SCENE_INSTANCE_CAPACITY
+        };
+        recorder.set_scene_instance_capacity(&device, scene_capacity)?;
+        log_startup(&format!(
+            "capacity: scene_instances capacity={scene_capacity} ({:?} {quality:?})",
+            adapter.device_type
+        ));
         if let Some((blit_vertex, blit_fragment)) = blit_shaders {
             recorder.set_present_blit_shader(&device, blit_vertex, blit_fragment)?;
             recorder.set_present_blit_pass(forward.present_blit_pass());
@@ -2227,6 +2439,29 @@ pub(crate) mod renderer {
                 parameters.intensity,
                 parameters.upsample_weight
             ));
+        }
+        if taa {
+            let Some((motion_vertex, motion_fragment)) = motion_vector_shaders else {
+                return Err(
+                    "TAA is enabled but the motion-vector shader pair is unavailable".into(),
+                );
+            };
+            let Some((taa_vertex, taa_fragment)) = taa_shaders else {
+                return Err("TAA is enabled but the TAA shader pair is unavailable".into());
+            };
+            recorder.set_motion_vector_shader(&device, motion_vertex, motion_fragment)?;
+            recorder.set_motion_vector_pass(forward.motion_vector_pass());
+            recorder.set_taa_shader(&device, taa_vertex, taa_fragment)?;
+            recorder.set_taa_pass(forward.taa_pass());
+            recorder.set_taa_resources(
+                forward.hdr_scene_color_resource(),
+                forward.motion_vector_resource(),
+                forward.taa_history_resource(),
+            );
+            recorder.set_scene_color_resource(forward.taa_output_resource());
+            log_startup(
+                "taa: pass configured (history/output ping-pong, blend 0.015/0.100, clamp gamma 1.00)",
+            );
         }
         if forward.point_shadows_enabled() {
             recorder.set_point_shadow_pass(forward.point_shadow_pass());
@@ -2358,6 +2593,18 @@ pub(crate) mod renderer {
                 first_cleanup_error = Some(error);
             }
         };
+        // Drain pending frames first so cached commands no longer reference the
+        // TAA descriptors before their binding sets are released.
+        record_cleanup(
+            frame_loop
+                .finish_pending_frames(&device)
+                .map_err(|error| Box::new(error) as Box<dyn Error>),
+        );
+        record_cleanup(
+            recorder
+                .release_taa_sources(&device)
+                .map_err(|error| Box::new(error) as Box<dyn Error>),
+        );
         record_cleanup(
             frame_loop
                 .destroy(&device, &mut recorder)
@@ -2711,11 +2958,15 @@ pub(crate) mod renderer {
             clear_color: [0.0; 4],
             layer_mask: u32::MAX,
             items: Vec::new(),
+            shadow_casters: Vec::new(),
             lights: vec![RenderLight::Directional {
                 direction: Vec3::new(0.4, 0.8, 0.6),
                 color: Vec3::new(1.0, 0.95, 0.9),
                 intensity: 1.25,
             }],
+            previous_view_proj: projection * view,
+            jitter_pixels: [0.0, 0.0],
+            previous_jitter_pixels: [0.0, 0.0],
         })
     }
 
@@ -2946,42 +3197,179 @@ pub(crate) mod renderer {
         }
     }
 
-    fn resolve_fxaa(
+    /// Pick at most one antialiasing path and log why.
+    ///
+    /// TAA needs HDR scene color, prepass depth, the motion-vector and TAA
+    /// shaders, and filterable half-float targets. Auto selects it only on a
+    /// discrete GPU's Main/High tier; explicit `--aa taa` may use it on any
+    /// device that has the required topology. FXAA stays a post-tonemap
+    /// fallback and is never combined with TAA.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_antialias(
         device: &Device,
         format: TextureFormat,
         has_fxaa: bool,
+        has_motion_vector: bool,
+        has_taa: bool,
+        taa_targets_supported: bool,
+        color_pipeline: ColorPipeline,
+        depth_prepass: bool,
         requested: AntialiasMode,
         device_type: DeviceType,
         quality: ForwardQuality,
-    ) -> bool {
-        let requested = match requested {
-            AntialiasMode::Auto => {
-                if device_type == DeviceType::DiscreteGpu && quality == ForwardQuality::Main {
-                    AntialiasMode::Fxaa
+    ) -> (bool, bool) {
+        let taa_reason = if !depth_prepass {
+            Some("requires the depth-prepass path")
+        } else if color_pipeline != ColorPipeline::Hdr {
+            Some("requires the HDR scene-color path")
+        } else if !has_motion_vector || !has_taa {
+            Some("motion-vector or TAA shader assets unavailable")
+        } else if !taa_targets_supported {
+            Some("Rg16Float motion target or Rgba16Float history targets unsupported")
+        } else {
+            None
+        };
+        let fxaa_features = device.caps().format_features.get(format);
+        let fxaa_format_ok = fxaa_features.sampled && fxaa_features.linear_filter;
+        let fxaa_reason = if !has_fxaa {
+            Some("fxaa shader assets unavailable")
+        } else if !fxaa_format_ok {
+            Some("swapchain format is not linearly filterable")
+        } else {
+            None
+        };
+        let log_fxaa_off = |reason: &str| println!("fxaa: off ({reason})");
+        match requested {
+            AntialiasMode::None => {
+                println!("aa: off (--aa off/none)");
+                log_fxaa_off("antialiasing disabled");
+                (false, false)
+            }
+            AntialiasMode::Fxaa => {
+                if let Some(reason) = fxaa_reason {
+                    log_fxaa_off(reason);
+                    (false, false)
                 } else {
-                    AntialiasMode::None
+                    println!("fxaa: on (requested)");
+                    (false, true)
                 }
             }
-            explicit => explicit,
-        };
-        if requested == AntialiasMode::None {
-            println!("fxaa: off (auto for {device_type:?} {quality:?} or --aa none)");
-            return false;
+            AntialiasMode::Taa => {
+                if let Some(reason) = taa_reason {
+                    println!("taa: off ({reason})");
+                    if let Some(fxaa_reason) = fxaa_reason {
+                        log_fxaa_off(&format!("fallback unavailable: {fxaa_reason}"));
+                        (false, false)
+                    } else {
+                        println!("fxaa: on (fallback for unavailable taa)");
+                        (false, true)
+                    }
+                } else {
+                    println!(
+                        "taa: on (requested, Halton 2/3 jitter, motion-vector prepass, render-resolution history)"
+                    );
+                    log_fxaa_off("taa selected; never combined");
+                    (true, false)
+                }
+            }
+            AntialiasMode::Auto => {
+                let auto_taa = taa_reason.is_none()
+                    && device_type == DeviceType::DiscreteGpu
+                    && matches!(quality, ForwardQuality::Main | ForwardQuality::High);
+                if auto_taa {
+                    println!("taa: on (auto for {device_type:?} {quality:?} HDR depth-prepass)");
+                    log_fxaa_off("taa selected; never combined");
+                    return (true, false);
+                }
+                if let Some(reason) = taa_reason {
+                    println!("taa: off ({reason}; auto for {device_type:?} {quality:?})");
+                } else {
+                    println!("taa: off (auto for {device_type:?} {quality:?})");
+                }
+                let auto_fxaa = device_type == DeviceType::DiscreteGpu
+                    && matches!(quality, ForwardQuality::Main | ForwardQuality::High);
+                if !auto_fxaa {
+                    log_fxaa_off(&format!("auto for {device_type:?} {quality:?}"));
+                    (false, false)
+                } else if let Some(reason) = fxaa_reason {
+                    log_fxaa_off(reason);
+                    (false, false)
+                } else {
+                    println!("fxaa: on (auto fallback for {device_type:?} {quality:?})");
+                    (false, true)
+                }
+            }
         }
-        if !has_fxaa {
-            println!("fxaa: off (fxaa shader assets unavailable)");
-            return false;
+    }
+
+    /// Resolve cascade count, map resolution, and atlas constraints.
+    ///
+    /// Quality defaults are Low 2x1024, Main 3x2048, and High 4x2048. CLI
+    /// overrides are clamped so the packed horizontal atlas fits inside the
+    /// device's maximum 2D texture dimension. The returned flag controls
+    /// whether the directional shadow pass is inserted at all.
+    fn resolve_csm_settings(
+        device: &Device,
+        quality: ForwardQuality,
+        has_shadow: bool,
+        options: &PreviewOptions,
+    ) -> (CsmSettings, bool) {
+        let mut csm = CsmSettings::for_quality(quality);
+        let directional_shadow =
+            has_shadow && !matches!(options.shadow_cascades, ShadowCascadesOption::Off);
+        if let ShadowCascadesOption::Count(count) = options.shadow_cascades {
+            csm.cascade_count = count;
         }
-        let features = device.caps().format_features.get(format);
-        if !(features.sampled && features.linear_filter) {
+        if let Some(size) = options.shadow_map_size {
+            csm.map_resolution = size;
+        }
+        csm = csm.normalized();
+        let max_dimension = device.caps().limits.max_texture_2d_size.max(1);
+        let requested_atlas = csm.atlas_width();
+        while directional_shadow && csm.atlas_width() > max_dimension {
+            if csm.map_resolution > 1024 {
+                csm.map_resolution = if csm.map_resolution > 2048 {
+                    2048
+                } else {
+                    1024
+                };
+            } else if csm.cascade_count > 2 {
+                csm.cascade_count -= 1;
+            } else {
+                break;
+            }
+        }
+        csm = csm.normalized();
+        if !directional_shadow {
+            // Keep a small placeholder atlas for the forward shader's bound
+            // shadow descriptor when no shadow pass will write the full atlas.
+            csm = CsmSettings::for_quality(ForwardQuality::Low);
+        }
+        if !has_shadow {
+            println!("csm: off (shadow shader assets unavailable)");
+        } else if !directional_shadow {
+            println!("csm: off (--shadow-cascades off)");
+        } else {
+            let clamp_note = if requested_atlas != csm.atlas_width() {
+                format!(
+                    ", atlas clamped from {requested_atlas} to {} for max texture {max_dimension}",
+                    csm.atlas_width()
+                )
+            } else {
+                String::new()
+            };
             println!(
-                "fxaa: off (swapchain format {format:?} is not linearly filterable: sampled={}, linear_filter={})",
-                features.sampled, features.linear_filter
+                "csm: {} cascades x {} (atlas {}x{}, max distance {:.1}m, overlap {:.2}, log blend {:.2}{clamp_note})",
+                csm.cascade_count,
+                csm.map_resolution,
+                csm.atlas_width(),
+                csm.map_resolution,
+                csm.max_distance,
+                csm.overlap,
+                csm.log_blend
             );
-            return false;
         }
-        println!("fxaa: on");
-        true
+        (csm, directional_shadow)
     }
 
     /// External render targets that sit between the forward pass and the
@@ -2991,13 +3379,22 @@ pub(crate) mod renderer {
         hdr_resource: Option<ResourceId>,
         scene_color_resource: Option<ResourceId>,
         fxaa_resource: Option<ResourceId>,
+        taa_history_resource: Option<ResourceId>,
+        taa_output_resource: Option<ResourceId>,
         fxaa: bool,
+        taa: bool,
         present_blit: bool,
         bloom: bool,
         format: TextureFormat,
         hdr: Option<TextureHandle>,
         scene_color: Option<TextureHandle>,
         fxaa_target: Option<TextureHandle>,
+        taa_history: Option<TextureHandle>,
+        taa_output: Option<TextureHandle>,
+        /// False on the first frame after target creation: history/output
+        /// resources bind the freshly created pair; each presented frame flips
+        /// the pair so the previous output becomes the next history sample.
+        taa_swapped: bool,
     }
 
     impl RenderTargets {
@@ -3007,13 +3404,19 @@ pub(crate) mod renderer {
                 hdr_resource: pipeline.hdr_scene_color_resource(),
                 scene_color_resource: pipeline.scene_color_resource(),
                 fxaa_resource: pipeline.fxaa_color_resource(),
+                taa_history_resource: pipeline.taa_history_resource(),
+                taa_output_resource: pipeline.taa_output_resource(),
                 fxaa: config.fxaa,
+                taa: pipeline.taa_enabled(),
                 present_blit: config.present_blit,
                 bloom: config.bloom,
                 format,
                 hdr: None,
                 scene_color: None,
                 fxaa_target: None,
+                taa_history: None,
+                taa_output: None,
+                taa_swapped: false,
             }
         }
 
@@ -3021,6 +3424,8 @@ pub(crate) mod renderer {
             self.hdr_resource.is_some()
                 || self.scene_color_resource.is_some()
                 || self.fxaa_resource.is_some()
+                || self.taa_history_resource.is_some()
+                || self.taa_output_resource.is_some()
         }
 
         /// Create the targets for `extent` and point the recorder at them.
@@ -3068,12 +3473,43 @@ pub(crate) mod renderer {
                 )?),
                 None => None,
             };
+            let taa_history = match self.taa_history_resource {
+                Some(_) => Some(create_render_target(
+                    device,
+                    extent.width,
+                    extent.height,
+                    TextureFormat::Rgba16Float,
+                )?),
+                None => None,
+            };
+            let taa_output = match self.taa_output_resource {
+                Some(_) => Some(create_render_target(
+                    device,
+                    extent.width,
+                    extent.height,
+                    TextureFormat::Rgba16Float,
+                )?),
+                None => None,
+            };
             let mut wire = || -> Result<(), Box<dyn Error>> {
-                if let Some(texture) = hdr {
+                // Temporal AA routes bloom and tonemap through the graph
+                // resource map, so the direct HDR target binding is only used
+                // when TAA is off.
+                if !self.taa
+                    && let Some(texture) = hdr
+                {
                     recorder.set_tonemap_source(device, Some(texture))?;
                     if self.bloom {
                         recorder.set_bloom_source(device, Some(texture))?;
                     }
+                }
+                // With TAA the tonemap reads the graph's TAA output resource;
+                // point its cached view at the freshly created output before
+                // the previous texture is destroyed.
+                if self.taa
+                    && let Some(texture) = taa_output
+                {
+                    recorder.set_tonemap_source(device, Some(texture))?;
                 }
                 if self.fxaa {
                     if let Some(texture) = scene_color {
@@ -3090,7 +3526,10 @@ pub(crate) mod renderer {
                 Ok(())
             };
             if let Err(error) = wire() {
-                for texture in [hdr, scene_color, fxaa_target].into_iter().flatten() {
+                for texture in [hdr, scene_color, fxaa_target, taa_history, taa_output]
+                    .into_iter()
+                    .flatten()
+                {
                     let _ = device.destroy_texture(texture);
                 }
                 return Err(error);
@@ -3106,11 +3545,20 @@ pub(crate) mod renderer {
             if let (Some(resource), Some(texture)) = (self.fxaa_resource, fxaa_target) {
                 bindings.insert(resource, GpuResource::Texture(texture));
             }
+            if let (Some(resource), Some(texture)) = (self.taa_history_resource, taa_history) {
+                bindings.insert(resource, GpuResource::Texture(texture));
+            }
+            if let (Some(resource), Some(texture)) = (self.taa_output_resource, taa_output) {
+                bindings.insert(resource, GpuResource::Texture(texture));
+            }
+            self.taa_swapped = false;
             let mut replaced = Vec::new();
             for (slot, texture) in [
                 (&mut self.hdr, hdr),
                 (&mut self.scene_color, scene_color),
                 (&mut self.fxaa_target, fxaa_target),
+                (&mut self.taa_history, taa_history),
+                (&mut self.taa_output, taa_output),
             ] {
                 if let Some(texture) = texture
                     && let Some(previous) = slot.replace(texture)
@@ -3119,6 +3567,36 @@ pub(crate) mod renderer {
                 }
             }
             Ok((bindings, replaced))
+        }
+
+        /// Flip the persistent TAA history/output texture pair for the next
+        /// submitted frame. Called after a frame is presented so the output
+        /// rendered this frame becomes the history input of the next frame.
+        fn rotate_taa(&mut self, frame_loop: &mut RenderFrameLoop) -> Result<(), Box<dyn Error>> {
+            let (
+                Some(history_resource),
+                Some(output_resource),
+                Some(history_texture),
+                Some(output_texture),
+            ) = (
+                self.taa_history_resource,
+                self.taa_output_resource,
+                self.taa_history,
+                self.taa_output,
+            )
+            else {
+                return Ok(());
+            };
+            self.taa_swapped = !self.taa_swapped;
+            let (history, output) = if self.taa_swapped {
+                (output_texture, history_texture)
+            } else {
+                (history_texture, output_texture)
+            };
+            let external = frame_loop.base_external_mut();
+            external.insert(history_resource, GpuResource::Texture(history));
+            external.insert(output_resource, GpuResource::Texture(output));
+            Ok(())
         }
 
         /// Rebuild the targets for `scale` times the swapchain extent, install
@@ -3136,6 +3614,7 @@ pub(crate) mod renderer {
             // Replaced views and textures can still be referenced by in-flight
             // command lists, so finish them before touching the bindings.
             frame_loop.finish_pending_frames(device)?;
+            recorder.release_taa_sources(device)?;
             let (bindings, replaced) = self.create(device, recorder, extent)?;
             for (resource, gpu_resource) in bindings {
                 frame_loop
@@ -3152,9 +3631,15 @@ pub(crate) mod renderer {
 
         fn destroy(self, device: &Device) -> Result<(), Box<dyn Error>> {
             let mut first_error: Option<Box<dyn Error>> = None;
-            for texture in [self.hdr, self.scene_color, self.fxaa_target]
-                .into_iter()
-                .flatten()
+            for texture in [
+                self.hdr,
+                self.scene_color,
+                self.fxaa_target,
+                self.taa_history,
+                self.taa_output,
+            ]
+            .into_iter()
+            .flatten()
             {
                 if let Err(error) = device.destroy_texture(texture)
                     && first_error.is_none()
@@ -3193,6 +3678,9 @@ pub(crate) mod renderer {
             frame_loop.set_resolution(device, graph, &resolution)?;
             base
         };
+        if targets.taa {
+            recorder.request_history_reset();
+        }
         scene.resize(extent.width, extent.height)?;
         recorder.set_scene_viewport(extent);
         Ok(extent)
@@ -3232,6 +3720,8 @@ pub(crate) mod renderer {
         let mut sum_present = Duration::ZERO;
         let mut sum_total = Duration::ZERO;
         let mut sum_late = Duration::ZERO;
+        let mut sum_scene_update = Duration::ZERO;
+        let mut sum_host = Duration::ZERO;
         let mut sum_missed = 0u64;
         // Per-pass GPU samples accumulate once per published timing generation
         // so a delayed sample is never counted twice.
@@ -3241,6 +3731,7 @@ pub(crate) mod renderer {
         let mut pass_sample_frames = 0u64;
         let mut last_pass_generation = 0u64;
         let mut pass_timing_unavailable_reported = false;
+        let mut last_capacity_stats = None;
         // Frame-start timestamps give the wall-clock interval used as the
         // GPU-time proxy when timestamp queries are unavailable.
         let mut last_frame_now: Option<Duration> = None;
@@ -3282,7 +3773,10 @@ pub(crate) mod renderer {
             {
                 break;
             }
+            let host_start = Instant::now();
+            let scene_start = Instant::now();
             scene.update(recorder)?;
+            let scene_update = scene_start.elapsed();
             if let Some(resource) = shadow_map_resource
                 && let Some(texture) = recorder.shadow_map_texture()
             {
@@ -3290,8 +3784,14 @@ pub(crate) mod renderer {
                     .base_external_mut()
                     .insert(resource, GpuResource::Texture(texture));
             }
+            // TAA alternates its history/output descriptors each frame. The
+            // rendered preview keeps one frame in flight while that pair is
+            // rotating so a descriptor update never targets pending work.
+            if targets.taa {
+                frame_loop.finish_pending_frames(device)?;
+            }
             let now = waiter.now();
-            match frame_loop.render_frame_with_wait(
+            let outcome = frame_loop.render_frame_with_wait(
                 device,
                 RenderQueues::new(graphics_queue),
                 graph,
@@ -3299,10 +3799,41 @@ pub(crate) mod renderer {
                 &mut waiter,
                 data_recorder,
                 recorder,
-            )? {
+            )?;
+            let host_elapsed = host_start.elapsed();
+            match outcome {
                 FrameOutcome::Presented { frame, result, .. } => {
                     presented += 1;
                     report_frames += 1;
+                    targets.rotate_taa(frame_loop)?;
+                    sum_scene_update += scene_update;
+                    sum_host += host_elapsed;
+                    let capacity = recorder.capacity_stats();
+                    if capacity.has_drops() && last_capacity_stats != Some(capacity) {
+                        last_capacity_stats = Some(capacity);
+                        let message = format!(
+                            "capacity: instances demanded={} uploaded={} dropped={} | point_lights demanded={} uploaded={} dropped={} | cluster_indices demanded={} uploaded={} dropped={} capacity={} clusters={} measured={}",
+                            capacity.scene_instances_demanded,
+                            capacity.scene_instances_uploaded,
+                            capacity.scene_instances_dropped,
+                            capacity.point_lights_demanded,
+                            capacity.point_lights_uploaded,
+                            capacity.point_lights_dropped,
+                            capacity.cluster_light_indices_demanded,
+                            capacity.cluster_light_indices_uploaded,
+                            capacity.cluster_light_indices_dropped,
+                            capacity.cluster_light_indices_capacity,
+                            capacity.cluster_count,
+                            capacity.cluster_light_demand_measured
+                        );
+                        println!("{message}");
+                        #[cfg(target_os = "android")]
+                        resonate_platform::android_log(
+                            resonate_platform::ANDROID_LOG_WARN,
+                            "ResonateSmoke",
+                            &message,
+                        );
+                    }
                     if let Some(timings) = frame_loop.last_frame_timings() {
                         sum_drain += timings.drain;
                         sum_plan += timings.plan;
@@ -3399,7 +3930,7 @@ pub(crate) mod renderer {
                         let frames = report_frames.max(1) as f64;
                         let avg_ms = |duration: Duration| duration.as_secs_f64() * 1000.0 / frames;
                         let message = format!(
-                            "frame={} fps={:.1} image={} size={}x{} format={:?} drain={:.2}ms plan={:.2}ms wait={:.2}ms prep={:.2}ms acq={:.2}ms exec={:.2}ms present={:.2}ms total={:.2}ms late={:.2}ms missed={} stalls={} scale={:.2} reason={} gpu={:.2}x cpu={:.2}x render={}x{}",
+                            "frame={} fps={:.1} image={} size={}x{} format={:?} drain={:.2}ms plan={:.2}ms wait={:.2}ms prep={:.2}ms acq={:.2}ms exec={:.2}ms present={:.2}ms total={:.2}ms late={:.2}ms scene={:.2}ms host={:.2}ms missed={} stalls={} scale={:.2} reason={} gpu={:.2}x cpu={:.2}x render={}x{}",
                             presented,
                             report_frames as f32 / elapsed,
                             frame.image_index,
@@ -3415,6 +3946,8 @@ pub(crate) mod renderer {
                             avg_ms(sum_present),
                             avg_ms(sum_total),
                             avg_ms(sum_late),
+                            avg_ms(sum_scene_update),
+                            avg_ms(sum_host),
                             sum_missed,
                             report_stalls,
                             scale,
@@ -3430,6 +3963,33 @@ pub(crate) mod renderer {
                             resonate_platform::ANDROID_LOG_INFO,
                             "ResonateSmoke",
                             &message,
+                        );
+                        let submission = recorder.submission_stats();
+                        let submission_message = format!(
+                            "submission: scene_draw_calls={} scene_batches={} forward_draw_calls={} depth_prepass_draw_calls={} shadow_draw_calls={} shadow_batches={} point_shadow_draw_calls={} point_shadow_batches={} motion_vector_draw_calls={} taa_draw_calls={} material_binds={} instances_uploaded={} capacity={} shadow_casters={} cascade_casters={:?} cascade_culled={:?}",
+                            submission.scene_draw_calls,
+                            submission.scene_batches,
+                            submission.forward_draw_calls,
+                            submission.depth_prepass_draw_calls,
+                            submission.shadow_draw_calls,
+                            submission.shadow_batches,
+                            submission.point_shadow_draw_calls,
+                            submission.point_shadow_batches,
+                            submission.motion_vector_draw_calls,
+                            submission.taa_draw_calls,
+                            submission.material_binds,
+                            submission.instances_uploaded,
+                            submission.scene_instance_capacity,
+                            submission.shadow_casters,
+                            submission.cascade_casters,
+                            submission.cascade_culled
+                        );
+                        println!("{submission_message}");
+                        #[cfg(target_os = "android")]
+                        resonate_platform::android_log(
+                            resonate_platform::ANDROID_LOG_INFO,
+                            "ResonateSmoke",
+                            &submission_message,
                         );
                         if pass_totals.is_empty() {
                             if !pass_timing_unavailable_reported {
@@ -3488,6 +4048,8 @@ pub(crate) mod renderer {
                         sum_present = Duration::ZERO;
                         sum_total = Duration::ZERO;
                         sum_late = Duration::ZERO;
+                        sum_scene_update = Duration::ZERO;
+                        sum_host = Duration::ZERO;
                         sum_missed = 0;
                     }
                 }
@@ -3515,7 +4077,7 @@ pub(crate) mod renderer {
 mod tests {
     use super::{
         AntialiasMode, BloomMode, CloudMode, ColorPipelineRequest, IblMode, PointShadowMode,
-        PreviewOptions, SkyMode, SsaoMode,
+        PreviewOptions, ShadowCascadesOption, SkyMode, SsaoMode,
     };
 
     fn parse(args: &[&str]) -> Result<PreviewOptions, String> {
@@ -3676,13 +4238,59 @@ mod tests {
             parse(&["--aa", "none"]).unwrap().antialias,
             AntialiasMode::None
         );
+        assert_eq!(
+            parse(&["--aa", "off"]).unwrap().antialias,
+            AntialiasMode::None
+        );
+        assert_eq!(
+            parse(&["--aa", "fxaa"]).unwrap().antialias,
+            AntialiasMode::Fxaa
+        );
+        assert_eq!(
+            parse(&["--aa", "taa"]).unwrap().antialias,
+            AntialiasMode::Taa
+        );
     }
 
     #[test]
     fn preview_options_reject_unknown_color_pipeline_and_antialias() {
         assert!(parse(&["--color-pipeline", "aces"]).is_err());
         assert!(parse(&["--color-pipeline"]).is_err());
-        assert!(parse(&["--aa", "taa"]).is_err());
+        assert!(parse(&["--aa", "msaa"]).is_err());
         assert!(parse(&["--aa"]).is_err());
+    }
+
+    #[test]
+    fn preview_options_parse_shadow_cascade_overrides() {
+        let options = parse(&["--window"]).unwrap();
+        assert_eq!(options.shadow_cascades, ShadowCascadesOption::Default);
+        assert_eq!(options.shadow_map_size, None);
+        assert_eq!(
+            parse(&["--shadow-cascades", "2"]).unwrap().shadow_cascades,
+            ShadowCascadesOption::Count(2)
+        );
+        assert_eq!(
+            parse(&["--shadow-cascades", "4"]).unwrap().shadow_cascades,
+            ShadowCascadesOption::Count(4)
+        );
+        assert_eq!(
+            parse(&["--shadow-cascades", "off"])
+                .unwrap()
+                .shadow_cascades,
+            ShadowCascadesOption::Off
+        );
+        assert_eq!(
+            parse(&["--shadow-cascades", "0"]).unwrap().shadow_cascades,
+            ShadowCascadesOption::Off
+        );
+        assert_eq!(
+            parse(&["--shadow-map-size", "2048"])
+                .unwrap()
+                .shadow_map_size,
+            Some(2048)
+        );
+        assert!(parse(&["--shadow-cascades", "5"]).is_err());
+        assert!(parse(&["--shadow-cascades"]).is_err());
+        assert!(parse(&["--shadow-map-size", "512"]).is_err());
     }
 }

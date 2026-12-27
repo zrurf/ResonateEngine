@@ -7563,16 +7563,28 @@ impl BackendDevice for VulkanDevice {
         offset: u64,
         indexed: bool,
     ) -> Result<(), RhiError> {
+        let stride = if indexed { 20 } else { 16 };
+        self.command_draw_indirect_batch(list, buffer, offset, 1, stride, indexed)
+    }
+
+    fn command_draw_indirect_batch(
+        &self,
+        list: CommandListHandle,
+        buffer: BufferHandle,
+        offset: u64,
+        count: u32,
+        stride: u32,
+        indexed: bool,
+    ) -> Result<(), RhiError> {
         let raw_cmd = self.command_buffer_for(list)?;
         let raw_buffer = self.raw_buffer_handle(buffer)?;
         self.note_command_buffer_buffer(list, buffer);
-        let stride = if indexed { 20 } else { 16 };
         // SAFETY: command buffer is recording and argument buffer is live.
         unsafe {
             if indexed {
-                (self.cmd_draw_indexed_indirect_fn)(raw_cmd, raw_buffer, offset, 1, stride);
+                (self.cmd_draw_indexed_indirect_fn)(raw_cmd, raw_buffer, offset, count, stride);
             } else {
-                (self.cmd_draw_indirect_fn)(raw_cmd, raw_buffer, offset, 1, stride);
+                (self.cmd_draw_indirect_fn)(raw_cmd, raw_buffer, offset, count, stride);
             }
         }
         Ok(())

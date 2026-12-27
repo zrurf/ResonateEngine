@@ -461,6 +461,9 @@ fn vulkan_pipeline_descriptors_and_draw_dispatch_recording() {
         encoder.draw_indexed(3, 1, 0, 0, 0).unwrap();
         encoder.draw_indirect(indirect_buffer, 0).unwrap();
         encoder.draw_indexed_indirect(indirect_buffer, 0).unwrap();
+        encoder
+            .draw_indexed_indirect_batch(indirect_buffer, 0, 2, 20)
+            .unwrap();
         encoder.end_query(statistics_pool, 0).unwrap();
         encoder.end().unwrap();
     }

@@ -17,6 +17,7 @@ pub use components::{
 };
 pub use packet::{
     RenderExtractRequest, RenderExtractStats, RenderFramePacket, RenderItem, RenderLight,
-    RenderView, extract_frame,
+    RenderView, apply_view_jitter, extract_frame, halton, halton_jitter, jittered_point_uv,
+    motion_vector_uv, projected_uv,
 };
 pub use system::{RenderExtractError, RenderExtractor};

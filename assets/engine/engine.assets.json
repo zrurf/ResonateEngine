@@ -329,6 +329,42 @@
       "entry": "fsBloomComposite",
       "stage": "fragment",
       "output": "engine/shaders/bloom_composite.fs.rasset"
+    },
+    {
+      "id": "engine.shader.motion_vector.vs",
+      "type": "shader",
+      "source": "assets/engine/shaders/motion_vector.slang",
+      "module": "motion_vector",
+      "entry": "vsMotionVector",
+      "stage": "vertex",
+      "output": "engine/shaders/motion_vector.vs.rasset"
+    },
+    {
+      "id": "engine.shader.motion_vector.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/motion_vector.slang",
+      "module": "motion_vector",
+      "entry": "fsMotionVector",
+      "stage": "fragment",
+      "output": "engine/shaders/motion_vector.fs.rasset"
+    },
+    {
+      "id": "engine.shader.taa.vs",
+      "type": "shader",
+      "source": "assets/engine/shaders/taa.slang",
+      "module": "taa",
+      "entry": "vsTaa",
+      "stage": "vertex",
+      "output": "engine/shaders/taa.vs.rasset"
+    },
+    {
+      "id": "engine.shader.taa.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/taa.slang",
+      "module": "taa",
+      "entry": "fsTaa",
+      "stage": "fragment",
+      "output": "engine/shaders/taa.fs.rasset"
     }
   ]
 }
