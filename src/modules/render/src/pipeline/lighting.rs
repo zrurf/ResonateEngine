@@ -1727,6 +1727,38 @@ impl ScenePassResources {
         device.destroy_texture_view(previous)
     }
 
+    /// Rebind the SSAO descriptor slots to the 1x1 placeholder and release the
+    /// cached blurred-AO view so the transient target can be destroyed.
+    pub fn release_ssao_texture(&mut self, device: &Device) -> Result<(), RhiError> {
+        let Some(ssao) = self.ssao.as_mut() else {
+            return Ok(());
+        };
+        let placeholder_view = device.create_texture_view(TextureViewDesc {
+            texture: ssao.placeholder_texture,
+            view_type: TextureViewType::D2,
+            format: None,
+            aspect: TextureAspect::Color,
+            base_mip_level: 0,
+            mip_level_count: 1,
+            base_array_layer: 0,
+            array_layer_count: 1,
+        })?;
+        let writes = [BindingSetWrite::new(
+            ssao.bindings.map.group,
+            ssao.bindings.map.binding,
+            0,
+            BindingResource::TextureView(placeholder_view),
+        )];
+        for slot in &self.slots {
+            if let Err(error) = device.update_binding_set(slot.binding_set, &writes) {
+                let _ = device.destroy_texture_view(placeholder_view);
+                return Err(error);
+            }
+        }
+        let previous = std::mem::replace(&mut ssao.bound_view, placeholder_view);
+        device.destroy_texture_view(previous)
+    }
+
     /// Point every pass binding set at the point-light shadow atlas.
     pub fn set_point_shadow_texture(
         &mut self,

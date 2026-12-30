@@ -16,7 +16,9 @@ use resonate_render::extract::{
     RenderItem, RenderLight, RenderView,
 };
 use resonate_render::graph::ViewportExtent;
-use resonate_render::material::{MaterialInstance, MaterialShaderPair, parse_material_str};
+use resonate_render::material::{
+    MaterialInstance, MaterialShaderPair, MaterialValue, parse_material_str,
+};
 use resonate_render::mesh::{RawMesh, RawVertex};
 use resonate_render::pipeline::{
     BloomParameters, ColorPipeline, ForwardPath, ForwardPipeline, ForwardPipelineConfig,
@@ -42,6 +44,40 @@ const BLOOM_UP_SHADER: &str = include_str!("../../../../assets/engine/shaders/bl
 const SSAO_SHADER: &str = include_str!("../../../../assets/engine/shaders/ssao.slang");
 const SSAO_BLUR_SHADER: &str = include_str!("../../../../assets/engine/shaders/ssao_blur.slang");
 const MATERIAL_XML: &str = include_str!("../../../../assets/engine/materials/forward.rmat");
+
+/// `forward.rmat` is the textured preview material (ORM channels and sample
+/// texture asset IDs). These tests upload their own textures under asset ID 2,
+/// so pin the untextured baseline: dielectric scalars, no channel selectors
+/// and the uploaded texture as albedo.
+fn baseline_material() -> MaterialInstance {
+    let mut material =
+        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    material
+        .set_override("albedo", MaterialValue::Resource("texture:2".to_string()))
+        .unwrap();
+    material
+        .set_override("metallic", MaterialValue::Scalar(0.0))
+        .unwrap();
+    material
+        .set_override("roughness", MaterialValue::Scalar(0.6))
+        .unwrap();
+    material
+        .set_override("metallicChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("roughnessChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("occlusionChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("normalEnabled", MaterialValue::Int(0))
+        .unwrap();
+    material
+        .set_override("emissiveEnabled", MaterialValue::Int(0))
+        .unwrap();
+    material
+}
 
 fn compile(
     compiler: &SlangCompiler,
@@ -207,21 +243,25 @@ fn quad(x0: f32, y0: f32, x1: f32, y1: f32, z: f32) -> RawMesh {
                 position: [x0, y0, z],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [x1, y0, z],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [x1, y1, z],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [x0, y1, z],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2, 0, 2, 3],
@@ -252,8 +292,7 @@ fn base_renderer(
         ShaderStageKind::Fragment,
     );
     let shaders = MaterialShaderPair::new(vertex, fragment).unwrap();
-    let material =
-        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    let material = baseline_material();
     let mut textures = GpuTextureCache::new();
     textures
         .upload(
@@ -485,6 +524,7 @@ fn bloom_adds_hdr_halo_to_dark_background() {
             device.wait_fence(fence, value).unwrap();
         }
         commands.destroy(&device).unwrap();
+        renderer.release_target_sources(&device).unwrap();
         cache.release_render_pass_objects(&device).unwrap();
         renderer.destroy(&device).unwrap();
         cache.destroy(&device).unwrap();
@@ -634,6 +674,7 @@ fn point_shadow_darkens_occluded_pixels_on_vulkan() {
             device.wait_fence(fence, value).unwrap();
         }
         commands.destroy(&device).unwrap();
+        renderer.release_target_sources(&device).unwrap();
         cache.release_render_pass_objects(&device).unwrap();
         renderer.destroy(&device).unwrap();
         cache.destroy(&device).unwrap();
@@ -843,6 +884,7 @@ fn ssao_darkens_occluded_ambient_on_vulkan() {
             device.wait_fence(fence, value).unwrap();
         }
         commands.destroy(&device).unwrap();
+        renderer.release_target_sources(&device).unwrap();
         cache.release_render_pass_objects(&device).unwrap();
         renderer.destroy(&device).unwrap();
         cache.destroy(&device).unwrap();

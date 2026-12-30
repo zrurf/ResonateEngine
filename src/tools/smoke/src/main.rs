@@ -416,6 +416,8 @@ window options:
                         color output path: auto, hdr, ldr or ldr-direct
                         (default auto: hdr on discrete/main, inline ldr otherwise)
     --sky <mode>        procedural sky background: auto, basic or off
+    --clouds <mode>     clouds: auto, on, off, layered or volumetric
+                        (default auto: volumetric on discrete HDR Main/High)
     --ibl <mode>        captured sky environment lighting: auto or off
                         (default auto: basic when the sky assets are available)
     --ssao <mode>       screen-space ambient occlusion: auto, on or off
@@ -433,6 +435,16 @@ window options:
     --min-render-scale <scale>
                         lowest scale dynamic resolution may pick
                         (default 0.5, range [0.25, 1.0])
+    --sun-elevation <degrees>
+                        sun elevation above the horizon (default 33.86,
+                        range [-90, 90])
+    --sun-azimuth <degrees>
+                        sun azimuth from +X toward +Y (default 63.43,
+                        range [-360, 360])
+    --sun-cycle <seconds>
+                        animate the sun around the configured direction:
+                        elevation swings +/-15 degrees while the azimuth
+                        completes a full turn every period (range [1, 600])
     --help, -h          show this help"
     );
 }

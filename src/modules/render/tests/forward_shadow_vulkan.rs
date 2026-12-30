@@ -9,7 +9,9 @@ use resonate_render::extract::{
     RenderFramePacket, RenderItem, RenderLight, RenderView,
 };
 use resonate_render::graph::ViewportExtent;
-use resonate_render::material::{MaterialInstance, MaterialShaderPair, parse_material_str};
+use resonate_render::material::{
+    MaterialInstance, MaterialShaderPair, MaterialValue, parse_material_str,
+};
 use resonate_render::mesh::{RawMesh, RawVertex};
 use resonate_render::pipeline::{
     CsmSettings, FORWARD_SHADOW_ATLAS_WIDTH, FORWARD_SHADOW_MAP_SIZE, ForwardPath, ForwardPipeline,
@@ -30,6 +32,40 @@ const FORWARD_SHADER: &str = include_str!("../../../../assets/engine/shaders/for
 const SHADOW_SHADER: &str = include_str!("../../../../assets/engine/shaders/shadow.slang");
 const BLIT_SHADER: &str = include_str!("../../../../assets/engine/shaders/blit.slang");
 const MATERIAL_XML: &str = include_str!("../../../../assets/engine/materials/forward.rmat");
+
+/// `forward.rmat` is the textured preview material (ORM channels and sample
+/// texture asset IDs). These tests upload their own textures under asset ID 2,
+/// so pin the untextured baseline: dielectric scalars, no channel selectors
+/// and the uploaded texture as albedo.
+fn baseline_material() -> MaterialInstance {
+    let mut material =
+        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    material
+        .set_override("albedo", MaterialValue::Resource("texture:2".to_string()))
+        .unwrap();
+    material
+        .set_override("metallic", MaterialValue::Scalar(0.0))
+        .unwrap();
+    material
+        .set_override("roughness", MaterialValue::Scalar(0.6))
+        .unwrap();
+    material
+        .set_override("metallicChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("roughnessChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("occlusionChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("normalEnabled", MaterialValue::Int(0))
+        .unwrap();
+    material
+        .set_override("emissiveEnabled", MaterialValue::Int(0))
+        .unwrap();
+    material
+}
 
 #[test]
 fn directional_shadow_darkens_occluded_pixels_on_vulkan() {
@@ -82,8 +118,7 @@ fn directional_shadow_darkens_occluded_pixels_on_vulkan() {
         .unwrap();
     assert_eq!(shadow_shader.layout.bindings.len(), 1);
     assert_eq!(shadow_shader.layout.push_constants[0].size, 80);
-    let material =
-        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    let material = baseline_material();
 
     let device = instance
         .create_device(
@@ -162,16 +197,19 @@ fn directional_shadow_darkens_occluded_pixels_on_vulkan() {
                 position: [-0.9, -0.9, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.9, -0.9, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.0, 0.9, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.5, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2],
@@ -183,16 +221,19 @@ fn directional_shadow_darkens_occluded_pixels_on_vulkan() {
                 position: [0.35, -0.25, 0.8],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.55, -0.25, 0.8],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.45, 0.25, 0.8],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.5, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2],
@@ -447,8 +488,7 @@ fn render_scale_present_blit_upscales_into_full_size_target_on_vulkan() {
             ShaderStageKind::Vertex,
         ))
         .unwrap();
-    let material =
-        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    let material = baseline_material();
 
     let device = instance
         .create_device(
@@ -543,16 +583,19 @@ fn render_scale_present_blit_upscales_into_full_size_target_on_vulkan() {
                 position: [-0.9, -0.9, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.9, -0.9, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.0, 0.9, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.5, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2],
@@ -762,8 +805,7 @@ fn offscreen_shadow_caster_darkens_visible_receiver_from_ecs_extract() {
             ShaderStageKind::Vertex,
         ))
         .unwrap();
-    let material =
-        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    let material = baseline_material();
 
     let device = instance
         .create_device(
@@ -840,21 +882,25 @@ fn offscreen_shadow_caster_darkens_visible_receiver_from_ecs_extract() {
                 position: [-0.999, -0.999, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.999, -0.999, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.999, 0.999, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [-0.999, 0.999, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2, 0, 2, 3],
@@ -866,16 +912,19 @@ fn offscreen_shadow_caster_darkens_visible_receiver_from_ecs_extract() {
                 position: [1.05, -0.10, 0.8],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [1.35, -0.10, 0.8],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [1.20, 0.10, 0.8],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.5, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2],
@@ -1165,21 +1214,25 @@ fn csm_cascade_configurations_render_multi_cascade_casters_on_vulkan() {
                 position: [-0.999, -0.999, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.999, -0.999, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.999, 0.999, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [-0.999, 0.999, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2, 0, 2, 3],
@@ -1191,16 +1244,19 @@ fn csm_cascade_configurations_render_multi_cascade_casters_on_vulkan() {
                 position: [1.05, -0.10, 0.8],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [1.35, -0.10, 0.8],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [1.20, 0.10, 0.8],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.5, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2],
@@ -1251,9 +1307,7 @@ fn csm_cascade_configurations_render_multi_cascade_casters_on_vulkan() {
                 ),
             })
             .unwrap();
-        let material =
-            MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap())
-                .unwrap();
+        let material = baseline_material();
         let mut textures = GpuTextureCache::new();
         textures
             .upload(

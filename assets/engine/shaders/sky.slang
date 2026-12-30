@@ -63,6 +63,13 @@ struct SkyParams {
     float4 cloudColor;
     // x = cloud shadow enabled, y = cloud shadow region size in world units.
     float4 cloudShadow;
+    // x = atmosphere LUT enabled, y = sky intensity, z = atmosphere height in
+    // metres, w = reserved.
+    float4 atmosphere;
+    Texture2D transmittanceLut;
+    SamplerState transmittanceSampler;
+    Texture2D skyViewLut;
+    SamplerState skyViewSampler;
 };
 
 RESONATE_FRAME_VIEW_BLOCK ParameterBlock<FrameViewData> frameView;
@@ -103,7 +110,7 @@ float3 skyViewDirection(float2 uv)
         skyParams.viewProjInv3 * nearClip.w;
     float3 direction = farWorld.xyz / farWorld.w - nearWorld.xyz / nearWorld.w;
     float lengthSq = dot(direction, direction);
-    return lengthSq > 1.0e-12 ? direction * rsqrt(lengthSq) : float3(0.0, 1.0, 0.0);
+    return lengthSq > 1.0e-12 ? direction * rsqrt(lengthSq) : float3(0.0, 0.0, 1.0);
 }
 
 // Deterministic per-direction hash for the optional star field.
@@ -118,8 +125,8 @@ float skyStarHash(float3 direction)
 float2 skyEquirectUv(float3 direction)
 {
     float3 dir = normalize(direction);
-    float u = atan2(dir.z, dir.x) / (2.0 * 3.14159265359) + 0.5;
-    float v = acos(clamp(dir.y, -1.0, 1.0)) / 3.14159265359;
+    float u = atan2(dir.y, dir.x) / (2.0 * 3.14159265359) + 0.5;
+    float v = acos(clamp(dir.z, -1.0, 1.0)) / 3.14159265359;
     return float2(u, v);
 }
 
@@ -128,13 +135,14 @@ float3 skyEquirectDirection(float2 uv)
     float phi = (uv.x - 0.5) * 2.0 * 3.14159265359;
     float theta = uv.y * 3.14159265359;
     float sinTheta = sin(theta);
-    return float3(sinTheta * cos(phi), cos(theta), sinTheta * sin(phi));
+    return float3(sinTheta * cos(phi), sinTheta * sin(phi), cos(theta));
 }
 
 // Three-band gradient shared with the analytic fallback sign convention.
+// The engine world is Z-up, so the elevation axis is +Z.
 float3 skyBands(float3 direction, float3 zenith, float3 horizon, float3 ground)
 {
-    float up = saturate(direction.y * 0.5 + 0.5);
+    float up = saturate(direction.z * 0.5 + 0.5);
     float3 lower = lerp(ground, horizon, saturate(up * 2.0));
     return lerp(lower, zenith, saturate(up * 2.0 - 1.0));
 }
@@ -241,16 +249,16 @@ bool resonateCloudPlanePoint(
     out float2 plane)
 {
     plane = float2(0.0, 0.0);
-    if (direction.y <= 1.0e-3)
+    if (direction.z <= 1.0e-3)
     {
         return false;
     }
-    float t = (params.layerHeight - camera.y) / direction.y;
+    float t = (params.layerHeight - camera.z) / direction.z;
     if (!(t > 0.0) || !isfinite(t))
     {
         return false;
     }
-    plane = (camera.xz + direction.xz * t) * params.noiseScale + params.wind * params.time;
+    plane = (camera.xy + direction.xy * t) * params.noiseScale + params.wind * params.time;
     return true;
 }
 
@@ -274,7 +282,7 @@ float resonateCloudCoverage(
     ResonateCloudParams params,
     float3 camera)
 {
-    float horizon = smoothstep(0.0, max(params.horizonFade, 1.0e-3), direction.y);
+    float horizon = smoothstep(0.0, max(params.horizonFade, 1.0e-3), direction.z);
     if (horizon <= 0.0)
     {
         return 0.0;
@@ -306,11 +314,61 @@ float3 resonateCloudRadiance(
 
 // Transmittance of the directional light through the cloud layer at one world
 // position. Used only by the cloud shadow map pass.
-float resonateCloudTransmittance(float2 worldXZ, ResonateCloudParams params)
+float resonateCloudTransmittance(float2 worldXY, ResonateCloudParams params)
 {
-    float2 plane = worldXZ * params.noiseScale + params.wind * params.time;
+    float2 plane = worldXY * params.noiseScale + params.wind * params.time;
     float coverage = resonateCloudCoverageAt(plane, params);
     return saturate(exp(-coverage * params.shadowStrength * 8.0));
+}
+
+// Transmittance of the atmosphere along a direction, sampled at the camera
+// altitude from the static transmittance LUT. The vertical LUT coordinate is a
+// square-root altitude distribution shared with the CPU generator.
+float3 skyAtmosphereTransmittance(float3 direction)
+{
+    float height = max(skyParams.atmosphere.z, 1.0);
+    float altitude = max(skyCameraPosition().z, 0.0);
+    float v = sqrt(saturate(altitude / height));
+    float theta = acos(clamp(direction.z, -1.0, 1.0));
+    float u = saturate(theta / 3.14159265359);
+    float3 transmittance = skyParams.transmittanceLut.SampleLevel(
+        skyParams.transmittanceSampler, float2(u, v), 0.0).rgb;
+    if (isnan(transmittance.x) || isnan(transmittance.y) || isnan(transmittance.z) ||
+        isinf(transmittance.x) || isinf(transmittance.y) || isinf(transmittance.z))
+    {
+        return float3(1.0, 1.0, 1.0);
+    }
+    return max(transmittance, float3(0.0, 0.0, 0.0));
+}
+
+// Physical sky radiance from the sun-baked sky-view LUT. The LUT stores
+// radiance per unit solar intensity for the upper hemisphere, keyed by view
+// zenith angle and azimuth relative to the sun; directions below the horizon
+// blend into the shared ground band so the lower hemisphere never samples the
+// clamped horizon row.
+float3 skyAtmosphereRadiance(float3 direction, float3 sunDir)
+{
+    float sunAzimuth = atan2(sunDir.y, sunDir.x);
+    float viewAzimuth = atan2(direction.y, direction.x);
+    float deltaAzimuth = viewAzimuth - sunAzimuth;
+    deltaAzimuth = atan2(sin(deltaAzimuth), cos(deltaAzimuth));
+    float u = saturate(deltaAzimuth / (2.0 * 3.14159265359) + 0.5);
+    float theta = acos(clamp(direction.z, -1.0, 1.0));
+    float v = saturate(theta / (0.5 * 3.14159265359));
+    float3 sky = skyParams.skyViewLut.SampleLevel(
+        skyParams.skyViewSampler, float2(u, v), 0.0).rgb;
+    if (isnan(sky.x) || isnan(sky.y) || isnan(sky.z) ||
+        isinf(sky.x) || isinf(sky.y) || isinf(sky.z))
+    {
+        sky = float3(0.0, 0.0, 0.0);
+    }
+    float intensity = max(skyParams.atmosphere.y, 0.0);
+    float3 radiance = max(sky, float3(0.0, 0.0, 0.0)) * frameView.lightColor.rgb * intensity;
+    // The ground band is a display-referred fallback, so it keeps the ambient
+    // band scale instead of following the physical sky intensity.
+    float3 ground = frameView.ambient.rgb * skyParams.ground.rgb;
+    float horizonBlend = smoothstep(-0.12, 0.02, direction.z);
+    return lerp(ground, radiance, horizonBlend);
 }
 
 // Gradient, solar lobes and branchless star field shared by the cloud and
@@ -319,12 +377,22 @@ float resonateCloudTransmittance(float2 worldXZ, ResonateCloudParams params)
 // for both low-end shader cost and drivers that miscompile the cloud branch.
 float3 skyBaseRadiance(float3 direction)
 {
-    float3 zenith = frameView.ambient.rgb * skyParams.zenith.rgb;
-    float3 horizon = frameView.ambient.rgb * skyParams.horizon.rgb;
-    float3 ground = frameView.ambient.rgb * skyParams.ground.rgb;
-    float3 radiance = skyBands(direction, zenith, horizon, ground);
-
     float3 sunDir = normalize(frameView.lightDir.xyz);
+    float3 radiance;
+    float3 sunTransmittance = float3(1.0, 1.0, 1.0);
+    if (skyParams.atmosphere.x > 0.5)
+    {
+        radiance = skyAtmosphereRadiance(direction, sunDir);
+        sunTransmittance = skyAtmosphereTransmittance(sunDir);
+    }
+    else
+    {
+        float3 zenith = frameView.ambient.rgb * skyParams.zenith.rgb;
+        float3 horizon = frameView.ambient.rgb * skyParams.horizon.rgb;
+        float3 ground = frameView.ambient.rgb * skyParams.ground.rgb;
+        radiance = skyBands(direction, zenith, horizon, ground);
+    }
+
     float sunCos = saturate(dot(direction, sunDir));
     // Smoothstep across the two cosine bounds produces an antialiased solar
     // disk whose angular radius stays well defined at low resolutions.
@@ -332,7 +400,7 @@ float3 skyBaseRadiance(float3 direction)
     float glow =
         pow(sunCos, max(skyParams.sunGlow.x, 1.0)) * skyParams.sunDisk.w +
         pow(sunCos, max(skyParams.sunGlow.y, 1.0)) * skyParams.sunGlow.z;
-    radiance += frameView.lightColor.rgb * (disk + glow);
+    radiance += frameView.lightColor.rgb * sunTransmittance * (disk + glow);
 
     // Sparse, high-contrast points fade toward the horizon so the star field
     // never competes with the bright sky band. Keep this branchless: the
@@ -340,7 +408,7 @@ float3 skyBaseRadiance(float3 direction)
     // the conditional form of this term.
     float star = smoothstep(0.996, 1.0, skyStarHash(direction));
     float starContribution =
-        star * star * max(skyParams.sunGlow.w, 0.0) * saturate(direction.y);
+        star * star * max(skyParams.sunGlow.w, 0.0) * saturate(direction.z);
     radiance += float3(starContribution, starContribution, starContribution);
     return radiance;
 }
@@ -456,8 +524,8 @@ float4 fsCloudShadow(SkyVSOutput input) : SV_Target
     }
     float region = max(skyParams.cloudShadow.y, 1.0);
     float3 camera = skyCameraPosition();
-    float2 worldXZ = camera.xz + (input.uv - 0.5) * region;
-    float transmittance = resonateCloudTransmittance(worldXZ, params);
+    float2 worldXY = camera.xy + (input.uv - 0.5) * region;
+    float transmittance = resonateCloudTransmittance(worldXY, params);
     // Fade toward fully lit at the map border so the forward pass never shows a
     // hard rectangle where the projection ends.
     float edge = max(abs(input.uv.x * 2.0 - 1.0), abs(input.uv.y * 2.0 - 1.0));

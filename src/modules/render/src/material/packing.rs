@@ -49,18 +49,28 @@ pub fn pack_material_parameters(
     let mut used_parameters = BTreeSet::new();
 
     for field in &block.fields {
-        let parameter =
-            definition
-                .parameters
-                .get(&field.name)
-                .ok_or_else(|| MaterialError::Packing {
-                    code: "material.parameter-missing".to_string(),
-                    message: format!(
-                        "parameter block '{}' requires material parameter '{}'",
-                        block.name, field.name
-                    ),
-                })?;
-        used_parameters.insert(field.name.clone());
+        let default_parameter;
+        let parameter = match definition.parameters.get(&field.name) {
+            Some(parameter) => {
+                used_parameters.insert(field.name.clone());
+                parameter
+            }
+            None => match optional_parameter_default(&field.name) {
+                Some(parameter) => {
+                    default_parameter = parameter;
+                    &default_parameter
+                }
+                None => {
+                    return Err(MaterialError::Packing {
+                        code: "material.parameter-missing".to_string(),
+                        message: format!(
+                            "parameter block '{}' requires material parameter '{}'",
+                            block.name, field.name
+                        ),
+                    });
+                }
+            },
+        };
         if let Some(offset) = field.offset {
             if !data_field_type_matches(parameter.kind, &field.slang_type) {
                 return Err(MaterialError::Packing {
@@ -166,6 +176,43 @@ pub fn pack_material_parameters(
     }
     resources.sort_by_key(|binding| binding.binding);
     Ok(PackedMaterialParameters { data, resources })
+}
+
+/// Neutral defaults for optional surface PBR parameters so older material
+/// definitions keep loading after texture channels are added.
+fn optional_parameter_default(name: &str) -> Option<MaterialParameter> {
+    let (kind, value) = match name {
+        "normalScale" | "emissiveStrength" => {
+            (MaterialParameterType::Scalar, MaterialValue::Scalar(1.0))
+        }
+        "emissiveColor" => (
+            MaterialParameterType::Color,
+            MaterialValue::Color([0.0, 0.0, 0.0, 1.0]),
+        ),
+        "normalEnabled" | "emissiveEnabled" => (MaterialParameterType::Int, MaterialValue::Int(0)),
+        "metallicChannel" | "roughnessChannel" | "occlusionChannel" => {
+            (MaterialParameterType::Int, MaterialValue::Int(-1))
+        }
+        "albedo" | "metallicMap" | "roughnessMap" | "occlusionMap" => (
+            MaterialParameterType::Texture,
+            MaterialValue::Resource("default:white".to_string()),
+        ),
+        "normalMap" => (
+            MaterialParameterType::Texture,
+            MaterialValue::Resource("default:normal".to_string()),
+        ),
+        "emissiveMap" => (
+            MaterialParameterType::Texture,
+            MaterialValue::Resource("default:black".to_string()),
+        ),
+        "albedoSampler" | "normalSampler" | "metallicSampler" | "roughnessSampler"
+        | "occlusionSampler" | "emissiveSampler" => (
+            MaterialParameterType::Sampler,
+            MaterialValue::Sampler(MaterialSampler::default()),
+        ),
+        _ => return None,
+    };
+    Some(MaterialParameter { kind, value })
 }
 
 fn data_field_type_matches(kind: MaterialParameterType, slang_type: &str) -> bool {

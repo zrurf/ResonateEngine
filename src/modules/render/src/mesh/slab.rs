@@ -501,6 +501,9 @@ fn encode_vertices(mesh: &RawMesh) -> Vec<u8> {
         for value in vertex.uv {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
+        for value in vertex.tangent {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
     }
     bytes
 }
@@ -526,16 +529,19 @@ mod tests {
                     position: [x, 0.0, 0.0],
                     normal: [0.0, 0.0, 1.0],
                     uv: [0.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
                 },
                 RawVertex {
                     position: [x + 1.0, 0.0, 0.0],
                     normal: [0.0, 0.0, 1.0],
                     uv: [1.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
                 },
                 RawVertex {
                     position: [x, 1.0, 0.0],
                     normal: [0.0, 0.0, 1.0],
                     uv: [0.0, 1.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
                 },
             ],
             vec![0, 1, 2],
@@ -577,6 +583,7 @@ mod tests {
                     position: [index as f32, 0.0, 0.0],
                     normal: [0.0, 0.0, 1.0],
                     uv: [0.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
                 })
                 .collect(),
             (0..30).map(|index| index % 12).collect(),

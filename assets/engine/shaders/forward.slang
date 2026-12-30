@@ -14,8 +14,26 @@ struct MaterialParams {
     float4 baseColor;
     float metallic;
     float roughness;
+    float normalScale;
+    float emissiveStrength;
+    float4 emissiveColor;
+    int normalEnabled;
+    int emissiveEnabled;
+    int metallicChannel;
+    int roughnessChannel;
+    int occlusionChannel;
     Texture2D albedo;
     SamplerState albedoSampler;
+    Texture2D normalMap;
+    SamplerState normalSampler;
+    Texture2D metallicMap;
+    SamplerState metallicSampler;
+    Texture2D roughnessMap;
+    SamplerState roughnessSampler;
+    Texture2D occlusionMap;
+    SamplerState occlusionSampler;
+    Texture2D emissiveMap;
+    SamplerState emissiveSampler;
 };
 
 struct FrameViewData {
@@ -36,9 +54,10 @@ struct FrameViewData {
     // widest prefiltered mip index. A uniform switch keeps the analytic fallback
     // available in the same shader instead of duplicating the whole variant.
     float4 environment;
-    // Cloud shadow state: x = 1 when the cloud shadow map is bound, y = reserved,
-    // z = world-space region size covered by the map, w = reserved. Zero keeps
-    // the cloud factor at 1.0 for shaders recorded without a cloud pass.
+    // Cloud shadow state: x = 1 when the cloud shadow map is bound, y = shadow
+    // strength, z = world-space region size covered by the map, w = cloud
+    // occlusion applied to the environment/IBL term. Zero keeps the cloud
+    // factor at 1.0 for shaders recorded without a cloud pass.
     float4 cloud;
     // Screen-space ambient occlusion state: x = 1 when the blurred AO map is
     // bound, y = radius, z = intensity, w = reserved. Zero keeps the ambient
@@ -125,6 +144,7 @@ struct VSInput {
     float3 position : POSITION;
     float3 normal : NORMAL;
     float2 uv : TEXCOORD0;
+    float4 tangent : TANGENT;
     uint instanceLocation : SV_StartInstanceLocation;
 };
 
@@ -133,6 +153,7 @@ struct VSOutput {
     float3 worldPos : TEXCOORD1;
     float3 normal : NORMAL;
     float2 uv : TEXCOORD0;
+    float4 tangent : TANGENT;
     float4 shadowCoord : TEXCOORD2;
     float4 shadowCoordNext : TEXCOORD3;
     float4 shadowBlend : TEXCOORD4;
@@ -242,6 +263,11 @@ VSOutput vsMain(VSInput input)
         instance.model1.xyz * input.normal.y +
         instance.model2.xyz * input.normal.z;
     output.normal = worldNormal;
+    float3 worldTangent =
+        instance.model0.xyz * input.tangent.x +
+        instance.model1.xyz * input.tangent.y +
+        instance.model2.xyz * input.tangent.z;
+    output.tangent = float4(worldTangent, input.tangent.w);
     output.uv = input.uv;
     ShadowCoords shadow = computeShadowCoords(world.xyz, worldNormal);
     output.shadowCoord = shadow.coord;
@@ -255,10 +281,22 @@ struct FSInput {
     float3 worldPos : TEXCOORD1;
     float3 normal : NORMAL;
     float2 uv : TEXCOORD0;
+    float4 tangent : TANGENT;
     float4 shadowCoord : TEXCOORD2;
     float4 shadowCoordNext : TEXCOORD3;
     float4 shadowBlend : TEXCOORD4;
 };
+
+// Select one channel from a sampled scalar map. Channel indices follow
+// R = 0, G = 1, B = 2, A = 3; out-of-range selectors stay neutral.
+float selectChannel(float4 value, int channel)
+{
+    if (channel == 0) return value.r;
+    if (channel == 1) return value.g;
+    if (channel == 2) return value.b;
+    if (channel == 3) return value.a;
+    return 1.0;
+}
 
 float3 fresnelSchlick(float cosTheta, float3 f0)
 {
@@ -311,10 +349,11 @@ float3 evaluateBrdf(
 }
 
 // Procedural sky bands used as the environment fallback: ground, horizon and
-// zenith colors derived from the neutral ambient color.
+// zenith colors derived from the neutral ambient color. The engine world is
+// Z-up, so elevation is the +Z component.
 float3 skyBands(float3 dir, float3 zenith, float3 horizon, float3 ground)
 {
-    float up = saturate(dir.y * 0.5 + 0.5);
+    float up = saturate(dir.z * 0.5 + 0.5);
     float3 lower = lerp(ground, horizon, saturate(up * 2.0));
     return lerp(lower, zenith, saturate(up * 2.0 - 1.0));
 }
@@ -330,18 +369,18 @@ float3 skyRadiance(float3 dir, float3 sunDir, float3 sunColor, float3 zenith, fl
 }
 
 // Hemisphere-averaged sky band radiance around `n`, approximating the diffuse
-// irradiance integral without a prefiltered probe.
+// irradiance integral without a prefiltered probe. Elevation is +Z.
 float3 hemisphereRadiance(float3 n, float3 zenith, float3 horizon, float3 ground)
 {
-    float3 up = skyBands(float3(0.0, 1.0, 0.0), zenith, horizon, ground);
-    float3 down = skyBands(float3(0.0, -1.0, 0.0), zenith, horizon, ground);
-    float2 side = float2(n.x, n.z);
+    float3 up = skyBands(float3(0.0, 0.0, 1.0), zenith, horizon, ground);
+    float3 down = skyBands(float3(0.0, 0.0, -1.0), zenith, horizon, ground);
+    float2 side = n.xy;
     float sideLength = length(side);
     float3 sideDir = sideLength > 1.0e-4
-        ? float3(side.x / sideLength, 0.0, side.y / sideLength)
+        ? float3(side.x / sideLength, side.y / sideLength, 0.0)
         : float3(1.0, 0.0, 0.0);
     float3 around = skyBands(sideDir, zenith, horizon, ground);
-    float t = saturate(n.y * 0.5 + 0.5);
+    float t = saturate(n.z * 0.5 + 0.5);
     float3 low = lerp(down, around, saturate(t * 2.0));
     return lerp(low, up, saturate(t * 2.0 - 1.0));
 }
@@ -359,11 +398,12 @@ float3 environmentBrdf(float3 f0, float roughness, float ndv)
 
 // Equirectangular lookup shared with sky.slang; the captured environment map is
 // stored in that parameterisation so reflections and the visible sky agree.
+// The pole is +Z to match the engine's Z-up world.
 float2 environmentEquirectUv(float3 direction)
 {
     float3 dir = normalize(direction);
-    float u = atan2(dir.z, dir.x) / (2.0 * 3.14159265359) + 0.5;
-    float v = acos(clamp(dir.y, -1.0, 1.0)) / 3.14159265359;
+    float u = atan2(dir.y, dir.x) / (2.0 * 3.14159265359) + 0.5;
+    float v = acos(clamp(dir.z, -1.0, 1.0)) / 3.14159265359;
     return float2(u, v);
 }
 
@@ -516,7 +556,7 @@ float sampleCloudShadow(float3 worldPos)
     }
     float region = max(frameView.cloud.z, 1.0);
     float3 cameraPos = shadowData[16].xyz;
-    float2 uv = 0.5 + (worldPos.xz - cameraPos.xz) / region;
+    float2 uv = 0.5 + (worldPos.xy - cameraPos.xy) / region;
     float edge = max(abs(uv.x * 2.0 - 1.0), abs(uv.y * 2.0 - 1.0));
     float fade = smoothstep(1.0, 0.75, edge);
     float sampled = cloudShadowMap.SampleLevel(cloudShadowSampler, clamp(uv, 0.0, 1.0), 0.0);
@@ -530,9 +570,32 @@ float sampleCloudShadow(float3 worldPos)
 // scene radiance; only the entry point decides how it reaches the LDR target.
 float3 shadeSurface(FSInput input)
 {
-    float3 n = normalize(input.normal);
-    if (!isFiniteVector(n) || dot(n, n) < 1.0e-8) {
-        n = float3(0.0, 0.0, 1.0);
+    float3 geometricNormal = normalize(input.normal);
+    if (!isFiniteVector(geometricNormal) || dot(geometricNormal, geometricNormal) < 1.0e-8) {
+        geometricNormal = float3(0.0, 0.0, 1.0);
+    }
+    float3 n = geometricNormal;
+    if (materialParams.normalEnabled != 0) {
+        float3 tangentNormal =
+            materialParams.normalMap.Sample(materialParams.normalSampler, input.uv).rgb * 2.0 - 1.0;
+        if (isFiniteVector(tangentNormal)) {
+            tangentNormal.xy *= materialParams.normalScale;
+            float3 tangent =
+                input.tangent.xyz - geometricNormal * dot(geometricNormal, input.tangent.xyz);
+            float tangentLengthSq = dot(tangent, tangent);
+            if (isFiniteVector(tangent) && tangentLengthSq > 1.0e-8) {
+                tangent *= rsqrt(tangentLengthSq);
+                float sign = input.tangent.w < 0.0 ? -1.0 : 1.0;
+                float3 bitangent = cross(geometricNormal, tangent) * sign;
+                float3 mapped =
+                    tangent * tangentNormal.x +
+                    bitangent * tangentNormal.y +
+                    geometricNormal * tangentNormal.z;
+                if (isFiniteVector(mapped) && dot(mapped, mapped) > 1.0e-8) {
+                    n = normalize(mapped);
+                }
+            }
+        }
     }
     float3 v = normalize(shadowData[16].xyz - input.worldPos);
     if (!isFiniteVector(v) || dot(v, v) < 1.0e-8) {
@@ -542,12 +605,39 @@ float3 shadeSurface(FSInput input)
     float4 albedo = materialParams.albedo.Sample(materialParams.albedoSampler, input.uv);
     float3 base = materialParams.baseColor.rgb * albedo.rgb;
     float metallic = saturate(materialParams.metallic);
+    if (materialParams.metallicChannel >= 0) {
+        float4 sample = materialParams.metallicMap.Sample(materialParams.metallicSampler, input.uv);
+        metallic = saturate(metallic * selectChannel(sample, materialParams.metallicChannel));
+    }
     float roughness = clamp(materialParams.roughness, MIN_ROUGHNESS, 1.0);
+    if (materialParams.roughnessChannel >= 0) {
+        float4 sample = materialParams.roughnessMap.Sample(materialParams.roughnessSampler, input.uv);
+        roughness = clamp(
+            roughness * selectChannel(sample, materialParams.roughnessChannel),
+            MIN_ROUGHNESS,
+            1.0);
+    }
+    float materialOcclusion = 1.0;
+    if (materialParams.occlusionChannel >= 0) {
+        float4 sample = materialParams.occlusionMap.Sample(materialParams.occlusionSampler, input.uv);
+        materialOcclusion = saturate(selectChannel(sample, materialParams.occlusionChannel));
+    }
+    float3 emissive = float3(0.0, 0.0, 0.0);
+    if (materialParams.emissiveEnabled != 0) {
+        float3 emissiveSample =
+            materialParams.emissiveMap.Sample(materialParams.emissiveSampler, input.uv).rgb;
+        emissive = materialParams.emissiveColor.rgb * emissiveSample *
+            max(materialParams.emissiveStrength, 0.0);
+        if (!isFiniteVector(emissive)) {
+            emissive = float3(0.0, 0.0, 0.0);
+        }
+    }
     float3 diffuseColor = base * (1.0 - metallic);
     float3 f0 = lerp(DIELECTRIC_F0, base, metallic);
 
+    float cloudShadow = sampleCloudShadow(input.worldPos);
     float shadow = sampleDirectionalShadow(input.shadowCoord, input.shadowCoordNext, input.shadowBlend.x)
-        * sampleCloudShadow(input.worldPos);
+        * cloudShadow;
     float3 sunDir = normalize(frameView.lightDir.xyz);
     float3 sunRadiance = frameView.lightColor.rgb * shadow;
     float3 color = evaluateBrdf(n, v, sunDir, diffuseColor, f0, roughness) * sunRadiance;
@@ -580,6 +670,12 @@ float3 shadeSurface(FSInput input)
     // through the frame-view ambient alpha, so switching to the captured
     // environment never introduces a second global strength knob.
     float environmentIntensity = max(frameView.ambient.w, 0.0);
+    // Cloud occlusion also attenuates the environment/IBL term under the cloud
+    // shadow so a cloud deck darkens indirect light instead of only direct sun.
+    if (frameView.cloud.x > 0.5)
+    {
+        environmentIntensity *= lerp(1.0, cloudShadow, saturate(frameView.cloud.w));
+    }
     float ndv = max(saturate(dot(n, v)), 1.0e-4);
     float3 irradiance;
     float3 radiance;
@@ -612,7 +708,8 @@ float3 shadeSurface(FSInput input)
     // Screen-space ambient occlusion attenuates only the indirect
     // (environment) term. Direct sunlight and clustered point lights keep their
     // full intensity, so contact shadows never darken a lit surface beyond the
-    // occlusion it actually receives from the surrounding geometry.
+    // occlusion it actually receives from the surrounding geometry. The
+    // material occlusion map combines with SSAO on the same indirect term.
     float ambientOcclusion = 1.0;
     if (frameView.ssao.x > 0.5)
     {
@@ -623,10 +720,11 @@ float3 shadeSurface(FSInput input)
             ambientOcclusion = saturate(sampledOcclusion);
         }
     }
+    ambientOcclusion = saturate(ambientOcclusion * materialOcclusion);
     float3 environment = (irradiance * diffuseColor + radiance * environmentBrdf(f0, roughness, ndv))
         * (environmentIntensity * ambientOcclusion);
 
-    return sanitizeColor(color + environment + frameView.tint.rgb);
+    return sanitizeColor(color + environment + emissive + frameView.tint.rgb);
 }
 
 [shader("fragment")]

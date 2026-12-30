@@ -33,11 +33,14 @@ use crate::shader::{
     BindingKindArtifact, CookedShader, ParameterBlockArtifact, ShaderLayoutArtifact,
     ShaderStageKind,
 };
+use crate::texture::{GpuTextureCache, RawTexture};
 
+use super::atmosphere::{ATMOSPHERE_SKY_VIEW_ASSET_ID, ATMOSPHERE_TRANSMITTANCE_ASSET_ID};
 use super::lighting::ClusterGrid;
 use super::scene::{
     FORWARD_SCENE_FRAME_VIEW_SLOTS, FrameViewResources, SKY_PARAMS_BLOCK, SceneRendererError,
-    SkyParameters, encode_sky_parameters, validate_sky_parameter_block,
+    SkyParameters, SkyStaticResources, encode_sky_parameters, resolve_sky_resource,
+    sky_parameter_resources, validate_sky_parameter_block,
 };
 use super::scene_bindings::{
     FrameViewLayout, SCENE_FRAME_VIEW_BLOCK, SceneSamplerBinding, SceneTextureBinding,
@@ -123,6 +126,19 @@ pub struct SkyEnvironmentCapture {
     push_stages: ShaderStageFlags,
     parameters: SkyParameters,
     environment: Option<SkyEnvironment>,
+    /// Owned LUT uploads used when the capture shader samples the atmosphere.
+    atmosphere_cache: GpuTextureCache,
+    /// Fallback placeholder bound when no atmosphere LUTs were supplied.
+    placeholder_texture: Option<TextureHandle>,
+    placeholder_view: Option<TextureViewHandle>,
+    placeholder_sampler: Option<SamplerHandle>,
+    placeholder_ready: bool,
+    atmosphere_uploaded: bool,
+    params_group: u32,
+    transmittance_binding: Option<u32>,
+    sky_view_binding: Option<u32>,
+    sky_view_sampler_binding: Option<u32>,
+    transmittance_sampler_binding: Option<u32>,
 }
 
 impl SkyEnvironmentCapture {
@@ -312,11 +328,116 @@ impl SkyEnvironmentCapture {
             &frame_view_block,
             frame_view_layout,
         )?;
-        let empty = PackedMaterialParameters {
-            data: vec![0u8; params_block.size_bytes as usize],
-            resources: Vec::new(),
-        };
+        let resources = sky_parameter_resources(&params_block);
         let mut params_slots = Vec::with_capacity(FORWARD_SCENE_FRAME_VIEW_SLOTS);
+        let mut placeholder = CapturePlaceholder::default();
+        let static_resources = if resources.is_empty() {
+            None
+        } else {
+            let texture = match device.create_texture(TextureDesc {
+                dimension: TextureDimension::D2,
+                width: 1,
+                height: 1,
+                depth_or_layers: 1,
+                mip_levels: 1,
+                sample_count: 1,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED,
+                memory: MemoryKind::DeviceLocal,
+                initial_state: TextureState::new(
+                    PipelineStage::NONE,
+                    AccessFlags::NONE,
+                    TextureLayout::Undefined,
+                ),
+            }) {
+                Ok(texture) => texture,
+                Err(error) => {
+                    destroy_partial(
+                        device,
+                        frame_view,
+                        params_slots,
+                        &mut placeholder,
+                        render_pass,
+                    );
+                    return Err(error.into());
+                }
+            };
+            placeholder.texture = Some(texture);
+            let view = match device.create_texture_view(TextureViewDesc {
+                texture,
+                view_type: TextureViewType::D2,
+                format: None,
+                aspect: TextureAspect::Color,
+                base_mip_level: 0,
+                mip_level_count: 1,
+                base_array_layer: 0,
+                array_layer_count: 1,
+            }) {
+                Ok(view) => view,
+                Err(error) => {
+                    destroy_partial(
+                        device,
+                        frame_view,
+                        params_slots,
+                        &mut placeholder,
+                        render_pass,
+                    );
+                    return Err(error.into());
+                }
+            };
+            placeholder.view = Some(view);
+            let linear_sampler = match device.create_sampler(SamplerDesc {
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                mipmap_filter: FilterMode::Linear,
+                address_u: resonate_rhi::AddressMode::ClampToEdge,
+                address_v: resonate_rhi::AddressMode::ClampToEdge,
+                address_w: resonate_rhi::AddressMode::ClampToEdge,
+                ..SamplerDesc::default()
+            }) {
+                Ok(sampler) => sampler,
+                Err(error) => {
+                    destroy_partial(
+                        device,
+                        frame_view,
+                        params_slots,
+                        &mut placeholder,
+                        render_pass,
+                    );
+                    return Err(error.into());
+                }
+            };
+            placeholder.sampler = Some(linear_sampler);
+            Some(SkyStaticResources {
+                transmittance_view: view,
+                sky_view_view: view,
+                linear_sampler,
+            })
+        };
+        let transmittance_binding = params_block
+            .fields
+            .iter()
+            .find(|field| field.name == "transmittanceLut")
+            .and_then(|field| field.binding);
+        let sky_view_binding = params_block
+            .fields
+            .iter()
+            .find(|field| field.name == "skyViewLut")
+            .and_then(|field| field.binding);
+        let sky_view_sampler_binding = params_block
+            .fields
+            .iter()
+            .find(|field| field.name == "skyViewSampler")
+            .and_then(|field| field.binding);
+        let transmittance_sampler_binding = params_block
+            .fields
+            .iter()
+            .find(|field| field.name == "transmittanceSampler")
+            .and_then(|field| field.binding);
+        let packed = PackedMaterialParameters {
+            data: vec![0u8; params_block.size_bytes as usize],
+            resources,
+        };
         let mut slot_error = None;
         for _ in 0..FORWARD_SCENE_FRAME_VIEW_SLOTS {
             match GpuMaterial::create(
@@ -324,15 +445,16 @@ impl SkyEnvironmentCapture {
                 capture_binding_layout,
                 &capture_layout,
                 &params_block,
-                &empty,
-                |binding| {
-                    Err(MaterialError::Gpu {
+                &packed,
+                |binding| match &static_resources {
+                    Some(resources) => resolve_sky_resource(binding, resources),
+                    None => Err(MaterialError::Gpu {
                         code: "sky.environment-resource".to_string(),
                         message: format!(
-                            "sky capture parameter block must not declare resource field '{}'",
+                            "sky capture parameter block declares resource field '{}' without atmosphere resources",
                             binding.name
                         ),
-                    })
+                    }),
                 },
             ) {
                 Ok(slot) => params_slots.push(slot),
@@ -343,7 +465,13 @@ impl SkyEnvironmentCapture {
             }
         }
         if let Some(error) = slot_error {
-            destroy_partial(device, frame_view, params_slots, render_pass);
+            destroy_partial(
+                device,
+                frame_view,
+                params_slots,
+                &mut placeholder,
+                render_pass,
+            );
             return Err(error.into());
         }
         let sampler = match device.create_sampler(SamplerDesc {
@@ -357,10 +485,17 @@ impl SkyEnvironmentCapture {
         }) {
             Ok(sampler) => sampler,
             Err(error) => {
-                destroy_partial(device, frame_view, params_slots, render_pass);
+                destroy_partial(
+                    device,
+                    frame_view,
+                    params_slots,
+                    &mut placeholder,
+                    render_pass,
+                );
                 return Err(error.into());
             }
         };
+        let params_group = params_block.group;
         Ok(Self {
             cache: std::mem::take(cache),
             desc,
@@ -381,12 +516,178 @@ impl SkyEnvironmentCapture {
             push_stages,
             parameters: SkyParameters::default(),
             environment: None,
+            atmosphere_cache: GpuTextureCache::new(),
+            placeholder_texture: placeholder.texture,
+            placeholder_view: placeholder.view,
+            placeholder_sampler: placeholder.sampler,
+            placeholder_ready: false,
+            atmosphere_uploaded: false,
+            params_group,
+            transmittance_binding,
+            sky_view_binding,
+            sky_view_sampler_binding,
+            transmittance_sampler_binding,
         })
     }
 
     /// Override the sky tunables used by the next capture.
     pub fn set_parameters(&mut self, parameters: SkyParameters) {
+        let mut parameters = parameters;
+        if parameters.atmosphere_enabled
+            && self.sky_view_binding.is_some()
+            && !self.atmosphere_uploaded
+        {
+            parameters.atmosphere_enabled = false;
+        }
         self.parameters = parameters;
+    }
+
+    /// Upload the atmosphere LUTs and bind them into every capture parameter
+    /// slot. Must run before [`Self::capture`] when the sky parameters enable
+    /// the atmosphere path; without it the capture keeps the placeholder and
+    /// falls back to the analytic gradient sky.
+    pub fn set_atmosphere_luts(
+        &mut self,
+        device: &Device,
+        queue: QueueHandle,
+        transmittance: &RawTexture,
+        sky_view: &RawTexture,
+    ) -> Result<(), SceneRendererError> {
+        self.atmosphere_cache.upload(
+            device,
+            queue,
+            ATMOSPHERE_TRANSMITTANCE_ASSET_ID,
+            transmittance,
+        )?;
+        self.atmosphere_cache
+            .upload(device, queue, ATMOSPHERE_SKY_VIEW_ASSET_ID, sky_view)?;
+        let linear_sampler = self.atmosphere_cache.sampler(
+            device,
+            SamplerDesc {
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                mipmap_filter: FilterMode::Linear,
+                address_u: resonate_rhi::AddressMode::ClampToEdge,
+                address_v: resonate_rhi::AddressMode::ClampToEdge,
+                address_w: resonate_rhi::AddressMode::ClampToEdge,
+                ..SamplerDesc::default()
+            },
+        )?;
+        let sky_view_view = self
+            .atmosphere_cache
+            .texture(ATMOSPHERE_SKY_VIEW_ASSET_ID)
+            .ok_or_else(|| {
+                SceneRendererError::Environment(
+                    "atmosphere sky-view texture is missing after upload".to_string(),
+                )
+            })?
+            .view;
+        let transmittance_view = self
+            .atmosphere_cache
+            .texture(ATMOSPHERE_TRANSMITTANCE_ASSET_ID)
+            .ok_or_else(|| {
+                SceneRendererError::Environment(
+                    "atmosphere transmittance texture is missing after upload".to_string(),
+                )
+            })?
+            .view;
+        let update = |binding: Option<u32>, resource: BindingResource| -> Result<(), RhiError> {
+            let Some(binding) = binding else {
+                return Ok(());
+            };
+            let writes = [BindingSetWrite::new(
+                self.params_group,
+                binding,
+                0,
+                resource,
+            )];
+            for slot in &self.params_slots {
+                device.update_binding_set(slot.binding_set(), &writes)?;
+            }
+            Ok(())
+        };
+        update(
+            self.transmittance_binding,
+            BindingResource::TextureView(transmittance_view),
+        )?;
+        update(
+            self.sky_view_binding,
+            BindingResource::TextureView(sky_view_view),
+        )?;
+        update(
+            self.transmittance_sampler_binding,
+            BindingResource::Sampler(linear_sampler),
+        )?;
+        update(
+            self.sky_view_sampler_binding,
+            BindingResource::Sampler(linear_sampler),
+        )?;
+        self.atmosphere_uploaded = true;
+        Ok(())
+    }
+
+    /// Replace the baked sky-view LUT in the capture parameter slots.
+    ///
+    /// The transmittance LUT stays untouched. Capture parameter slots are only
+    /// referenced by the synchronous capture command list, which is destroyed
+    /// after its fence wait, so this can run between captures. The caller must
+    /// still drain main-render frames before calling [`Self::capture`] again,
+    /// because the re-capture overwrites the environment texture they sample.
+    pub fn update_atmosphere_sky_view(
+        &mut self,
+        device: &Device,
+        queue: QueueHandle,
+        sky_view: &RawTexture,
+    ) -> Result<(), SceneRendererError> {
+        if !self.atmosphere_uploaded {
+            return Err(SceneRendererError::Environment(
+                "atmosphere LUTs are not initialized".to_string(),
+            ));
+        }
+        let previous = self.atmosphere_cache.upload_deferred(
+            device,
+            queue,
+            ATMOSPHERE_SKY_VIEW_ASSET_ID,
+            sky_view,
+        )?;
+        let sky_view_view = self
+            .atmosphere_cache
+            .texture(ATMOSPHERE_SKY_VIEW_ASSET_ID)
+            .ok_or_else(|| {
+                SceneRendererError::Environment(
+                    "atmosphere sky-view texture is missing after upload".to_string(),
+                )
+            })?
+            .view;
+        let update_result = (|| -> Result<(), RhiError> {
+            let Some(binding) = self.sky_view_binding else {
+                return Ok(());
+            };
+            let writes = [BindingSetWrite::new(
+                self.params_group,
+                binding,
+                0,
+                BindingResource::TextureView(sky_view_view),
+            )];
+            for slot in &self.params_slots {
+                device.update_binding_set(slot.binding_set(), &writes)?;
+            }
+            Ok(())
+        })();
+        match update_result {
+            Ok(()) => {
+                if let Some(previous) = previous {
+                    GpuTextureCache::destroy_texture(device, previous)?;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(previous) = previous {
+                    let _ = GpuTextureCache::destroy_texture(device, previous);
+                }
+                Err(error.into())
+            }
+        }
     }
 
     /// Current capture resolution and mip count.
@@ -524,6 +825,38 @@ impl SkyEnvironmentCapture {
             } else {
                 TextureLayout::Undefined
             };
+            // The placeholder stays bound until atmosphere LUTs are uploaded,
+            // but validation checks its layout as soon as the descriptor is
+            // statically referenced, so move it to read-only on first use.
+            if let Some(texture) = self.placeholder_texture {
+                let layout_before = if self.placeholder_ready {
+                    TextureLayout::ShaderReadOnlyOptimal
+                } else {
+                    TextureLayout::Undefined
+                };
+                let transfer = device.begin_transfer_encoder(list)?;
+                transfer.barrier(&[Barrier::Texture(TextureBarrier {
+                    texture,
+                    range: SubresourceRange::new(0, 1, 0, 1),
+                    sync_before: if layout_before == TextureLayout::Undefined {
+                        PipelineStage::NONE
+                    } else {
+                        PipelineStage::FRAGMENT_SHADER
+                    },
+                    sync_after: PipelineStage::FRAGMENT_SHADER,
+                    access_before: if layout_before == TextureLayout::Undefined {
+                        AccessFlags::NONE
+                    } else {
+                        AccessFlags::SHADER_SAMPLED_READ
+                    },
+                    access_after: AccessFlags::SHADER_SAMPLED_READ,
+                    layout_before,
+                    layout_after: TextureLayout::ShaderReadOnlyOptimal,
+                    flags: BarrierFlags::NONE,
+                })])?;
+                transfer.end()?;
+                self.placeholder_ready = true;
+            }
             transition_all_mips(
                 device,
                 list,
@@ -711,6 +1044,16 @@ impl SkyEnvironmentCapture {
         if let Some(environment) = self.environment.take() {
             record(device.destroy_texture(environment.texture));
         }
+        record(self.atmosphere_cache.destroy(device));
+        if let Some(sampler) = self.placeholder_sampler.take() {
+            record(device.destroy_sampler(sampler));
+        }
+        if let Some(view) = self.placeholder_view.take() {
+            record(device.destroy_texture_view(view));
+        }
+        if let Some(texture) = self.placeholder_texture.take() {
+            record(device.destroy_texture(texture));
+        }
         // Graphics pipelines and framebuffers keep the render pass alive, so it
         // is destroyed only after the pipeline cache released both.
         record(self.cache.destroy(device));
@@ -733,15 +1076,38 @@ impl std::fmt::Debug for SkyEnvironmentCapture {
     }
 }
 
+#[derive(Default)]
+struct CapturePlaceholder {
+    texture: Option<TextureHandle>,
+    view: Option<TextureViewHandle>,
+    sampler: Option<SamplerHandle>,
+}
+
+impl CapturePlaceholder {
+    fn destroy(&mut self, device: &Device) {
+        if let Some(sampler) = self.sampler.take() {
+            let _ = device.destroy_sampler(sampler);
+        }
+        if let Some(view) = self.view.take() {
+            let _ = device.destroy_texture_view(view);
+        }
+        if let Some(texture) = self.texture.take() {
+            let _ = device.destroy_texture(texture);
+        }
+    }
+}
+
 fn destroy_partial(
     device: &Device,
     frame_view: FrameViewResources,
     params_slots: Vec<GpuMaterial>,
+    placeholder: &mut CapturePlaceholder,
     render_pass: RenderPassHandle,
 ) {
     for slot in params_slots {
         let _ = slot.destroy(device);
     }
+    placeholder.destroy(device);
     let _ = frame_view.destroy(device);
     let _ = device.destroy_render_pass(render_pass);
 }

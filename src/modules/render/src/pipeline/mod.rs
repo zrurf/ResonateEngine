@@ -7,12 +7,30 @@
 //! depth-prepass path; both share the same forward pass contract so material
 //! and draw submission code does not branch on the selected variant.
 
+mod atmosphere;
 mod batching;
+mod cloud;
 mod environment;
 mod lighting;
 mod scene;
 mod scene_bindings;
 
+pub use atmosphere::{
+    ATMOSPHERE_SKY_VIEW_ASSET_ID, ATMOSPHERE_SKY_VIEW_HEIGHT, ATMOSPHERE_SKY_VIEW_WIDTH,
+    ATMOSPHERE_TRANSMITTANCE_ASSET_ID, ATMOSPHERE_TRANSMITTANCE_HEIGHT,
+    ATMOSPHERE_TRANSMITTANCE_WIDTH, AtmosphereParameters, SKY_VIEW_CACHE_CAPACITY,
+    SKY_VIEW_ELEVATION_STEP_DEGREES, SKY_VIEW_REBAKE_INTERVAL_MS, SkyViewDecision, SkyViewEntry,
+    SkyViewKey, SkyViewLutCache, sky_irradiance, sky_view_texture, sun_direction_from_angles,
+    sun_elevation_degrees, sun_transmittance, transmittance_texture,
+};
+pub use cloud::{
+    CLOUD_DETAIL_ATLAS_HEIGHT, CLOUD_DETAIL_ATLAS_TILES_X, CLOUD_DETAIL_ATLAS_TILES_Y,
+    CLOUD_DETAIL_ATLAS_WIDTH, CLOUD_DETAIL_NOISE_ASSET_ID, CLOUD_DETAIL_NOISE_SIZE,
+    CLOUD_SCATTER_LUT_ASSET_ID, CLOUD_SCATTER_LUT_SIZE, CLOUD_SCATTER_MAX_OPTICAL_DEPTH,
+    CLOUD_SHAPE_ATLAS_SIZE, CLOUD_SHAPE_ATLAS_TILES, CLOUD_SHAPE_NOISE_ASSET_ID,
+    CLOUD_SHAPE_NOISE_SIZE, CLOUD_WEATHER_ASSET_ID, CLOUD_WEATHER_SIZE, detail_noise_texture,
+    scatter_lut_texture, scatter_lut_value, shape_noise_texture, weather_texture,
+};
 pub use environment::{
     SKY_PREFILTER_PUSH_BYTES, SKY_PREFILTER_SAMPLER_BINDING, SKY_PREFILTER_TEXTURE_BINDING,
     SkyEnvironment, SkyEnvironmentCapture, SkyEnvironmentDesc,
@@ -30,12 +48,13 @@ pub use lighting::{
 };
 pub use scene::{
     BLOOM_DETAIL_SAMPLER_BINDING, BLOOM_DETAIL_TEXTURE_BINDING, BLOOM_SOURCE_SAMPLER_BINDING,
-    BLOOM_SOURCE_TEXTURE_BINDING, BloomParameters, FORWARD_SCENE_FRAME_VIEW_SLOTS,
-    FORWARD_SCENE_PUSH_BYTES, FXAA_PUSH_BYTES, FXAA_SAMPLER_BINDING, FXAA_TEXTURE_BINDING,
-    ForwardSceneRenderer, GpuMesh, MOTION_VECTOR_PARAMS_BLOCK, PRESENT_BLIT_SAMPLER_BINDING,
-    PRESENT_BLIT_TEXTURE_BINDING, PointShadowSettings, SKY_PARAMS_BLOCK,
-    SSAO_BLUR_SOURCE_SAMPLER_BINDING, SSAO_BLUR_SOURCE_TEXTURE_BINDING, SSAO_DEPTH_SAMPLER_BINDING,
-    SSAO_DEPTH_TEXTURE_BINDING, SceneRendererError, SkyParameters, SsaoParameters, SubmissionStats,
+    BLOOM_SOURCE_TEXTURE_BINDING, BloomParameters, CLOUD_PARAMS_BLOCK, CloudParameters,
+    FORWARD_SCENE_FRAME_VIEW_SLOTS, FORWARD_SCENE_PUSH_BYTES, FXAA_PUSH_BYTES,
+    FXAA_SAMPLER_BINDING, FXAA_TEXTURE_BINDING, ForwardSceneRenderer, GpuMesh,
+    MOTION_VECTOR_PARAMS_BLOCK, PRESENT_BLIT_SAMPLER_BINDING, PRESENT_BLIT_TEXTURE_BINDING,
+    PointShadowSettings, SKY_PARAMS_BLOCK, SSAO_BLUR_SOURCE_SAMPLER_BINDING,
+    SSAO_BLUR_SOURCE_TEXTURE_BINDING, SSAO_DEPTH_SAMPLER_BINDING, SSAO_DEPTH_TEXTURE_BINDING,
+    SceneRendererError, SkyAtmosphereBinding, SkyParameters, SsaoParameters, SubmissionStats,
     TAA_HISTORY_SAMPLER_BINDING, TAA_HISTORY_TEXTURE_BINDING, TAA_MOTION_SAMPLER_BINDING,
     TAA_MOTION_TEXTURE_BINDING, TAA_PUSH_BYTES, TAA_SCENE_SAMPLER_BINDING,
     TAA_SCENE_TEXTURE_BINDING, TONEMAP_PUSH_BYTES, TONEMAP_SAMPLER_BINDING,
@@ -128,6 +147,10 @@ pub struct ForwardPipelineConfig {
     pub taa: bool,
     pub sky: bool,
     pub clouds: bool,
+    /// Enable the HDR volumetric cloud march/composite pair instead of the
+    /// layered sky-shader cloud fallback. Only effective with `clouds`, HDR
+    /// scene color and the depth-prepass topology.
+    pub volumetric_clouds: bool,
     pub ssao: bool,
     pub bloom: bool,
     pub point_shadows: bool,
@@ -165,6 +188,9 @@ pub const FORWARD_BLOOM_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// Format of the motion-vector prepass target (previous UV minus current UV).
 pub const FORWARD_MOTION_VECTOR_FORMAT: TextureFormat = TextureFormat::Rg16Float;
 
+/// Format of the half-resolution volumetric cloud history/output targets.
+pub const FORWARD_CLOUD_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+
 /// Byte size of each bloom pass push constant block.
 pub const FORWARD_BLOOM_PUSH_BYTES: u32 = 64;
 
@@ -184,6 +210,7 @@ impl ForwardPipelineConfig {
             taa: false,
             sky: false,
             clouds: false,
+            volumetric_clouds: false,
             ssao: false,
             bloom: false,
             point_shadows: false,
@@ -212,6 +239,7 @@ impl ForwardPipelineConfig {
             taa: false,
             sky: false,
             clouds: false,
+            volumetric_clouds: false,
             ssao: false,
             bloom: false,
             point_shadows: false,
@@ -315,6 +343,14 @@ impl ForwardPipelineConfig {
         self
     }
 
+    /// Insert the half-resolution volumetric cloud march and composite passes.
+    /// They sample scene depth and HDR scene color, so the request is dropped
+    /// unless clouds are enabled on the HDR depth-prepass topology.
+    pub const fn with_volumetric_clouds(mut self, enabled: bool) -> Self {
+        self.volumetric_clouds = enabled;
+        self
+    }
+
     /// Insert the half-resolution SSAO pair (AO generation and depth-aware
     /// blur) between the depth prepass and the forward color pass. SSAO reads
     /// the prepass depth, so the request is dropped on the single-pass path;
@@ -381,6 +417,10 @@ pub struct ForwardPipeline {
     shadow_map_resource: Option<ResourceId>,
     cloud_shadow_pass: Option<PassId>,
     cloud_shadow_resource: Option<ResourceId>,
+    cloud_march_pass: Option<PassId>,
+    cloud_composite_pass: Option<PassId>,
+    cloud_history_resource: Option<ResourceId>,
+    cloud_output_resource: Option<ResourceId>,
     ssao_pass: Option<PassId>,
     ssao_blur_pass: Option<PassId>,
     ssao_raw_resource: Option<ResourceId>,
@@ -429,6 +469,11 @@ impl ForwardPipeline {
         // TAA consumes HDR scene color and prepass depth, so it only exists on
         // the HDR depth-prepass topology.
         config.taa &= config.is_hdr() && matches!(config.path, ForwardPath::DepthPrepass);
+        // Volumetric clouds read scene depth and composite into HDR scene
+        // color, so they share the same topology constraint as TAA and also
+        // require the cloud shadow/resource pair to be enabled.
+        config.volumetric_clouds &=
+            config.clouds && config.is_hdr() && matches!(config.path, ForwardPath::DepthPrepass);
         config.csm = config.csm.normalized();
         config.point_shadow_max_lights = config.point_shadow_max_lights.clamp(1, 4);
         config.point_shadow_face_resolution = if config.point_shadow_face_resolution <= 128 {
@@ -633,6 +678,40 @@ impl ForwardPipeline {
                     denominator: 1,
                 })
                 .with_formats([FORWARD_HDR_SCENE_COLOR_FORMAT])
+                .with_initial_state(ResourceState::SampledRead),
+            )?;
+            (Some(history), Some(output))
+        } else {
+            (None, None)
+        };
+        // Half-resolution volumetric cloud ping-pong targets. The history
+        // texture is supplied externally and alternates roles with the cloud
+        // output between frames, mirroring the TAA history convention.
+        let (cloud_history_resource, cloud_output_resource) = if config.volumetric_clouds {
+            let history = graph.create_resource(
+                ResourceDesc::new(
+                    "forward.cloud-history",
+                    ResourceKind::Texture2D,
+                    ResourceLifetime::External,
+                )
+                .with_size(SizeExpr::ViewportScale {
+                    numerator: 1,
+                    denominator: 2,
+                })
+                .with_formats([FORWARD_CLOUD_FORMAT])
+                .with_initial_state(ResourceState::ColorAttachment),
+            )?;
+            let output = graph.create_resource(
+                ResourceDesc::new(
+                    "forward.cloud-output",
+                    ResourceKind::Texture2D,
+                    ResourceLifetime::External,
+                )
+                .with_size(SizeExpr::ViewportScale {
+                    numerator: 1,
+                    denominator: 2,
+                })
+                .with_formats([FORWARD_CLOUD_FORMAT])
                 .with_initial_state(ResourceState::SampledRead),
             )?;
             (Some(history), Some(output))
@@ -972,7 +1051,11 @@ impl ForwardPipeline {
                             depth_resource,
                             ResourceAccess::DepthStencilAttachmentWrite {
                                 load: AttachmentLoadOp::Load,
-                                store: AttachmentStoreOp::DontCare,
+                                store: if config.volumetric_clouds {
+                                    AttachmentStoreOp::Store
+                                } else {
+                                    AttachmentStoreOp::DontCare
+                                },
                             },
                         )
                         .never_merge()
@@ -998,6 +1081,44 @@ impl ForwardPipeline {
                         motion_vector_pass,
                     )
                 }
+            };
+        let (cloud_march_pass, cloud_composite_pass) =
+            if let (Some(history), Some(output), Some(hdr_scene_color)) = (
+                cloud_history_resource,
+                cloud_output_resource,
+                hdr_scene_color_resource,
+            ) {
+                let march = graph.add_pass(
+                    PassDesc::new("forward.cloud-march", PassKind::Graphics)
+                        .read_with(depth_resource, ResourceAccess::SampledRead)
+                        .read_with(history, ResourceAccess::SampledRead)
+                        .write_with(
+                            output,
+                            ResourceAccess::ColorAttachmentWrite {
+                                load: AttachmentLoadOp::Clear,
+                                store: AttachmentStoreOp::Store,
+                            },
+                        )
+                        .never_merge()
+                        .side_effect(),
+                )?;
+                let composite = graph.add_pass(
+                    PassDesc::new("forward.cloud-composite", PassKind::Graphics)
+                        .read_with(output, ResourceAccess::SampledRead)
+                        .read_with(depth_resource, ResourceAccess::SampledRead)
+                        .write_with(
+                            hdr_scene_color,
+                            ResourceAccess::ColorAttachmentWrite {
+                                load: AttachmentLoadOp::Load,
+                                store: AttachmentStoreOp::Store,
+                            },
+                        )
+                        .never_merge()
+                        .side_effect(),
+                )?;
+                (Some(march), Some(composite))
+            } else {
+                (None, None)
             };
         let post_color_source = taa_output_resource.or(hdr_scene_color_resource);
         let taa_pass =
@@ -1220,6 +1341,10 @@ impl ForwardPipeline {
             shadow_map_resource,
             cloud_shadow_pass,
             cloud_shadow_resource,
+            cloud_march_pass,
+            cloud_composite_pass,
+            cloud_history_resource,
+            cloud_output_resource,
             ssao_pass,
             ssao_blur_pass,
             ssao_raw_resource,
@@ -1262,6 +1387,10 @@ impl ForwardPipeline {
         shadow_map_resource: Option<ResourceId>,
         cloud_shadow_pass: Option<PassId>,
         cloud_shadow_resource: Option<ResourceId>,
+        cloud_march_pass: Option<PassId>,
+        cloud_composite_pass: Option<PassId>,
+        cloud_history_resource: Option<ResourceId>,
+        cloud_output_resource: Option<ResourceId>,
         ssao_pass: Option<PassId>,
         ssao_blur_pass: Option<PassId>,
         ssao_raw_resource: Option<ResourceId>,
@@ -1306,6 +1435,10 @@ impl ForwardPipeline {
             shadow_map_resource,
             cloud_shadow_pass,
             cloud_shadow_resource,
+            cloud_march_pass,
+            cloud_composite_pass,
+            cloud_history_resource,
+            cloud_output_resource,
             ssao_pass,
             ssao_blur_pass,
             ssao_raw_resource,
@@ -1432,6 +1565,31 @@ impl ForwardPipeline {
     /// and sampled by the forward pass.
     pub fn cloud_shadow_resource(&self) -> Option<ResourceId> {
         self.cloud_shadow_resource
+    }
+
+    /// Optional half-resolution volumetric cloud march pass.
+    pub fn cloud_march_pass(&self) -> Option<PassId> {
+        self.cloud_march_pass
+    }
+
+    /// Optional full-resolution volumetric cloud composite pass.
+    pub fn cloud_composite_pass(&self) -> Option<PassId> {
+        self.cloud_composite_pass
+    }
+
+    /// External half-resolution cloud history texture sampled by the march pass.
+    pub fn cloud_history_resource(&self) -> Option<ResourceId> {
+        self.cloud_history_resource
+    }
+
+    /// External half-resolution cloud result consumed by the composite pass.
+    pub fn cloud_output_resource(&self) -> Option<ResourceId> {
+        self.cloud_output_resource
+    }
+
+    /// Whether the built topology actually contains the volumetric cloud passes.
+    pub fn volumetric_clouds_enabled(&self) -> bool {
+        self.cloud_march_pass.is_some() && self.cloud_composite_pass.is_some()
     }
 
     /// Optional half-resolution SSAO generation pass. Runs between the depth

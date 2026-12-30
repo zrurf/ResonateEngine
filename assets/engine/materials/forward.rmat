@@ -2,14 +2,87 @@
   <shader model="surface_pbr" module="forward"/>
   <parameters>
     <parameter name="baseColor" type="color" value="0.95 0.62 0.42 1"/>
-    <parameter name="metallic" type="scalar" value="0"/>
-    <parameter name="roughness" type="scalar" value="0.6"/>
-    <parameter name="albedo" type="texture" value="texture:2"/>
+    <parameter name="metallic" type="scalar" value="1"/>
+    <parameter name="roughness" type="scalar" value="1"/>
+    <parameter name="normalScale" type="scalar" value="1"/>
+    <parameter name="emissiveStrength" type="scalar" value="1"/>
+    <parameter name="emissiveColor" type="color" value="1 1 1 1"/>
+    <parameter name="normalEnabled" type="int" value="1"/>
+    <parameter name="emissiveEnabled" type="int" value="1"/>
+    <parameter name="metallicChannel" type="int" value="2"/>
+    <parameter name="roughnessChannel" type="int" value="1"/>
+    <parameter name="occlusionChannel" type="int" value="0"/>
+    <parameter name="albedo" type="texture" value="texture:6380882201601836978"/>
     <parameter name="albedoSampler" type="sampler">
       <sampler
         mag_filter="nearest"
         min_filter="nearest"
         mipmap_filter="nearest"
+        address_u="repeat"
+        address_v="repeat"
+        address_w="repeat"
+        max_anisotropy="1"
+        lod_min_clamp="0"
+        lod_max_clamp="32"/>
+    </parameter>
+    <parameter name="normalMap" type="texture" value="texture:17841971041345136520"/>
+    <parameter name="normalSampler" type="sampler">
+      <sampler
+        mag_filter="linear"
+        min_filter="linear"
+        mipmap_filter="linear"
+        address_u="repeat"
+        address_v="repeat"
+        address_w="repeat"
+        max_anisotropy="1"
+        lod_min_clamp="0"
+        lod_max_clamp="32"/>
+    </parameter>
+    <parameter name="metallicMap" type="texture" value="texture:12669041823268889949"/>
+    <parameter name="metallicSampler" type="sampler">
+      <sampler
+        mag_filter="linear"
+        min_filter="linear"
+        mipmap_filter="linear"
+        address_u="repeat"
+        address_v="repeat"
+        address_w="repeat"
+        max_anisotropy="1"
+        lod_min_clamp="0"
+        lod_max_clamp="32"/>
+    </parameter>
+    <parameter name="roughnessMap" type="texture" value="texture:12669041823268889949"/>
+    <parameter name="roughnessSampler" type="sampler">
+      <sampler
+        mag_filter="linear"
+        min_filter="linear"
+        mipmap_filter="linear"
+        address_u="repeat"
+        address_v="repeat"
+        address_w="repeat"
+        max_anisotropy="1"
+        lod_min_clamp="0"
+        lod_max_clamp="32"/>
+    </parameter>
+    <parameter name="occlusionMap" type="texture" value="texture:12669041823268889949"/>
+    <parameter name="occlusionSampler" type="sampler">
+      <sampler
+        mag_filter="linear"
+        min_filter="linear"
+        mipmap_filter="linear"
+        address_u="repeat"
+        address_v="repeat"
+        address_w="repeat"
+        max_anisotropy="1"
+        lod_min_clamp="0"
+        lod_max_clamp="32"/>
+    </parameter>
+    <parameter name="emissiveMap" type="texture" value="texture:12853477374806688490"/>
+    <parameter name="emissiveSampler" type="sampler">
+      <sampler
+        mag_filter="linear"
+        min_filter="linear"
+        mipmap_filter="linear"
         address_u="repeat"
         address_v="repeat"
         address_w="repeat"

@@ -9,7 +9,9 @@ use resonate_render::graph::{
     AttachmentLoadOp, AttachmentStoreOp, PassDesc, PassKind, RenderGraph, ResourceAccess,
     ResourceDesc, ResourceKind, ResourceLifetime, ResourceState, SizeExpr, ViewportExtent,
 };
-use resonate_render::material::{MaterialInstance, MaterialShaderPair, parse_material_str};
+use resonate_render::material::{
+    MaterialInstance, MaterialShaderPair, MaterialValue, parse_material_str,
+};
 use resonate_render::mesh::{RawMesh, RawVertex};
 use resonate_render::pipeline::{
     ForwardPath, ForwardPipeline, ForwardPipelineConfig, ForwardSceneRenderer,
@@ -33,6 +35,40 @@ const BLIT_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders
 const SHADOW_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/shadow.slang");
 const MATERIAL_XML: &str = include_str!("../../../../assets/engine/materials/forward.rmat");
 
+/// `forward.rmat` is the textured preview material (ORM channels and sample
+/// texture asset IDs). These tests upload their own textures under asset ID 2,
+/// so pin the untextured baseline: dielectric scalars, no channel selectors
+/// and the uploaded texture as albedo.
+fn baseline_material() -> MaterialInstance {
+    let mut material =
+        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    material
+        .set_override("albedo", MaterialValue::Resource("texture:2".to_string()))
+        .unwrap();
+    material
+        .set_override("metallic", MaterialValue::Scalar(0.0))
+        .unwrap();
+    material
+        .set_override("roughness", MaterialValue::Scalar(0.6))
+        .unwrap();
+    material
+        .set_override("metallicChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("roughnessChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("occlusionChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("normalEnabled", MaterialValue::Int(0))
+        .unwrap();
+    material
+        .set_override("emissiveEnabled", MaterialValue::Int(0))
+        .unwrap();
+    material
+}
+
 const EDGE_SIZE: u32 = 8;
 
 /// FXAA smooths a diagonal luma edge into intermediate values while flat
@@ -46,8 +82,7 @@ fn fxaa_blends_diagonal_edge_and_preserves_flat_regions() {
     let scene_shaders = compile_scene_shaders(&compiler);
     let (blit_vertex, blit_fragment) = compile_blit_shaders(&compiler);
     let (fxaa_vertex, fxaa_fragment) = compile_fxaa_shaders(&compiler);
-    let material =
-        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    let material = baseline_material();
 
     let mut graph = RenderGraph::new();
     let source_resource = graph
@@ -263,8 +298,7 @@ fn hdr_tonemap_fxaa_present_blit_upsamples_antialiased_color() {
     let (fxaa_vertex, fxaa_fragment) = compile_fxaa_shaders(&compiler);
     let (blit_vertex, blit_fragment) = compile_blit_shaders(&compiler);
     let shadow_shader = compile_shadow_shader(&compiler);
-    let material =
-        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    let material = baseline_material();
 
     let config = ForwardPipelineConfig::new(TextureFormat::Rgba8UnormSrgb, TextureFormat::D32Float)
         .with_path(ForwardPath::DepthPrepass)
@@ -669,21 +703,25 @@ fn left_half_quad() -> RawMesh {
                 position: [-1.0, -1.0, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.0, -1.0, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.0, 1.0, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [-1.0, 1.0, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2, 0, 2, 3],

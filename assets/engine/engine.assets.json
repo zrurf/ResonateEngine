@@ -365,6 +365,42 @@
       "entry": "fsTaa",
       "stage": "fragment",
       "output": "engine/shaders/taa.fs.rasset"
+    },
+    {
+      "id": "engine.shader.cloud.vs",
+      "type": "shader",
+      "source": "assets/engine/shaders/cloud.slang",
+      "module": "cloud",
+      "entry": "vsCloud",
+      "stage": "vertex",
+      "output": "engine/shaders/cloud.vs.rasset"
+    },
+    {
+      "id": "engine.shader.cloud.march.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/cloud.slang",
+      "module": "cloud",
+      "entry": "fsCloudMarch",
+      "stage": "fragment",
+      "output": "engine/shaders/cloud_march.fs.rasset"
+    },
+    {
+      "id": "engine.shader.cloud.composite.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/cloud.slang",
+      "module": "cloud",
+      "entry": "fsCloudComposite",
+      "stage": "fragment",
+      "output": "engine/shaders/cloud_composite.fs.rasset"
+    },
+    {
+      "id": "engine.shader.cloud.shadow.fs",
+      "type": "shader",
+      "source": "assets/engine/shaders/cloud.slang",
+      "module": "cloud_shadow_volumetric",
+      "entry": "fsCloudShadowVolumetric",
+      "stage": "fragment",
+      "output": "engine/shaders/cloud_shadow_volumetric.fs.rasset"
     }
   ]
 }

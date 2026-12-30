@@ -10,7 +10,9 @@ use resonate_render::graph::{
     RenderGraph, ResolutionPlan, ResourceAccess, ResourceDesc, ResourceId, ResourceKind,
     ResourceLifetime, ResourceSize, ResourceState, SizeExpr, ViewportExtent,
 };
-use resonate_render::material::{MaterialInstance, MaterialShaderPair, parse_material_str};
+use resonate_render::material::{
+    MaterialInstance, MaterialShaderPair, MaterialValue, parse_material_str,
+};
 use resonate_render::mesh::{RawMesh, RawVertex};
 use resonate_render::pipeline::{
     ColorPipeline, ForwardPath, ForwardPipeline, ForwardPipelineConfig, ForwardSceneRenderer,
@@ -32,6 +34,40 @@ const TONEMAP_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shad
 const BLIT_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/blit.slang");
 const SHADOW_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/shadow.slang");
 const MATERIAL_XML: &str = include_str!("../../../../assets/engine/materials/forward.rmat");
+
+/// `forward.rmat` is the textured preview material (ORM channels and sample
+/// texture asset IDs). These tests upload their own textures under asset ID 2,
+/// so pin the untextured baseline: dielectric scalars, no channel selectors
+/// and the uploaded texture as albedo.
+fn baseline_material() -> MaterialInstance {
+    let mut material =
+        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    material
+        .set_override("albedo", MaterialValue::Resource("texture:2".to_string()))
+        .unwrap();
+    material
+        .set_override("metallic", MaterialValue::Scalar(0.0))
+        .unwrap();
+    material
+        .set_override("roughness", MaterialValue::Scalar(0.6))
+        .unwrap();
+    material
+        .set_override("metallicChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("roughnessChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("occlusionChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("normalEnabled", MaterialValue::Int(0))
+        .unwrap();
+    material
+        .set_override("emissiveEnabled", MaterialValue::Int(0))
+        .unwrap();
+    material
+}
 
 /// The tonemap pass must compress HDR scene color without hard clipping, so
 /// 0.05 / 0.18 / 1.0 / 4.0 inputs stay ordered and strictly below 1.0.
@@ -108,8 +144,7 @@ fn forward_hdr_tonemap_present_blit_upsamples_scene_color() {
     let (tonemap_vertex, tonemap_fragment) = compile_tonemap_shaders(&compiler);
     let (blit_vertex, blit_fragment) = compile_blit_shaders(&compiler);
     let shadow_shader = compile_shadow_shader(&compiler);
-    let material =
-        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    let material = baseline_material();
 
     let config = ForwardPipelineConfig::new(TextureFormat::Rgba8UnormSrgb, TextureFormat::D32Float)
         .with_path(ForwardPath::DepthPrepass)
@@ -331,8 +366,7 @@ fn hdr_tonemap_present_blit_rebuilds_targets_for_dynamic_scale() {
     let (tonemap_vertex, tonemap_fragment) = compile_tonemap_shaders(&compiler);
     let (blit_vertex, blit_fragment) = compile_blit_shaders(&compiler);
     let shadow_shader = compile_shadow_shader(&compiler);
-    let material =
-        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    let material = baseline_material();
 
     let config = ForwardPipelineConfig::new(TextureFormat::Rgba8UnormSrgb, TextureFormat::D32Float)
         .with_path(ForwardPath::DepthPrepass)
@@ -523,9 +557,7 @@ impl TonemapHarness {
         let queue = device.create_queue(QueueKind::Graphics).unwrap();
         let scene_shaders = compile_scene_shaders(&compiler);
         let (tonemap_vertex, tonemap_fragment) = compile_tonemap_shaders(&compiler);
-        let material =
-            MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap())
-                .unwrap();
+        let material = baseline_material();
         let mut textures = GpuTextureCache::new();
         textures
             .upload(
@@ -952,21 +984,25 @@ fn left_half_quad() -> RawMesh {
                 position: [-1.0, -1.0, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.0, -1.0, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.0, 1.0, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [-1.0, 1.0, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2, 0, 2, 3],
@@ -1283,8 +1319,7 @@ fn render_pipeline_pixel(
         .with_color_pipeline(color_pipeline);
     let pipeline = ForwardPipeline::build(config).unwrap();
     let (plan, resolution) = pipeline.compile(render_extent, &device.caps()).unwrap();
-    let material =
-        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    let material = baseline_material();
     let mut textures = GpuTextureCache::new();
     textures
         .upload(

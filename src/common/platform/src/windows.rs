@@ -15,12 +15,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GetClientRect, HWND_MESSAGE, IDC_ARROW, LoadCursorW, MSG,
     MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
-    QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW,
-    WS_SYSMENU,
+    QS_ALLINPUT, RegisterClassExW, SC_CLOSE, SW_HIDE, SW_SHOW, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CAPTION,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
 };
 
 use crate::{
@@ -317,24 +317,36 @@ impl WindowsPlatform {
         }
     }
 
+    /// Emit the stopping lifecycle transition and a single quit request.
+    fn request_quit(&self) {
+        let mut state = self.shared.lock_state();
+        if state.snapshot.lifecycle != AppLifecycle::Stopping {
+            state.snapshot.lifecycle = AppLifecycle::Stopping;
+            state.snapshot.generation = state.snapshot.generation.saturating_add(1);
+            push_event_locked(
+                &mut state,
+                EventSource::Lifecycle,
+                PlatformEventKind::LifecycleChanged(AppLifecycle::Stopping),
+            );
+            push_event_locked(
+                &mut state,
+                EventSource::Host,
+                PlatformEventKind::QuitRequested,
+            );
+        }
+    }
+
     fn handle_message(&self, msg: &MSG) -> bool {
         match msg.message {
             WM_CLOSE => {
-                let mut state = self.shared.lock_state();
-                if state.snapshot.lifecycle != AppLifecycle::Stopping {
-                    state.snapshot.lifecycle = AppLifecycle::Stopping;
-                    state.snapshot.generation = state.snapshot.generation.saturating_add(1);
-                    push_event_locked(
-                        &mut state,
-                        EventSource::Lifecycle,
-                        PlatformEventKind::LifecycleChanged(AppLifecycle::Stopping),
-                    );
-                    push_event_locked(
-                        &mut state,
-                        EventSource::Host,
-                        PlatformEventKind::QuitRequested,
-                    );
-                }
+                self.request_quit();
+                true
+            }
+            // The title-bar close button arrives as WM_SYSCOMMAND(SC_CLOSE).
+            // Intercepting it keeps DefWindowProc from destroying the window
+            // before the renderer has shut down its surface and swapchain.
+            WM_SYSCOMMAND if (msg.wParam & 0xFFF0) == SC_CLOSE as usize => {
+                self.request_quit();
                 true
             }
             WM_APP_WAKE => true,
@@ -342,6 +354,7 @@ impl WindowsPlatform {
             WM_DESTROY => {
                 let mut state = self.shared.lock_state();
                 if state.snapshot.lifecycle != AppLifecycle::Destroyed {
+                    let was_stopping = state.snapshot.lifecycle == AppLifecycle::Stopping;
                     state.snapshot.lifecycle = AppLifecycle::Destroyed;
                     state.snapshot.generation = state.snapshot.generation.saturating_add(1);
                     push_event_locked(
@@ -349,6 +362,13 @@ impl WindowsPlatform {
                         EventSource::Lifecycle,
                         PlatformEventKind::LifecycleChanged(AppLifecycle::Destroyed),
                     );
+                    if !was_stopping {
+                        push_event_locked(
+                            &mut state,
+                            EventSource::Host,
+                            PlatformEventKind::QuitRequested,
+                        );
+                    }
                 }
                 false
             }
@@ -814,6 +834,43 @@ mod tests {
             events
                 .iter()
                 .any(|event| event.kind == PlatformEventKind::QuitRequested)
+        );
+    }
+
+    #[test]
+    fn system_close_command_requests_quit_without_destroying_window() {
+        let platform =
+            WindowsPlatform::create_window(WindowDesc::new("Resonate sc close test", 320, 200))
+                .unwrap();
+        unsafe {
+            PostMessageW(platform.hwnd(), WM_SYSCOMMAND, SC_CLOSE as usize, 0);
+        }
+        let events = platform.pump_events(0);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == PlatformEventKind::QuitRequested),
+            "SC_CLOSE must request quit: {events:?}"
+        );
+        assert_eq!(platform.snapshot().lifecycle, AppLifecycle::Stopping);
+
+        // The window must still be alive so the renderer can tear down its
+        // swapchain and surface cleanly.
+        let resize_lparam: isize = 360 | (240 << 16);
+        unsafe {
+            PostMessageW(platform.hwnd(), WM_SIZE, 0, resize_lparam);
+        }
+        let events = platform.pump_events(0);
+        assert!(
+            events.iter().any(|event| matches!(
+                event.kind,
+                PlatformEventKind::SurfaceResized {
+                    width: 360,
+                    height: 240,
+                    ..
+                }
+            )),
+            "window should still process messages after SC_CLOSE: {events:?}"
         );
     }
 

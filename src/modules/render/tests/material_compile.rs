@@ -1,7 +1,7 @@
 use resonate_assets::AssetFormatRegistry;
 use resonate_render::material::{
     COOKED_MATERIAL_FORMAT_VERSION, COOKED_MATERIAL_KIND, CookedMaterial, MaterialBlendMode,
-    MaterialCullMode, MaterialError, MaterialParameterType, MaterialValue,
+    MaterialCullMode, MaterialError, MaterialParameterType, MaterialResourceValue, MaterialValue,
     pack_material_parameters, parse_material_str, register_material_format,
 };
 use resonate_render::shader::{
@@ -278,6 +278,121 @@ float4 fsMain() : SV_Target {
         f64::from(f32::from_le_bytes(packed.data[4..8].try_into().unwrap())),
         0.5
     );
+}
+
+/// Materials authored before PBR texture channels existed only declare the
+/// base scalar and albedo parameters. Packing against the current forward
+/// shader fills the optional texture-channel fields with neutral defaults:
+/// channels disabled, unit scales, black emissive and neutral placeholder
+/// textures.
+#[test]
+fn legacy_material_packs_against_forward_shader_with_neutral_channel_defaults() {
+    let compiler = match SlangCompiler::discover() {
+        Ok(compiler) => compiler,
+        Err(resonate_render::shader::ShaderCompileError::SlangcNotFound(_)) => {
+            eprintln!("skipping legacy material packing test: slangc not found");
+            return;
+        }
+        Err(error) => panic!("unexpected slangc discovery error: {error}"),
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("forward.slang");
+    std::fs::write(
+        &source,
+        include_str!("../../../../assets/engine/shaders/forward.slang"),
+    )
+    .unwrap();
+    let fragment = compiler
+        .compile_vulkan_spirv(&SlangCompileRequest::new(
+            &source,
+            "forward",
+            "fsMain",
+            ShaderStageKind::Fragment,
+        ))
+        .unwrap();
+    let block = fragment.layout.parameter_block("materialParams").unwrap();
+    let legacy = r#"
+<material name="legacy_pbr" version="1">
+  <shader model="surface_pbr" module="forward"/>
+  <parameters>
+    <parameter name="baseColor" type="color" value="0.8 0.7 0.6 1"/>
+    <parameter name="metallic" type="scalar" value="0"/>
+    <parameter name="roughness" type="scalar" value="0.6"/>
+    <parameter name="albedo" type="texture" value="texture:2"/>
+    <parameter name="albedoSampler" type="sampler" value="nearest_repeat"/>
+  </parameters>
+</material>
+"#;
+    let definition = parse_material_str("legacy.rmat", legacy).unwrap();
+    let packed = pack_material_parameters(block, &definition).unwrap();
+
+    let resource = |name: &str| {
+        packed
+            .resources
+            .iter()
+            .find(|binding| binding.name == name)
+            .unwrap_or_else(|| panic!("missing resource binding '{name}'"))
+    };
+    assert_eq!(
+        resource("albedo").resource,
+        MaterialResourceValue::Resource("texture:2".to_string())
+    );
+    assert_eq!(
+        resource("normalMap").resource,
+        MaterialResourceValue::Resource("default:normal".to_string())
+    );
+    assert_eq!(
+        resource("emissiveMap").resource,
+        MaterialResourceValue::Resource("default:black".to_string())
+    );
+    for name in ["metallicMap", "roughnessMap", "occlusionMap"] {
+        assert_eq!(
+            resource(name).resource,
+            MaterialResourceValue::Resource("default:white".to_string()),
+            "missing '{name}' should default to the neutral white placeholder"
+        );
+    }
+    for name in [
+        "normalSampler",
+        "metallicSampler",
+        "roughnessSampler",
+        "occlusionSampler",
+        "emissiveSampler",
+    ] {
+        assert!(matches!(
+            resource(name).resource,
+            MaterialResourceValue::Sampler(_)
+        ));
+    }
+
+    let offset = |name: &str| {
+        block
+            .fields
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap_or_else(|| panic!("missing parameter field '{name}'"))
+            .offset
+            .unwrap() as usize
+    };
+    let scalar =
+        |name: &str| f32::from_le_bytes(packed.data[offset(name)..][..4].try_into().unwrap());
+    let integer =
+        |name: &str| i32::from_le_bytes(packed.data[offset(name)..][..4].try_into().unwrap());
+    assert_eq!(scalar("normalScale"), 1.0);
+    assert_eq!(scalar("emissiveStrength"), 1.0);
+    let emissive_color = offset("emissiveColor");
+    for channel in 0..4 {
+        let start = emissive_color + channel * 4;
+        let value = f32::from_le_bytes(packed.data[start..start + 4].try_into().unwrap());
+        assert_eq!(value, if channel == 3 { 1.0 } else { 0.0 });
+    }
+    assert_eq!(integer("normalEnabled"), 0);
+    assert_eq!(integer("emissiveEnabled"), 0);
+    assert_eq!(integer("metallicChannel"), -1);
+    assert_eq!(integer("roughnessChannel"), -1);
+    assert_eq!(integer("occlusionChannel"), -1);
+    assert_eq!(scalar("metallic"), 0.0);
+    assert_eq!(scalar("roughness"), 0.6);
 }
 
 #[test]

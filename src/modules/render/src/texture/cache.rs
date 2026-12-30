@@ -16,7 +16,12 @@ use resonate_rhi::{
 };
 use thiserror::Error;
 
-use super::{RawTexture, RawTextureError};
+use super::{RawTexture, RawTextureError, RawTextureFormat};
+
+/// Reserved asset IDs for renderer-owned 1x1 neutral material textures.
+pub const PLACEHOLDER_WHITE_ASSET_ID: u64 = u64::MAX - 2;
+pub const PLACEHOLDER_BLACK_ASSET_ID: u64 = u64::MAX - 3;
+pub const PLACEHOLDER_FLAT_NORMAL_ASSET_ID: u64 = u64::MAX - 4;
 
 /// Errors from uploading or caching GPU textures.
 #[derive(Debug, Error)]
@@ -95,6 +100,32 @@ impl GpuTextureCache {
         self.textures.get(&asset_id)
     }
 
+    /// Upload the 1x1 neutral textures bound when a material texture is absent.
+    pub fn ensure_material_placeholders(
+        &mut self,
+        device: &Device,
+        queue: QueueHandle,
+    ) -> Result<(), TextureCacheError> {
+        let placeholders = [
+            (PLACEHOLDER_WHITE_ASSET_ID, [255u8, 255, 255, 255]),
+            (PLACEHOLDER_BLACK_ASSET_ID, [0, 0, 0, 255]),
+            (PLACEHOLDER_FLAT_NORMAL_ASSET_ID, [128, 128, 255, 255]),
+        ];
+        for (asset_id, pixel) in placeholders {
+            if self.textures.contains_key(&asset_id) {
+                continue;
+            }
+            let raw = RawTexture {
+                width: 1,
+                height: 1,
+                format: RawTextureFormat::Rgba8Unorm,
+                pixels: pixel.to_vec(),
+            };
+            self.upload(device, queue, asset_id, &raw)?;
+        }
+        Ok(())
+    }
+
     /// Upload or replace a raw texture under a stable asset ID.
     pub fn upload(
         &mut self,
@@ -103,6 +134,26 @@ impl GpuTextureCache {
         asset_id: u64,
         raw: &RawTexture,
     ) -> Result<(), TextureCacheError> {
+        if let Some(previous) = self.upload_deferred(device, queue, asset_id, raw)? {
+            previous.destroy(device)?;
+        }
+        Ok(())
+    }
+
+    /// Upload or replace a raw texture, returning the previous GPU texture
+    /// without releasing it.
+    ///
+    /// The RHI rejects destroying a texture view while a binding set still
+    /// references it, so runtime replacement must first rebind every descriptor
+    /// to the new view and then release the returned texture with
+    /// [`Self::destroy_texture`].
+    pub fn upload_deferred(
+        &mut self,
+        device: &Device,
+        queue: QueueHandle,
+        asset_id: u64,
+        raw: &RawTexture,
+    ) -> Result<Option<GpuTexture>, TextureCacheError> {
         raw.validate()?;
         let texture_format = raw.format.rhi_format();
         let texture = device.create_texture(TextureDesc {
@@ -135,10 +186,12 @@ impl GpuTextureCache {
             height: raw.height,
             format: texture_format,
         };
-        if let Some(previous) = self.textures.insert(asset_id, gpu) {
-            previous.destroy(device)?;
-        }
-        Ok(())
+        Ok(self.textures.insert(asset_id, gpu))
+    }
+
+    /// Release a GPU texture previously detached by [`Self::upload_deferred`].
+    pub fn destroy_texture(device: &Device, texture: GpuTexture) -> Result<(), RhiError> {
+        texture.destroy(device)
     }
 
     pub fn remove(&mut self, device: &Device, asset_id: u64) -> Result<(), RhiError> {

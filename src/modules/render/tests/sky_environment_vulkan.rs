@@ -6,7 +6,10 @@
 
 use resonate_math::{Mat4, Vec3};
 use resonate_render::extract::{RenderLight, RenderView};
-use resonate_render::pipeline::{SkyEnvironmentCapture, SkyEnvironmentDesc, SkyParameters};
+use resonate_render::pipeline::{
+    AtmosphereParameters, SkyEnvironmentCapture, SkyEnvironmentDesc, SkyParameters,
+    sky_view_texture, transmittance_texture,
+};
 use resonate_render::shader::{CookedShader, ShaderCompileError, ShaderStageKind, SlangCompiler};
 use resonate_rhi::{
     AccessFlags, Barrier, BarrierFlags, BufferDesc, BufferState, BufferTextureCopy, BufferUsage,
@@ -223,6 +226,150 @@ fn sky_environment_capture_includes_cloud_layer() {
     assert_validation_clean(&instance);
 }
 
+/// The atmosphere LUT path must drive the same capture: blue zenith, darker
+/// ground, and a sun lobe without NaN or blown-out values.
+#[test]
+fn sky_environment_capture_uses_atmosphere_luts() {
+    let Some((instance, device, compiler)) = create_device() else {
+        return;
+    };
+    let queue = device.create_queue(QueueKind::Graphics).unwrap();
+    let mut capture = build_capture(&device, &compiler);
+    let atmosphere = AtmosphereParameters::default();
+    let sun = [0.4, 0.8, 0.6];
+    let sky_view = sky_view_texture(&atmosphere, sun);
+    capture
+        .set_atmosphere_luts(&device, queue, transmittance_texture(), &sky_view)
+        .expect("atmosphere LUT upload must succeed");
+    capture.set_parameters(SkyParameters {
+        atmosphere_enabled: true,
+        atmosphere_height: atmosphere.atmosphere_height,
+        ..SkyParameters::default()
+    });
+
+    let environment = capture
+        .capture(&device, queue, &capture_view())
+        .expect("atmosphere environment capture must succeed");
+    let base = read_mip(
+        &device,
+        queue,
+        environment.texture,
+        ENVIRONMENT_WIDTH,
+        ENVIRONMENT_HEIGHT,
+        0,
+    );
+    for texel in &base {
+        for channel in texel {
+            assert!(
+                channel.is_finite() && *channel >= 0.0,
+                "atmosphere sky must stay finite and non-negative: {texel:?}"
+            );
+        }
+    }
+    let zenith_row: Vec<[f32; 3]> = base[..ENVIRONMENT_WIDTH as usize * 4].to_vec();
+    let zenith_luminance = average_luminance(&base, ENVIRONMENT_WIDTH, 0, 4);
+    let ground_luminance = average_luminance(
+        &base,
+        ENVIRONMENT_WIDTH,
+        ENVIRONMENT_HEIGHT - 2,
+        ENVIRONMENT_HEIGHT,
+    );
+    assert!(
+        zenith_luminance > ground_luminance * 1.5,
+        "atmosphere zenith ({zenith_luminance}) must be brighter than the ground band ({ground_luminance})"
+    );
+    let red: f32 = zenith_row.iter().map(|texel| texel[0]).sum();
+    let blue: f32 = zenith_row.iter().map(|texel| texel[2]).sum();
+    assert!(
+        blue > red * 1.1,
+        "atmosphere zenith must be blue-dominated: red {red}, blue {blue}"
+    );
+    let peak = base
+        .iter()
+        .map(|texel| luminance(*texel))
+        .fold(0.0f32, f32::max);
+    let mean = base.iter().map(|texel| luminance(*texel)).sum::<f32>() / base.len() as f32;
+    assert!(
+        peak > mean * 1.5,
+        "the sun lobe must stand out from the atmosphere sky: peak {peak}, mean {mean}"
+    );
+
+    capture.destroy(&device).unwrap();
+    assert_validation_clean(&instance);
+}
+
+/// Swapping only the sky-view LUT and re-capturing must reuse the environment
+/// texture and darken it once the sun drops below the horizon.
+#[test]
+fn sky_environment_capture_updates_sky_view_at_runtime() {
+    let Some((instance, device, compiler)) = create_device() else {
+        return;
+    };
+    let queue = device.create_queue(QueueKind::Graphics).unwrap();
+    let mut capture = build_capture(&device, &compiler);
+    let atmosphere = AtmosphereParameters::default();
+    let day_sun = [0.4, 0.8, 0.6];
+    let night_sun = [-0.4, -0.8, -0.3];
+    let day_sky_view = sky_view_texture(&atmosphere, day_sun);
+    capture
+        .set_atmosphere_luts(&device, queue, transmittance_texture(), &day_sky_view)
+        .expect("atmosphere LUT upload must succeed");
+    capture.set_parameters(SkyParameters {
+        atmosphere_enabled: true,
+        atmosphere_height: atmosphere.atmosphere_height,
+        ..SkyParameters::default()
+    });
+    let environment = capture
+        .capture(&device, queue, &capture_view())
+        .expect("day capture must succeed");
+    let day = read_mip(
+        &device,
+        queue,
+        environment.texture,
+        ENVIRONMENT_WIDTH,
+        ENVIRONMENT_HEIGHT,
+        0,
+    );
+    let day_luminance = average_luminance(&day, ENVIRONMENT_WIDTH, 0, ENVIRONMENT_HEIGHT);
+
+    let night_sky_view = sky_view_texture(&atmosphere, night_sun);
+    capture
+        .update_atmosphere_sky_view(&device, queue, &night_sky_view)
+        .expect("sky-view update must succeed");
+    let recaptured = capture
+        .capture(
+            &device,
+            queue,
+            &capture_view_with_sun(Vec3::new(night_sun[0], night_sun[1], night_sun[2])),
+        )
+        .expect("night re-capture must succeed");
+    assert_eq!(recaptured.texture, environment.texture);
+    let night = read_mip(
+        &device,
+        queue,
+        recaptured.texture,
+        ENVIRONMENT_WIDTH,
+        ENVIRONMENT_HEIGHT,
+        0,
+    );
+    for texel in &night {
+        for channel in texel {
+            assert!(
+                channel.is_finite() && *channel >= 0.0,
+                "night sky must stay finite and non-negative: {texel:?}"
+            );
+        }
+    }
+    let night_luminance = average_luminance(&night, ENVIRONMENT_WIDTH, 0, ENVIRONMENT_HEIGHT);
+    assert!(
+        night_luminance < day_luminance * 0.5,
+        "below-horizon sun must darken the captured sky: day {day_luminance}, night {night_luminance}"
+    );
+
+    capture.destroy(&device).unwrap();
+    assert_validation_clean(&instance);
+}
+
 fn build_capture(device: &Device, compiler: &SlangCompiler) -> SkyEnvironmentCapture {
     let temp = tempfile::tempdir().unwrap();
     let sky_path = temp.path().join("sky.slang");
@@ -279,6 +426,10 @@ fn compile(
 /// Capture view with the same sun as the preview, so the sun lobe sits at a
 /// known equirect column.
 fn capture_view() -> RenderView {
+    capture_view_with_sun(Vec3::new(0.4, 0.8, 0.6))
+}
+
+fn capture_view_with_sun(sun: Vec3) -> RenderView {
     RenderView {
         view_id: 0,
         view_proj: Mat4::IDENTITY,
@@ -291,7 +442,7 @@ fn capture_view() -> RenderView {
         items: Vec::new(),
         shadow_casters: Vec::new(),
         lights: vec![RenderLight::Directional {
-            direction: Vec3::new(0.4, 0.8, 0.6),
+            direction: sun,
             color: Vec3::new(1.0, 0.95, 0.9),
             intensity: 1.25,
         }],

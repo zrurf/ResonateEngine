@@ -80,6 +80,7 @@ fn raw_mesh_rejects_invalid_sources_and_truncated_payloads() {
                 position: [f32::NAN, 0.0, 0.0],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             }],
             vec![0, 0, 0],
         )
@@ -110,6 +111,94 @@ fn raw_mesh_rejects_invalid_sources_and_truncated_payloads() {
         RawMesh::from_bytes(&wrong_kind),
         Err(RawMeshError::Asset(message)) if message.contains("format")
     ));
+}
+
+/// Tangents are an explicit vertex attribute when authored, derived from
+/// triangle positions, normals and UVs when missing, and derived the same way
+/// when decoding a legacy 32-byte payload that predates the tangent field.
+#[test]
+fn raw_mesh_tangents_are_authored_derived_and_legacy_compatible() {
+    let explicit = parse_raw_mesh_json(
+        r#"{
+          "vertices": [
+            {"position": [0.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "uv": [0.0, 0.0], "tangent": [0.0, 1.0, 0.0, -1.0]},
+            {"position": [1.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "uv": [1.0, 0.0], "tangent": [0.0, 1.0, 0.0, -1.0]},
+            {"position": [0.0, 1.0, 0.0], "normal": [0.0, 0.0, 1.0], "uv": [0.0, 1.0], "tangent": [0.0, 1.0, 0.0, -1.0]}
+          ],
+          "indices": [0, 1, 2]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(explicit.vertices[0].tangent, [0.0, 1.0, 0.0, -1.0]);
+    assert_eq!(explicit.vertices[2].tangent, [0.0, 1.0, 0.0, -1.0]);
+
+    let derived = parse_raw_mesh_json(TRIANGLE_JSON).unwrap();
+    for vertex in &derived.vertices {
+        assert!(
+            (vertex.tangent[0] - 1.0).abs() < 1.0e-5
+                && vertex.tangent[1].abs() < 1.0e-5
+                && vertex.tangent[2].abs() < 1.0e-5,
+            "derived tangent should follow +U: {:?}",
+            vertex.tangent
+        );
+        assert_eq!(vertex.tangent[3], 1.0);
+    }
+
+    let legacy = legacy_payload(&derived);
+    assert_eq!(legacy.len(), 16 + 3 * RawVertex::LEGACY_BYTES + 3 * 4);
+    let decoded = RawMesh::from_payload(&legacy).unwrap();
+    assert_eq!(decoded, derived);
+    assert_eq!(
+        decoded.to_payload().unwrap().len(),
+        16 + 3 * RawVertex::BYTES + 3 * 4,
+        "legacy payloads re-encode with the tangent attribute"
+    );
+
+    assert!(matches!(
+        parse_raw_mesh_json(
+            r#"{"vertices":[
+                {"position":[0,0,0],"tangent":[1,0,0]},
+                {"position":[1,0,0]},
+                {"position":[0,1,0]}
+            ],"indices":[0,1,2]}"#
+        ),
+        Err(RawMeshError::Source(message)) if message.contains("tangent")
+    ));
+    assert!(
+        RawMesh::new(
+            vec![RawVertex {
+                position: [0.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.0, 0.0],
+                tangent: [0.0, 0.0, 0.0, 1.0],
+            }],
+            vec![0, 0, 0],
+        )
+        .is_err()
+    );
+}
+
+/// Encode the pre-tangent mesh payload layout (32-byte vertices) for
+/// backwards-compatibility tests.
+fn legacy_payload(mesh: &RawMesh) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&COOKED_MESH_PAYLOAD_MAGIC);
+    bytes.extend_from_slice(&(mesh.vertices.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&(mesh.indices.len() as u32).to_le_bytes());
+    for vertex in &mesh.vertices {
+        for value in vertex
+            .position
+            .iter()
+            .chain(vertex.normal.iter())
+            .chain(vertex.uv.iter())
+        {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    for index in &mesh.indices {
+        bytes.extend_from_slice(&index.to_le_bytes());
+    }
+    bytes
 }
 
 #[test]

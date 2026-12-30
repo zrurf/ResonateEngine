@@ -18,7 +18,10 @@ use crate::material::{MaterialError, MaterialResourceBinding, MaterialResourceVa
 use crate::shader::{
     BindingArtifact, BindingKindArtifact, ParameterBlockArtifact, ShaderLayoutArtifact,
 };
-use crate::texture::GpuTextureCache;
+use crate::texture::{
+    GpuTextureCache, PLACEHOLDER_BLACK_ASSET_ID, PLACEHOLDER_FLAT_NORMAL_ASSET_ID,
+    PLACEHOLDER_WHITE_ASSET_ID,
+};
 
 use super::lighting::ClusterGrid;
 
@@ -1085,7 +1088,18 @@ pub(crate) fn resolve_scene_material_binding(
                     ),
                 });
             };
-            let asset_id = parse_texture_asset_id(resource)?;
+            let asset_id = if let Some(default) = resource.strip_prefix("default:") {
+                default_texture_asset_id(default)?
+            } else {
+                parse_texture_asset_id(resource)?
+            };
+            // Missing or unuploaded textures bind a neutral 1x1 placeholder so
+            // older materials and incomplete content keep rendering safely.
+            let asset_id = if textures.contains_texture(asset_id) {
+                asset_id
+            } else {
+                neutral_placeholder_for_binding(&binding.name)
+            };
             textures
                 .texture(asset_id)
                 .map(|texture| BindingResource::TextureView(texture.view))
@@ -1129,6 +1143,26 @@ pub(crate) fn resolve_scene_material_binding(
     }
 }
 
+fn default_texture_asset_id(name: &str) -> Result<u64, MaterialError> {
+    match name {
+        "white" => Ok(PLACEHOLDER_WHITE_ASSET_ID),
+        "black" => Ok(PLACEHOLDER_BLACK_ASSET_ID),
+        "normal" => Ok(PLACEHOLDER_FLAT_NORMAL_ASSET_ID),
+        _ => Err(MaterialError::Gpu {
+            code: "scene.invalid-texture-reference".to_string(),
+            message: format!("unsupported default texture reference 'default:{name}'"),
+        }),
+    }
+}
+
+fn neutral_placeholder_for_binding(name: &str) -> u64 {
+    match name {
+        "normalMap" => PLACEHOLDER_FLAT_NORMAL_ASSET_ID,
+        "emissiveMap" => PLACEHOLDER_BLACK_ASSET_ID,
+        _ => PLACEHOLDER_WHITE_ASSET_ID,
+    }
+}
+
 fn parse_texture_asset_id(resource: &str) -> Result<u64, MaterialError> {
     let trimmed = resource.trim();
     let id = trimmed
@@ -1145,7 +1179,7 @@ fn parse_texture_asset_id(resource: &str) -> Result<u64, MaterialError> {
     })
 }
 
-fn directional_light(view: &RenderView) -> ([f32; 4], [f32; 4]) {
+pub(super) fn directional_light(view: &RenderView) -> ([f32; 4], [f32; 4]) {
     for light in &view.lights {
         if let RenderLight::Directional {
             direction,

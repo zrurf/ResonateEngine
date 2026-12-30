@@ -46,11 +46,13 @@ pub enum RawTextureError {
     Asset(String),
 }
 
-/// Pixel layout of a raw RGBA8 texture.
+/// Pixel layout of a raw RGBA texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RawTextureFormat {
     Rgba8Unorm,
     Rgba8UnormSrgb,
+    /// Packed half-float RGBA used by renderer-generated lookup tables.
+    Rgba16Float,
 }
 
 impl RawTextureFormat {
@@ -58,6 +60,7 @@ impl RawTextureFormat {
         match self {
             Self::Rgba8Unorm => 1,
             Self::Rgba8UnormSrgb => 2,
+            Self::Rgba16Float => 3,
         }
     }
 
@@ -65,6 +68,7 @@ impl RawTextureFormat {
         match code {
             1 => Some(Self::Rgba8Unorm),
             2 => Some(Self::Rgba8UnormSrgb),
+            3 => Some(Self::Rgba16Float),
             _ => None,
         }
     }
@@ -73,6 +77,7 @@ impl RawTextureFormat {
         match self {
             Self::Rgba8Unorm => "rgba8unorm",
             Self::Rgba8UnormSrgb => "rgba8unorm-srgb",
+            Self::Rgba16Float => "rgba16float",
         }
     }
 
@@ -85,8 +90,9 @@ impl RawTextureFormat {
         match normalized.as_str() {
             "rgba8unorm" => Ok(Self::Rgba8Unorm),
             "rgba8unormsrgb" => Ok(Self::Rgba8UnormSrgb),
+            "rgba16float" => Ok(Self::Rgba16Float),
             _ => Err(RawTextureError::Source(format!(
-                "unsupported raw texture format '{value}'; expected rgba8unorm or rgba8unorm-srgb"
+                "unsupported raw texture format '{value}'; expected rgba8unorm, rgba8unorm-srgb or rgba16float"
             ))),
         }
     }
@@ -95,11 +101,15 @@ impl RawTextureFormat {
         match self {
             Self::Rgba8Unorm => TextureFormat::Rgba8Unorm,
             Self::Rgba8UnormSrgb => TextureFormat::Rgba8UnormSrgb,
+            Self::Rgba16Float => TextureFormat::Rgba16Float,
         }
     }
 
     pub const fn bytes_per_pixel(self) -> usize {
-        CHANNELS
+        match self {
+            Self::Rgba8Unorm | Self::Rgba8UnormSrgb => CHANNELS,
+            Self::Rgba16Float => CHANNELS * 2,
+        }
     }
 }
 

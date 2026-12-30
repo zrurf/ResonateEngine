@@ -47,8 +47,8 @@ SkyPrefilterVSOutput vsSkyPrefilter(uint vertexId : SV_VertexID)
 float2 prefilterEquirectUv(float3 direction)
 {
     float3 dir = normalize(direction);
-    float u = atan2(dir.z, dir.x) / (2.0 * 3.14159265359) + 0.5;
-    float v = acos(clamp(dir.y, -1.0, 1.0)) / 3.14159265359;
+    float u = atan2(dir.y, dir.x) / (2.0 * 3.14159265359) + 0.5;
+    float v = acos(clamp(dir.z, -1.0, 1.0)) / 3.14159265359;
     return float2(u, v);
 }
 
@@ -57,7 +57,7 @@ float3 prefilterEquirectDirection(float2 uv)
     float phi = (uv.x - 0.5) * 2.0 * 3.14159265359;
     float theta = uv.y * 3.14159265359;
     float sinTheta = sin(theta);
-    return float3(sinTheta * cos(phi), cos(theta), sinTheta * sin(phi));
+    return float3(sinTheta * cos(phi), sinTheta * sin(phi), cos(theta));
 }
 
 [shader("fragment")]
@@ -72,8 +72,8 @@ float4 fsSkyPrefilter(SkyPrefilterVSOutput input) : SV_Target
     float cosMax = cos(coneAngle);
 
     // Any tangent basis is valid because the tap pattern is rotationally
-    // symmetric; pick a stable one that never degenerates at the poles.
-    float3 up = abs(direction.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    // symmetric; pick a stable one that never degenerates at the Z poles.
+    float3 up = abs(direction.z) < 0.99 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
     float3 tangent = normalize(cross(up, direction));
     float3 bitangent = cross(direction, tangent);
 

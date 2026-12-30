@@ -935,7 +935,9 @@ fn managed_readonly_relation_and_health_writes_are_rejected_without_mutation() {
     );
     assert_eq!(dispatcher.drain_errors().len(), 1);
 
-    // In debug builds the block guard also catches a read-only ordinary column.
+    // In debug builds the block guard also catches a read-only ordinary column;
+    // release builds intentionally guard only relation columns, so the raw write
+    // through the read-only health column persists there.
     let dispatcher = ManagedSystemDispatcher::new();
     let spec = SystemSpec::new("managed.readonly-health", Phase::Update).reads(health_id);
     dispatcher
@@ -957,30 +959,32 @@ fn managed_readonly_relation_and_health_writes_are_rejected_without_mutation() {
             .try_into()
             .unwrap(),
     );
+    let child_health_value = i32::from_ne_bytes(
+        session
+            .world()
+            .component_bytes(child_entity, health_id)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let health_error = report
+        .system_errors
+        .iter()
+        .find(|error| error.system == "managed.readonly-health");
+    assert!(report.frame_aborted);
     if cfg!(debug_assertions) {
-        assert!(report.frame_aborted);
-        let error = report
-            .system_errors
-            .iter()
-            .find(|error| error.system == "managed.readonly-health")
-            .expect("read-only health mutation must be reported");
+        let error = health_error.expect("read-only health mutation must be reported");
         assert!(error.message.contains("read-only column"));
         assert_eq!(error.block, Some(0));
+        assert_eq!(health_value, 10);
+        assert_eq!(child_health_value, 20);
+    } else {
+        assert!(health_error.is_none());
+        // The visitor runs once per archetype block, so both rows keep the raw
+        // byte the callback wrote.
+        assert_eq!(health_value, 0xAB);
+        assert_eq!(child_health_value, 0xAB);
     }
-    // The first block contains both entities in quarantine-sized storage? It is
-    // one block with two rows; the guard restores it before returning.
-    assert_eq!(health_value, 10);
-    assert_eq!(
-        i32::from_ne_bytes(
-            session
-                .world()
-                .component_bytes(child_entity, health_id)
-                .unwrap()
-                .try_into()
-                .unwrap()
-        ),
-        20
-    );
 }
 
 static M1_GROUP_BLOCK_CALLS: AtomicUsize = AtomicUsize::new(0);

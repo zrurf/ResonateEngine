@@ -33,6 +33,40 @@ const TAA_SHADER: &str = include_str!("../../../../assets/engine/shaders/taa.sla
 const TONEMAP_SHADER: &str = include_str!("../../../../assets/engine/shaders/tonemap.slang");
 const MATERIAL_XML: &str = include_str!("../../../../assets/engine/materials/forward.rmat");
 
+/// `forward.rmat` is the textured preview material (ORM channels and sample
+/// texture asset IDs). These tests upload their own textures under asset ID 2,
+/// so pin the untextured baseline: dielectric scalars, no channel selectors
+/// and the uploaded texture as albedo.
+fn baseline_material() -> MaterialInstance {
+    let mut material =
+        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    material
+        .set_override("albedo", MaterialValue::Resource("texture:2".to_string()))
+        .unwrap();
+    material
+        .set_override("metallic", MaterialValue::Scalar(0.0))
+        .unwrap();
+    material
+        .set_override("roughness", MaterialValue::Scalar(0.6))
+        .unwrap();
+    material
+        .set_override("metallicChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("roughnessChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("occlusionChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("normalEnabled", MaterialValue::Int(0))
+        .unwrap();
+    material
+        .set_override("emissiveEnabled", MaterialValue::Int(0))
+        .unwrap();
+    material
+}
+
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 64;
 
@@ -207,21 +241,25 @@ fn quad() -> RawMesh {
                 position: [-0.6, -0.6, 0.0],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.6, -0.6, 0.0],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.6, 0.6, 0.0],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [-0.6, 0.6, 0.0],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2, 0, 2, 3],
@@ -372,9 +410,7 @@ impl TaaHarness {
             ShaderStageKind::Fragment,
         );
         let shaders = MaterialShaderPair::new(vertex, fragment).unwrap();
-        let mut material =
-            MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap())
-                .unwrap();
+        let mut material = baseline_material();
         material
             .set_override("baseColor", MaterialValue::Color([0.9, 0.2, 0.1, 1.0]))
             .unwrap();
@@ -792,12 +828,12 @@ fn taa_stabilizes_static_scene_resets_history_and_follows_motion() {
         "panned quad coverage should remain plausible, got {panned_pixels}"
     );
 
-    // Releasing TAA descriptors (the resolution/target rebuild path) forces a
-    // lazy set recreation and a history reset; the next frame must still show
-    // the current camera projection without stale history.
+    // Releasing cached graph-target views (the resolution/target rebuild path)
+    // forces a lazy set recreation and a history reset; the next frame must
+    // still show the current camera projection without stale history.
     harness
         .recorder
-        .release_taa_sources(&harness.device)
+        .release_target_sources(&harness.device)
         .unwrap();
     frame += 1;
     let after_rebuild = harness.render(packet_for_frame(

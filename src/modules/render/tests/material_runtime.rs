@@ -221,11 +221,11 @@ fn preview_material_declares_pbr_scalar_defaults_and_overrides() {
     let mut instance = MaterialInstance::new(definition).unwrap();
     assert_eq!(
         instance.parameter("metallic"),
-        Some(&resonate_render::material::MaterialValue::Scalar(0.0))
+        Some(&resonate_render::material::MaterialValue::Scalar(1.0))
     );
     assert_eq!(
         instance.parameter("roughness"),
-        Some(&resonate_render::material::MaterialValue::Scalar(0.6))
+        Some(&resonate_render::material::MaterialValue::Scalar(1.0))
     );
     instance
         .set_override(

@@ -1,7 +1,9 @@
 //! Camera view and projection matrices
 //!
 //! Uses Z-up right-handed view space and reverse-Z `[0, 1]` clip depth (near = 1, far = 0).
-//! Perspective supports an infinite far plane; NDC Y orientation and depth mapping differences are adapted by the RHI.
+//! Perspective supports an infinite far plane. Clip-space Y points down so view-space +Y maps to
+//! negative NDC Y, matching the Vulkan viewport convention used by the renderer's screen-space UVs
+//! (uv.y = 0 at clip.y = -1).
 
 use crate::MathError;
 use crate::matrix::Mat4;
@@ -25,7 +27,8 @@ pub fn look_at_rh_zup(eye: Vec3, target: Vec3, up: Vec3) -> Result<Mat4, MathErr
 
 /// Build a right-handed reverse-Z perspective projection matrix.
 ///
-/// `far = None` selects an infinite far plane, where depth is `near / distance`.
+/// `far = None` selects an infinite far plane, where depth is `near / distance`. The Y axis is
+/// flipped so view-space +Y maps to negative NDC Y (Vulkan clip-space orientation).
 pub fn perspective_rh_reverse_z(
     fov_y_radians: f32,
     aspect: f32,
@@ -60,13 +63,16 @@ pub fn perspective_rh_reverse_z(
     let f = 1.0 / (fov_y_radians * 0.5).tan();
     Ok(Mat4::from_cols(
         Vec4::new(f / aspect, 0.0, 0.0, 0.0),
-        Vec4::new(0.0, f, 0.0, 0.0),
+        Vec4::new(0.0, -f, 0.0, 0.0),
         Vec4::new(0.0, 0.0, a, -1.0),
         Vec4::new(0.0, 0.0, b, 0.0),
     ))
 }
 
 /// Build a right-handed reverse-Z orthographic projection matrix.
+///
+/// The Y axis is flipped to match [`perspective_rh_reverse_z`] and the Vulkan clip-space
+/// orientation used by shadow atlases and screen-space sampling.
 pub fn orthographic_rh_reverse_z(
     left: f32,
     right: f32,
@@ -102,11 +108,11 @@ pub fn orthographic_rh_reverse_z(
     let sz = 1.0 / (far - near);
     Ok(Mat4::from_cols(
         Vec4::new(sx, 0.0, 0.0, 0.0),
-        Vec4::new(0.0, sy, 0.0, 0.0),
+        Vec4::new(0.0, -sy, 0.0, 0.0),
         Vec4::new(0.0, 0.0, sz, 0.0),
         Vec4::new(
             -(right + left) / (right - left),
-            -(top + bottom) / (top - bottom),
+            (top + bottom) / (top - bottom),
             far / (far - near),
             1.0,
         ),
@@ -181,7 +187,26 @@ mod tests {
         assert_near(depth_at(10.5), 0.0, 1e-5);
         let corner = proj.transform_point(Vec3::new(2.0, 1.0, -0.5));
         assert_near(corner.x, 1.0, 1e-5);
-        assert_near(corner.y, 1.0, 1e-5);
+        assert_near(corner.y, -1.0, 1e-5);
         assert_near(corner.z, 1.0, 1e-5);
+    }
+
+    #[test]
+    fn perspective_y_maps_view_up_to_negative_ndc_y() {
+        let proj = perspective_rh_reverse_z(1.0, 1.0, 0.1, None).unwrap();
+        let above = proj * Vec4::new(0.0, 1.0, -1.0, 1.0);
+        let below = proj * Vec4::new(0.0, -1.0, -1.0, 1.0);
+        assert!(above.y / above.w < 0.0);
+        assert!(below.y / below.w > 0.0);
+        assert_near(above.y / above.w, -(below.y / below.w), 1e-6);
+    }
+
+    #[test]
+    fn orthographic_y_maps_view_up_to_negative_ndc_y() {
+        let proj = orthographic_rh_reverse_z(-2.0, 2.0, -1.0, 1.0, 0.5, 10.5).unwrap();
+        let above = proj.transform_point(Vec3::new(0.0, 1.0, -0.5));
+        let below = proj.transform_point(Vec3::new(0.0, -1.0, -0.5));
+        assert_near(above.y, -1.0, 1e-5);
+        assert_near(below.y, 1.0, 1e-5);
     }
 }

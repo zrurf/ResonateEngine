@@ -6,7 +6,8 @@ use resonate_render::graph::{
     ViewportExtent,
 };
 use resonate_render::pipeline::{
-    ColorPipeline, ForwardPath, ForwardPipeline, ForwardPipelineConfig, ForwardQuality,
+    CloudParameters, ColorPipeline, ForwardPath, ForwardPipeline, ForwardPipelineConfig,
+    ForwardQuality,
 };
 use resonate_rhi::{
     DeviceCaps, DeviceDesc, Instance, MemoryKind, QueueKind, TextureDesc, TextureDimension,
@@ -1448,6 +1449,153 @@ fn forward_pipeline_drops_taa_on_single_pass_and_ldr_paths() {
         assert!(graph.pass_id("forward.motion-vectors").is_none());
         assert!(graph.pass_id("forward.taa").is_none());
     }
+}
+
+#[test]
+fn forward_pipeline_volumetric_clouds_insert_march_and_composite_after_color() {
+    let config = ForwardPipelineConfig::new(TextureFormat::Bgra8UnormSrgb, TextureFormat::D32Float)
+        .with_path(ForwardPath::DepthPrepass)
+        .with_color_pipeline(ColorPipeline::Hdr)
+        .with_sky(true)
+        .with_clouds(true)
+        .with_volumetric_clouds(true);
+    let pipeline = ForwardPipeline::build(config).unwrap();
+    assert!(pipeline.volumetric_clouds_enabled());
+    let march = pipeline.cloud_march_pass().expect("cloud march pass");
+    let composite = pipeline
+        .cloud_composite_pass()
+        .expect("cloud composite pass");
+    let history = pipeline.cloud_history_resource().expect("cloud history");
+    let output = pipeline.cloud_output_resource().expect("cloud output");
+    let depth = pipeline.depth_resource();
+    let hdr = pipeline
+        .hdr_scene_color_resource()
+        .expect("HDR scene color");
+
+    let graph = pipeline.graph();
+    let forward = graph.pass(pipeline.forward_pass()).unwrap();
+    match forward.write_access(depth) {
+        Some(ResourceAccess::DepthStencilAttachmentWrite { load, store }) => {
+            assert_eq!(load, AttachmentLoadOp::Load);
+            assert_eq!(
+                store,
+                AttachmentStoreOp::Store,
+                "forward color must preserve depth for cloud marching"
+            );
+        }
+        other => panic!("unexpected forward depth write access: {other:?}"),
+    }
+    let march_pass = graph.pass(march).unwrap();
+    assert_eq!(march_pass.name, "forward.cloud-march");
+    assert_eq!(march_pass.kind, PassKind::Graphics);
+    assert!(march_pass.reads.contains(&depth));
+    assert!(march_pass.reads.contains(&history));
+    assert_eq!(march_pass.writes, vec![output]);
+    let composite_pass = graph.pass(composite).unwrap();
+    assert_eq!(composite_pass.name, "forward.cloud-composite");
+    assert!(composite_pass.reads.contains(&output));
+    assert!(composite_pass.reads.contains(&depth));
+    match composite_pass.write_access(hdr) {
+        Some(ResourceAccess::ColorAttachmentWrite { load, store }) => {
+            assert_eq!(load, AttachmentLoadOp::Load);
+            assert_eq!(store, AttachmentStoreOp::Store);
+        }
+        other => panic!("unexpected cloud composite write access: {other:?}"),
+    }
+
+    let viewport = ViewportExtent {
+        width: 320,
+        height: 180,
+    };
+    let (plan, resolution) = pipeline.compile(viewport, &DeviceCaps::null()).unwrap();
+    let order: Vec<&str> = plan
+        .passes()
+        .iter()
+        .map(|pass| graph.pass(*pass).unwrap().name.as_str())
+        .collect();
+    let position = |name: &str| {
+        order
+            .iter()
+            .position(|candidate| *candidate == name)
+            .unwrap_or_else(|| panic!("pass {name} missing from {order:?}"))
+    };
+    assert!(position("forward.color") < position("forward.cloud-march"));
+    assert!(position("forward.cloud-march") < position("forward.cloud-composite"));
+    assert!(position("forward.cloud-composite") < position("forward.tonemap"));
+    for resource in [history, output] {
+        assert_eq!(
+            resolution.resource_format(resource),
+            Some(TextureFormat::Rgba16Float)
+        );
+        match resolution.resource_size(resource) {
+            Some(ResourceSize::TextureExtent(extent)) => {
+                assert_eq!((extent.width, extent.height), (160, 90));
+            }
+            other => panic!("unexpected cloud temporal resource size: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn forward_pipeline_drops_volumetric_clouds_without_hdr_or_clouds() {
+    for config in [
+        ForwardPipelineConfig::new(TextureFormat::Bgra8UnormSrgb, TextureFormat::D32Float)
+            .with_path(ForwardPath::DepthPrepass)
+            .with_color_pipeline(ColorPipeline::LdrTonemapped)
+            .with_sky(true)
+            .with_clouds(true)
+            .with_volumetric_clouds(true),
+        ForwardPipelineConfig::new(TextureFormat::Bgra8UnormSrgb, TextureFormat::D32Float)
+            .with_path(ForwardPath::SinglePass)
+            .with_color_pipeline(ColorPipeline::Hdr)
+            .with_sky(true)
+            .with_clouds(true)
+            .with_volumetric_clouds(true),
+        ForwardPipelineConfig::new(TextureFormat::Bgra8UnormSrgb, TextureFormat::D32Float)
+            .with_path(ForwardPath::DepthPrepass)
+            .with_color_pipeline(ColorPipeline::Hdr)
+            .with_sky(true)
+            .with_volumetric_clouds(true),
+    ] {
+        let pipeline = ForwardPipeline::build(config).unwrap();
+        assert!(!pipeline.volumetric_clouds_enabled());
+        assert!(pipeline.cloud_march_pass().is_none());
+        assert!(pipeline.cloud_composite_pass().is_none());
+        assert!(pipeline.cloud_history_resource().is_none());
+        assert!(pipeline.cloud_output_resource().is_none());
+        let graph = pipeline.graph();
+        assert!(graph.pass_id("forward.cloud-march").is_none());
+        assert!(graph.pass_id("forward.cloud-composite").is_none());
+    }
+}
+
+#[test]
+fn cloud_parameters_defaults_are_stable_and_normalize() {
+    let defaults = CloudParameters::default();
+    assert_eq!(defaults, defaults.normalized());
+    assert!(defaults.coverage > 0.0 && defaults.coverage <= 1.0);
+    assert!(defaults.extinction > 0.0);
+    assert!(defaults.march_steps >= 8 && defaults.march_steps <= 128);
+    assert!(defaults.light_steps >= 1 && defaults.light_steps <= 16);
+    assert!(defaults.shadow_enabled);
+    let clamped = CloudParameters {
+        coverage: 4.0,
+        thickness: -10.0,
+        march_steps: 1,
+        light_steps: 99,
+        history_weight: 2.0,
+        forward_scattering: 5.0,
+        wind: [f32::NAN, 1000.0],
+        ..CloudParameters::default()
+    }
+    .normalized();
+    assert_eq!(clamped.coverage, 1.0);
+    assert_eq!(clamped.thickness, 1.0);
+    assert_eq!(clamped.march_steps, 8);
+    assert_eq!(clamped.light_steps, 16);
+    assert_eq!(clamped.history_weight, 0.99);
+    assert_eq!(clamped.forward_scattering, 0.95);
+    assert_eq!(clamped.wind, [CloudParameters::default().wind[0], 256.0]);
 }
 
 #[test]

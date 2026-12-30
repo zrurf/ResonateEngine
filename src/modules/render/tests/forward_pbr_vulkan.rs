@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use resonate_math::{Mat4, Vec3};
+use resonate_math::{Mat4, Vec3, look_at_rh_zup, perspective_rh_reverse_z};
 use resonate_render::execution::{GpuResource, RenderExecutor, RenderQueues};
 use resonate_render::extract::{
     RenderExtractStats, RenderFramePacket, RenderItem, RenderLight, RenderView,
@@ -27,6 +27,15 @@ use resonate_rhi::{
 };
 
 const SCENE_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/forward.slang");
+
+// Stable asset IDs of the preview sample textures referenced by `forward.rmat`.
+const PREVIEW_NORMAL_TEXTURE_ASSET_ID: u64 = 17_841_971_041_345_136_520;
+const PREVIEW_ORM_TEXTURE_ASSET_ID: u64 = 12_669_041_823_268_889_949;
+const PREVIEW_EMISSIVE_TEXTURE_ASSET_ID: u64 = 12_853_477_374_806_688_490;
+
+fn solid_texture(pixel: [u8; 4]) -> RawTexture {
+    RawTexture::new(1, 1, RawTextureFormat::Rgba8Unorm, pixel.to_vec()).unwrap()
+}
 const SKY_SHADER_SOURCE: &str = include_str!("../../../../assets/engine/shaders/sky.slang");
 const SKY_PREFILTER_SHADER_SOURCE: &str =
     include_str!("../../../../assets/engine/shaders/sky_prefilter.slang");
@@ -198,6 +207,241 @@ fn pbr_captured_environment_feeds_metal_reflection() {
     harness.finish();
 }
 
+/// Normal maps perturb the shading normal through the vertex tangent basis:
+/// a tangent-space normal tilted toward +X darkens a surface lit from +Z.
+#[test]
+fn normal_map_perturbs_shading_normal_through_tangent_basis() {
+    let tilted = solid_texture([255, 128, 128, 255]);
+    let Some(mut harness) =
+        PbrHarness::new_with_textures(false, &[(PREVIEW_NORMAL_TEXTURE_ASSET_ID, tilted)])
+    else {
+        return;
+    };
+    let mut mapped = harness.material();
+    mapped
+        .set_override("normalEnabled", MaterialValue::Int(1))
+        .unwrap();
+    harness.set_right_material(mapped);
+    let pixels = harness.render();
+    let flat_pixel = pixels.pixel(31, 32);
+    let tilted_pixel = pixels.pixel(32, 32);
+    let luminance = |pixel: [u8; 4]| {
+        0.2126 * f32::from(pixel[0]) + 0.7152 * f32::from(pixel[1]) + 0.0722 * f32::from(pixel[2])
+    };
+    assert!(
+        luminance(tilted_pixel) + 12.0 < luminance(flat_pixel),
+        "a normal tilted away from the light must darken the surface: flat={flat_pixel:?} tilted={tilted_pixel:?}"
+    );
+    harness.finish();
+}
+
+/// ORM channel selectors read the declared channels: G drives roughness (a
+/// near-zero green channel produces a sharp highlight) and B drives metallic
+/// (a zero blue channel keeps the diffuse lobe while a full blue channel drops
+/// it).
+#[test]
+fn orm_channel_selectors_drive_roughness_and_metallic() {
+    // G = 64/255 maps to a roughness of ~0.25 through the channel selector.
+    let glossy_dielectric = solid_texture([255, 64, 0, 255]);
+    let Some(mut harness) =
+        PbrHarness::new_with_textures(false, &[(PREVIEW_ORM_TEXTURE_ASSET_ID, glossy_dielectric)])
+    else {
+        return;
+    };
+    let mut material = harness.material();
+    material
+        .set_override("metallic", MaterialValue::Scalar(1.0))
+        .unwrap();
+    material
+        .set_override("roughness", MaterialValue::Scalar(1.0))
+        .unwrap();
+    material
+        .set_override("metallicChannel", MaterialValue::Int(2))
+        .unwrap();
+    material
+        .set_override("roughnessChannel", MaterialValue::Int(1))
+        .unwrap();
+    material
+        .set_override("occlusionChannel", MaterialValue::Int(0))
+        .unwrap();
+    harness.set_right_material(material);
+    let pixels = harness.render();
+    let baseline = pixels.pixel(31, 32);
+    let glossy = pixels.pixel(32, 32);
+    assert!(
+        glossy[0] > 200,
+        "G=64 should drive roughness to ~0.25 and concentrate the highlight: {glossy:?}"
+    );
+    assert!(
+        baseline[0] < 150,
+        "baseline roughness should stay spread: {baseline:?}"
+    );
+    harness.finish();
+
+    let rough_dielectric = solid_texture([255, 255, 0, 255]);
+    let Some(mut harness) =
+        PbrHarness::new_with_textures(false, &[(PREVIEW_ORM_TEXTURE_ASSET_ID, rough_dielectric)])
+    else {
+        return;
+    };
+    let mut material = harness.material();
+    material
+        .set_override("metallic", MaterialValue::Scalar(1.0))
+        .unwrap();
+    material
+        .set_override("roughness", MaterialValue::Scalar(1.0))
+        .unwrap();
+    material
+        .set_override("metallicChannel", MaterialValue::Int(2))
+        .unwrap();
+    material
+        .set_override("roughnessChannel", MaterialValue::Int(1))
+        .unwrap();
+    harness.set_right_material(material);
+    let pixels = harness.render();
+    let dielectric = pixels.pixel(32, 32);
+    harness.finish();
+
+    let rough_metal = solid_texture([255, 255, 255, 255]);
+    let Some(mut harness) =
+        PbrHarness::new_with_textures(false, &[(PREVIEW_ORM_TEXTURE_ASSET_ID, rough_metal)])
+    else {
+        return;
+    };
+    let mut material = harness.material();
+    material
+        .set_override("metallic", MaterialValue::Scalar(1.0))
+        .unwrap();
+    material
+        .set_override("roughness", MaterialValue::Scalar(1.0))
+        .unwrap();
+    material
+        .set_override("metallicChannel", MaterialValue::Int(2))
+        .unwrap();
+    material
+        .set_override("roughnessChannel", MaterialValue::Int(1))
+        .unwrap();
+    harness.set_right_material(material);
+    let pixels = harness.render();
+    let metal = pixels.pixel(32, 32);
+    harness.finish();
+
+    assert!(
+        dielectric[0] > metal[0] + 20,
+        "B=0 dielectric keeps its diffuse lobe while B=1 metal drops it: dielectric={dielectric:?} metal={metal:?}"
+    );
+}
+
+/// Occlusion attenuates only the indirect environment term; direct sunlight
+/// still reaches the occluded surface.
+#[test]
+fn occlusion_channel_darkens_indirect_light_only() {
+    let occluded = solid_texture([0, 255, 0, 255]);
+    let Some(mut harness) =
+        PbrHarness::new_with_textures(false, &[(PREVIEW_ORM_TEXTURE_ASSET_ID, occluded)])
+    else {
+        return;
+    };
+    let mut material = harness.material();
+    material
+        .set_override("occlusionChannel", MaterialValue::Int(0))
+        .unwrap();
+    harness.set_right_material(material);
+    let pixels = harness.render();
+    let unoccluded = pixels.pixel(31, 32);
+    let occluded_pixel = pixels.pixel(32, 32);
+    let sum = |pixel: [u8; 4]| u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2]);
+    assert!(
+        sum(occluded_pixel) + 8 < sum(unoccluded),
+        "occlusion must darken the indirect term: unoccluded={unoccluded:?} occluded={occluded_pixel:?}"
+    );
+    assert!(
+        occluded_pixel[0] > 20,
+        "direct sunlight must keep lighting the occluded surface: {occluded_pixel:?}"
+    );
+    harness.finish();
+}
+
+/// Emissive maps add material-authored radiance independent of scene lights.
+#[test]
+fn emissive_map_adds_light_to_lit_surface() {
+    let white = solid_texture([255, 255, 255, 255]);
+    let Some(mut harness) =
+        PbrHarness::new_with_textures(false, &[(PREVIEW_EMISSIVE_TEXTURE_ASSET_ID, white)])
+    else {
+        return;
+    };
+    let mut material = harness.material();
+    material
+        .set_override("emissiveEnabled", MaterialValue::Int(1))
+        .unwrap();
+    material
+        .set_override("emissiveColor", MaterialValue::Color([1.0, 0.0, 0.0, 1.0]))
+        .unwrap();
+    material
+        .set_override("emissiveStrength", MaterialValue::Scalar(2.0))
+        .unwrap();
+    harness.set_right_material(material);
+    let pixels = harness.render();
+    let lit = pixels.pixel(31, 32);
+    let emissive = pixels.pixel(32, 32);
+    assert!(
+        emissive[0] > lit[0].saturating_add(40),
+        "emissive red must raise the red channel: lit={lit:?} emissive={emissive:?}"
+    );
+    assert!(
+        emissive[1].abs_diff(lit[1]) <= 3 && emissive[2].abs_diff(lit[2]) <= 3,
+        "a pure red emissive map must not change green or blue: lit={lit:?} emissive={emissive:?}"
+    );
+    harness.finish();
+}
+
+/// Missing texture references bind neutral 1x1 placeholders instead of failing
+/// binding: a material whose textures are absent shades like one with those
+/// features disabled.
+#[test]
+fn missing_textures_bind_neutral_placeholders() {
+    let Some(mut harness) = PbrHarness::new() else {
+        return;
+    };
+    let mut material = harness.material();
+    material
+        .set_override(
+            "albedo",
+            MaterialValue::Resource("texture:999999999".to_string()),
+        )
+        .unwrap();
+    material
+        .set_override("normalEnabled", MaterialValue::Int(1))
+        .unwrap();
+    material
+        .set_override("emissiveEnabled", MaterialValue::Int(1))
+        .unwrap();
+    material
+        .set_override("emissiveColor", MaterialValue::Color([1.0, 0.0, 0.0, 1.0]))
+        .unwrap();
+    material
+        .set_override("metallicChannel", MaterialValue::Int(2))
+        .unwrap();
+    material
+        .set_override("roughnessChannel", MaterialValue::Int(1))
+        .unwrap();
+    material
+        .set_override("occlusionChannel", MaterialValue::Int(0))
+        .unwrap();
+    harness.set_right_material(material);
+    let pixels = harness.render();
+    let reference = pixels.pixel(31, 32);
+    let fallback = pixels.pixel(32, 32);
+    for channel in 0..4 {
+        assert!(
+            fallback[channel].abs_diff(reference[channel]) <= 3,
+            "missing textures must shade like neutral defaults: reference={reference:?} fallback={fallback:?}"
+        );
+    }
+    harness.finish();
+}
+
 /// Dense cloud cover must darken the directional light through the cloud
 /// shadow map while the rest of the shading path stays intact.
 #[test]
@@ -242,6 +486,90 @@ fn cloud_shadow_darkens_directional_light() {
     harness.finish();
 }
 
+/// The visible sky must follow the engine's Z-up world and Vulkan clip-space
+/// orientation: with a horizontal front-view camera, the clear sky is brighter
+/// above the horizon than below it, and clouds only change pixels in the upper
+/// sky band.
+#[test]
+fn sky_projection_places_clouds_above_horizon() {
+    let Some(mut harness) = PbrHarness::new_with_clouds() else {
+        return;
+    };
+    let mut packet = sky_only_packet(1);
+    harness.renderer.set_frame_packet(packet.clone());
+    let clear = harness.render();
+
+    let mut parameters = harness.renderer.sky_parameters();
+    parameters.cloud_enabled = true;
+    parameters.cloud_coverage = 0.9;
+    parameters.cloud_density = 1.0;
+    harness.renderer.set_sky_parameters(parameters);
+    packet.frame_number = 2;
+    harness.renderer.set_frame_packet(packet);
+    let cloudy = harness.render();
+
+    let row_luminance = |image: &Readback, row: u32| -> f32 {
+        (0..image.width)
+            .map(|x| {
+                let pixel = image.pixel(x, row);
+                0.2126 * f32::from(pixel[0])
+                    + 0.7152 * f32::from(pixel[1])
+                    + 0.0722 * f32::from(pixel[2])
+            })
+            .sum::<f32>()
+            / image.width as f32
+    };
+
+    let clear_top = row_luminance(&clear, 2);
+    let clear_bottom = row_luminance(&clear, 61);
+    assert!(
+        clear_top > clear_bottom + 8.0,
+        "clear sky must be brighter above the horizon than below it: top {clear_top}, bottom {clear_bottom}"
+    );
+
+    let changed_top = (0..8).any(|y| (0..64).any(|x| clear.pixel(x, y) != cloudy.pixel(x, y)));
+    let changed_bottom = (56..64).any(|y| (0..64).any(|x| clear.pixel(x, y) != cloudy.pixel(x, y)));
+    assert!(changed_top, "clouds must change the upper sky band");
+    assert!(
+        !changed_bottom,
+        "clouds must not appear in the ground band below the horizon"
+    );
+    harness.finish();
+}
+
+fn sky_only_packet(frame_number: u64) -> RenderFramePacket {
+    let eye = Vec3::new(0.0, -4.5, 0.8);
+    let target = Vec3::new(0.0, 0.0, 0.9);
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let view = look_at_rh_zup(eye, target, up).unwrap();
+    let projection = perspective_rh_reverse_z(45.0f32.to_radians(), 1.0, 0.1, Some(100.0)).unwrap();
+    let view_proj = projection * view;
+    RenderFramePacket {
+        frame_number,
+        time_seconds: 0.0,
+        delta_seconds: 0.016,
+        reset_history: false,
+        views: vec![RenderView {
+            view_id: 0,
+            view_proj,
+            world_position: eye,
+            clear_color: [0.0; 4],
+            layer_mask: u32::MAX,
+            items: Vec::new(),
+            shadow_casters: Vec::new(),
+            lights: vec![RenderLight::Directional {
+                direction: Vec3::new(0.4, 0.8, 0.6),
+                color: Vec3::new(1.0, 0.95, 0.9),
+                intensity: 1.25,
+            }],
+            previous_view_proj: view_proj,
+            jitter_pixels: [0.0, 0.0],
+            previous_jitter_pixels: [0.0, 0.0],
+        }],
+        stats: RenderExtractStats::default(),
+    }
+}
+
 struct PbrHarness {
     instance: Instance,
     device: Device,
@@ -282,6 +610,10 @@ impl PbrHarness {
     }
 
     fn new_with_options(clouds: bool) -> Option<Self> {
+        Self::new_with_textures(clouds, &[])
+    }
+
+    fn new_with_textures(clouds: bool, extra_textures: &[(u64, RawTexture)]) -> Option<Self> {
         let instance = match resonate_rhi_vulkan::create_instance_with_validation(true) {
             Ok(instance) => instance,
             Err(RhiError::BackendUnavailable(_)) => {
@@ -314,9 +646,37 @@ impl PbrHarness {
         let shaders = compile_scene_shaders(&compiler);
         let shadow_shader = compile_shadow_shader(&compiler);
         let sky_shaders = clouds.then(|| compile_sky_scene_shaders(&compiler));
-        let primary =
+        // `forward.rmat` is the textured preview material (ORM channels and
+        // sample texture asset IDs). The tests upload their own textures under
+        // asset ID 2, so pin the untextured baseline: dielectric scalars, no
+        // channel selectors and the uploaded texture as albedo.
+        let mut primary =
             MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap())
                 .unwrap();
+        primary
+            .set_override("albedo", MaterialValue::Resource("texture:2".to_string()))
+            .unwrap();
+        primary
+            .set_override("metallic", MaterialValue::Scalar(0.0))
+            .unwrap();
+        primary
+            .set_override("roughness", MaterialValue::Scalar(0.6))
+            .unwrap();
+        primary
+            .set_override("metallicChannel", MaterialValue::Int(-1))
+            .unwrap();
+        primary
+            .set_override("roughnessChannel", MaterialValue::Int(-1))
+            .unwrap();
+        primary
+            .set_override("occlusionChannel", MaterialValue::Int(-1))
+            .unwrap();
+        primary
+            .set_override("normalEnabled", MaterialValue::Int(0))
+            .unwrap();
+        primary
+            .set_override("emissiveEnabled", MaterialValue::Int(0))
+            .unwrap();
 
         let extent = ViewportExtent {
             width: 64,
@@ -359,6 +719,9 @@ impl PbrHarness {
                     .unwrap(),
             )
             .unwrap();
+        for (asset_id, texture) in extra_textures {
+            textures.upload(&device, queue, *asset_id, texture).unwrap();
+        }
         let mut renderer = ForwardSceneRenderer::new(
             &device,
             queue,
@@ -641,21 +1004,25 @@ fn quad(x0: f32, x1: f32) -> RawMesh {
                 position: [x0, -1.0, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [x1, -1.0, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [x1, 1.0, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [x0, 1.0, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2, 0, 2, 3],

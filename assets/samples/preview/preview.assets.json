@@ -12,6 +12,24 @@
       "type": "texture",
       "source": "assets/samples/preview/checkerboard.texture.json",
       "output": "samples/preview/checkerboard.rasset"
+    },
+    {
+      "id": "sample.preview.normal",
+      "type": "texture",
+      "source": "assets/samples/preview/normal.texture.json",
+      "output": "samples/preview/normal.rasset"
+    },
+    {
+      "id": "sample.preview.orm",
+      "type": "texture",
+      "source": "assets/samples/preview/orm.texture.json",
+      "output": "samples/preview/orm.rasset"
+    },
+    {
+      "id": "sample.preview.emissive",
+      "type": "texture",
+      "source": "assets/samples/preview/emissive.texture.json",
+      "output": "samples/preview/emissive.rasset"
     }
   ]
 }

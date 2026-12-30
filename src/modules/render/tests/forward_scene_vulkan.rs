@@ -140,8 +140,7 @@ fn run_forward_scene_vulkan_case(
     } else {
         None
     };
-    let material =
-        MaterialInstance::new(parse_material_str("preview.rmat", MATERIAL_XML).unwrap()).unwrap();
+    let material = baseline_material("preview.rmat");
 
     let device = instance
         .create_device(
@@ -363,16 +362,19 @@ fn run_forward_scene_vulkan_case(
                 position: [-0.6, -0.6, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.6, -0.6, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.0, 0.6, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.5, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2],
@@ -405,8 +407,7 @@ fn run_forward_scene_vulkan_case(
         forward_pass,
     )
     .unwrap();
-    let mut secondary =
-        MaterialInstance::new(parse_material_str("secondary.rmat", MATERIAL_XML).unwrap()).unwrap();
+    let mut secondary = baseline_material("secondary.rmat");
     secondary
         .set_override("baseColor", MaterialValue::Color([0.05, 0.85, 0.10, 1.0]))
         .unwrap();
@@ -434,8 +435,16 @@ fn run_forward_scene_vulkan_case(
             .unwrap();
         renderer.set_visibility_cull_pass(visibility_cull_pass);
     }
-    assert_eq!(renderer.texture_count(), 2);
-    assert_eq!(renderer.sampler_count(), 1);
+    assert_eq!(
+        renderer.texture_count(),
+        5,
+        "two uploaded textures plus the three neutral material placeholders"
+    );
+    assert_eq!(
+        renderer.sampler_count(),
+        2,
+        "nearest albedo sampler and shared linear PBR sampler"
+    );
     renderer.upload_mesh(&device, 1, &mesh).unwrap();
     let secondary_mesh = RawMesh::new(
         vec![
@@ -443,16 +452,19 @@ fn run_forward_scene_vulkan_case(
                 position: [-0.95, -0.5, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [-0.70, -0.5, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [-0.825, 0.5, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.5, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2],
@@ -465,16 +477,19 @@ fn run_forward_scene_vulkan_case(
                 position: [-0.9, -0.9, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.9, -0.9, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
             RawVertex {
                 position: [0.0, 0.9, 0.5],
                 normal: [0.0, 0.0, 1.0],
                 uv: [0.5, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
             },
         ],
         vec![0, 1, 2],
@@ -719,6 +734,40 @@ fn run_forward_scene_vulkan_case(
             report.last_message()
         );
     }
+}
+
+/// `forward.rmat` is the textured preview material (ORM channels and sample
+/// texture asset IDs). These tests upload their own textures under asset ID 2,
+/// so pin the untextured baseline: dielectric scalars, no channel selectors
+/// and the uploaded texture as albedo.
+fn baseline_material(name: &str) -> MaterialInstance {
+    let mut material =
+        MaterialInstance::new(parse_material_str(name, MATERIAL_XML).unwrap()).unwrap();
+    material
+        .set_override("albedo", MaterialValue::Resource("texture:2".to_string()))
+        .unwrap();
+    material
+        .set_override("metallic", MaterialValue::Scalar(0.0))
+        .unwrap();
+    material
+        .set_override("roughness", MaterialValue::Scalar(0.6))
+        .unwrap();
+    material
+        .set_override("metallicChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("roughnessChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("occlusionChannel", MaterialValue::Int(-1))
+        .unwrap();
+    material
+        .set_override("normalEnabled", MaterialValue::Int(0))
+        .unwrap();
+    material
+        .set_override("emissiveEnabled", MaterialValue::Int(0))
+        .unwrap();
+    material
 }
 
 fn create_validation_instance() -> Option<resonate_rhi::Instance> {

@@ -10,9 +10,10 @@
 use std::collections::BTreeMap;
 
 use resonate_rhi::{
-    AccessFlags, BindingLayoutHandle, BindingResource, BindingSetHandle, BindingSetWrite,
-    BufferDesc, BufferHandle, BufferState, BufferUsage, ColorTargetState, CompareOp,
-    ComputePipelineDesc, ComputePipelineHandle, CullMode, DepthStencilState, Device, DynamicState,
+    AccessFlags, AddressMode, BindingLayoutHandle, BindingResource, BindingSetHandle,
+    BindingSetWrite, BlendComponent, BlendFactor, BlendState, BufferDesc, BufferHandle,
+    BufferState, BufferUsage, ColorTargetState, ColorWriteMask, CompareOp, ComputePipelineDesc,
+    ComputePipelineHandle, CullMode, DepthStencilState, Device, DynamicState, FilterMode,
     GraphicsPipelineDesc, GraphicsPipelineHandle, IndexFormat, MemoryKind, PipelineLayoutHandle,
     PipelineStage, QueueHandle, Rect2D, RenderPassEncoder, RenderPassHandle, RhiError, SamplerDesc,
     SamplerHandle, ShaderModuleHandle, ShaderStageFlags, TextureAspect, TextureDesc,
@@ -26,9 +27,9 @@ use crate::execution::{ComputeRecordContext, PassRecorder, RenderPassRecordConte
 use crate::extract::RenderFramePacket;
 use crate::graph::{PassId, ResourceId, ViewportExtent};
 use crate::material::{
-    GpuMaterial, MaterialError, MaterialGpuError, MaterialInstance, MaterialShaderPair,
-    PackedMaterialParameters, create_material_graphics_pipeline_with_depth_compare,
-    validate_material_contract,
+    GpuMaterial, MaterialError, MaterialGpuError, MaterialInstance, MaterialResourceBinding,
+    MaterialResourceValue, MaterialSampler, MaterialShaderPair, PackedMaterialParameters,
+    create_material_graphics_pipeline_with_depth_compare, validate_material_contract,
 };
 use crate::mesh::{MeshSlab, MeshSlabError, RawMesh, RawVertex};
 use crate::pipeline_cache::RenderPipelineCache;
@@ -36,9 +37,15 @@ use crate::shader::{
     BindingKindArtifact, CookedShader, ParameterBlockArtifact, ShaderArtifactError,
     ShaderLayoutArtifact, ShaderStageKind,
 };
-use crate::texture::GpuTextureCache;
+use crate::texture::{GpuTextureCache, PLACEHOLDER_WHITE_ASSET_ID, RawTexture};
 
+use super::atmosphere::{ATMOSPHERE_SKY_VIEW_ASSET_ID, ATMOSPHERE_TRANSMITTANCE_ASSET_ID};
 use super::batching::{MeshDrawInfo, SceneDrawPlan, build_scene_draw_plan};
+use super::cloud::{
+    CLOUD_DETAIL_NOISE_ASSET_ID, CLOUD_SCATTER_LUT_ASSET_ID, CLOUD_SCATTER_MAX_OPTICAL_DEPTH,
+    CLOUD_SHAPE_NOISE_ASSET_ID, CLOUD_WEATHER_ASSET_ID, detail_noise_texture, scatter_lut_texture,
+    shape_noise_texture, weather_texture,
+};
 use super::lighting::{
     ClusterGrid, CsmSettings, FORWARD_CLUSTER_BUILD_PUSH_BYTES, FORWARD_INDIRECT_COMMAND_BYTES,
     FORWARD_MAX_POINT_LIGHTS, FORWARD_POINT_SHADOW_DATA_BYTES, FORWARD_POINT_SHADOW_ENTRY_BYTES,
@@ -47,7 +54,8 @@ use super::lighting::{
 };
 use super::scene_bindings::{
     ClusterBuildBindings, FrameViewLayout, SCENE_FRAME_VIEW_BLOCK, SceneBindingError,
-    SceneBindingLayout, SceneBindingNames, VisibilityCullBindings, resolve_scene_material_binding,
+    SceneBindingLayout, SceneBindingNames, VisibilityCullBindings, directional_light,
+    resolve_scene_material_binding,
 };
 
 /// Byte size of the legacy forward scene push constant block. Instance
@@ -80,6 +88,117 @@ pub const SSAO_BLUR_SOURCE_TEXTURE_BINDING: &str = "ssaoSource";
 pub const SSAO_BLUR_SOURCE_SAMPLER_BINDING: &str = "ssaoSourceSampler";
 /// Reflected material-block name used by the procedural sky shader.
 pub const SKY_PARAMS_BLOCK: &str = "skyParams";
+/// Reflected material-block name used by the volumetric cloud shader.
+pub const CLOUD_PARAMS_BLOCK: &str = "cloudParams";
+
+/// GPU views of the atmosphere LUTs bound into sky-family shaders.
+#[derive(Debug, Clone, Copy)]
+pub struct SkyAtmosphereBinding {
+    pub transmittance_view: TextureViewHandle,
+    pub sky_view_view: TextureViewHandle,
+    pub linear_sampler: SamplerHandle,
+}
+
+/// Static resources resolved for the reflected sky parameter block.
+pub(super) struct SkyStaticResources {
+    pub(super) transmittance_view: TextureViewHandle,
+    pub(super) sky_view_view: TextureViewHandle,
+    pub(super) linear_sampler: SamplerHandle,
+}
+
+/// Collect the reflected resource fields of the sky parameter block.
+pub(super) fn sky_parameter_resources(
+    params_block: &ParameterBlockArtifact,
+) -> Vec<MaterialResourceBinding> {
+    let mut resources = Vec::new();
+    for field in &params_block.fields {
+        let (Some(kind), Some(binding)) = (field.kind, field.binding) else {
+            continue;
+        };
+        match kind {
+            BindingKindArtifact::SampledTexture => {
+                resources.push(MaterialResourceBinding {
+                    name: field.name.clone(),
+                    binding,
+                    kind,
+                    resource: MaterialResourceValue::Resource(field.name.clone()),
+                });
+            }
+            BindingKindArtifact::Sampler => {
+                resources.push(MaterialResourceBinding {
+                    name: field.name.clone(),
+                    binding,
+                    kind,
+                    resource: MaterialResourceValue::Sampler(MaterialSampler::default()),
+                });
+            }
+            _ => {}
+        }
+    }
+    resources
+}
+
+/// Resolve one reflected sky parameter resource to its static binding.
+pub(super) fn resolve_sky_resource(
+    binding: &MaterialResourceBinding,
+    resources: &SkyStaticResources,
+) -> Result<BindingResource, MaterialError> {
+    let resolved = match binding.name.as_str() {
+        "transmittanceLut" => BindingResource::TextureView(resources.transmittance_view),
+        "skyViewLut" => BindingResource::TextureView(resources.sky_view_view),
+        "transmittanceSampler" | "skyViewSampler" => {
+            BindingResource::Sampler(resources.linear_sampler)
+        }
+        other => {
+            return Err(MaterialError::Gpu {
+                code: "sky.parameter-resource".to_string(),
+                message: format!(
+                    "sky parameter block '{SKY_PARAMS_BLOCK}' declares unknown resource field '{other}'"
+                ),
+            });
+        }
+    };
+    Ok(resolved)
+}
+
+/// Resolve the static resources bound to sky-family parameter slots. Without
+/// atmosphere LUTs the sky-view binding falls back to the shared 1x1 white
+/// placeholder so shaders that never sample it stay valid.
+fn sky_static_resources(
+    textures: &mut GpuTextureCache,
+    atmosphere: Option<SkyAtmosphereBinding>,
+    device: &Device,
+) -> Result<SkyStaticResources, RhiError> {
+    let placeholder_view = textures
+        .texture(PLACEHOLDER_WHITE_ASSET_ID)
+        .map(|texture| texture.view)
+        .ok_or_else(|| RhiError::InvalidArgument("placeholder texture is missing".to_string()))?;
+    let fallback_sampler = textures.sampler(
+        device,
+        SamplerDesc {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Linear,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            address_w: AddressMode::ClampToEdge,
+            ..Default::default()
+        },
+    )?;
+    Ok(SkyStaticResources {
+        transmittance_view: atmosphere
+            .map(|binding| binding.transmittance_view)
+            .unwrap_or(placeholder_view),
+        sky_view_view: atmosphere
+            .map(|binding| binding.sky_view_view)
+            .unwrap_or(placeholder_view),
+        linear_sampler: atmosphere
+            .map(|binding| binding.linear_sampler)
+            .unwrap_or(fallback_sampler),
+    })
+}
+
+const CLOUD_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
 const TONEMAP_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
 const FXAA_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
 const SKY_SLOTS: usize = FORWARD_SCENE_FRAME_VIEW_SLOTS;
@@ -257,11 +376,11 @@ pub struct SkyParameters {
     pub cloud_coverage: f32,
     /// Extinction applied to the covered area.
     pub cloud_density: f32,
-    /// Height of the cloud layer above the camera in world units.
+    /// Height of the cloud layer above the camera along +Z in world units.
     pub cloud_layer_height: f32,
     /// Thickness of the cloud layer in world units.
     pub cloud_layer_thickness: f32,
-    /// Horizontal wind offset applied per time unit in noise space.
+    /// Wind offset per time unit in noise space along world X and Y.
     pub cloud_wind: [f32; 2],
     /// Animation time fed to the wind offset.
     pub cloud_time: f32,
@@ -273,12 +392,21 @@ pub struct SkyParameters {
     pub cloud_color: [f32; 3],
     /// Strength of the forward-scattering lobe toward the sun.
     pub cloud_sun_scatter: f32,
-    /// View-direction fade band above the horizon in radians.
+    /// View-direction +Z fade band above the horizon; clouds fade in as
+    /// direction.z rises from zero to this value.
     pub cloud_horizon_fade: f32,
     /// Opacity of the directional-light cloud shadow in [0, 1].
     pub cloud_shadow_strength: f32,
-    /// World-space size of the region covered by the cloud shadow map.
+    /// World-space size of the XY region covered by the cloud shadow map.
     pub cloud_shadow_region: f32,
+    /// Evaluate the sky from the Hillaire atmosphere LUTs instead of the
+    /// analytic gradient bands. Ignored until LUTs are bound.
+    pub atmosphere_enabled: bool,
+    /// Scale applied to sky-view LUT radiance.
+    pub atmosphere_intensity: f32,
+    /// Height of the atmosphere in metres; must match the LUT generator so the
+    /// shader samples the transmittance LUT at the right altitude.
+    pub atmosphere_height: f32,
 }
 
 impl Default for SkyParameters {
@@ -309,6 +437,159 @@ impl Default for SkyParameters {
             cloud_horizon_fade: 0.12,
             cloud_shadow_strength: 0.7,
             cloud_shadow_region: 320.0,
+            atmosphere_enabled: false,
+            atmosphere_intensity: 10.0,
+            atmosphere_height: 100_000.0,
+        }
+    }
+}
+
+/// Tunable parameters of the volumetric cloud layer.
+///
+/// The defaults describe a mid-altitude cumulus deck above a 900 m base with a
+/// 320 m thick slab, which sits inside the default preview camera frustum.
+/// Distances are world units (metres) and `extinction` is the extinction
+/// coefficient per metre at unit density.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CloudParameters {
+    /// World Z of the cloud layer base.
+    pub base_height: f32,
+    /// Vertical thickness of the cloud layer.
+    pub thickness: f32,
+    /// Base coverage in [0, 1]; the weather map modulates around it.
+    pub coverage: f32,
+    /// Extinction coefficient per metre at full density.
+    pub extinction: f32,
+    /// World-space frequency of the 3D shape noise.
+    pub shape_scale: f32,
+    /// World-space frequency of the 3D detail noise.
+    pub detail_scale: f32,
+    /// World-space frequency of the 2D weather map.
+    pub weather_scale: f32,
+    /// Strength of the detail-noise erosion in [0, 1].
+    pub detail_erosion: f32,
+    /// Wind offset in world units per second along X and Y.
+    pub wind: [f32; 2],
+    /// Cloud albedo tint.
+    pub albedo: [f32; 3],
+    /// Strength of the powder darkening on thin edges in [0, 1].
+    pub powder: f32,
+    /// Multiplier on the ambient sky light reaching the cloud.
+    pub ambient_gain: f32,
+    /// Forward scattering anisotropy in (-1, 1).
+    pub forward_scattering: f32,
+    /// Back scattering anisotropy in (-1, 1).
+    pub back_scattering: f32,
+    /// Blend between the forward and back lobes in [0, 1].
+    pub phase_mix: f32,
+    /// Multiplier on the multi-scattering LUT contribution.
+    pub multi_scatter: f32,
+    /// Primary view-ray march steps (clamped to 8..=128).
+    pub march_steps: u32,
+    /// Sun-direction light march steps (clamped to 1..=16).
+    pub light_steps: u32,
+    /// Maximum ray distance in world units.
+    pub max_distance: f32,
+    /// Temporal history blend weight in [0, 0.99].
+    pub history_weight: f32,
+    /// World-space XY size of the cloud shadow map region.
+    pub shadow_region: f32,
+    /// Cloud shadow darkness in [0, 1].
+    pub shadow_strength: f32,
+    /// Whether the cloud shadow map is evaluated at all.
+    pub shadow_enabled: bool,
+    /// Sun transmittance tint from the atmosphere LUT at cloud altitude.
+    pub sun_transmittance: [f32; 3],
+    /// Sky ambient colour reaching the cloud layer.
+    pub ambient_color: [f32; 3],
+    /// Fraction of the cloud shadow also applied to the environment/IBL term.
+    pub ambient_occlusion: f32,
+}
+
+impl Default for CloudParameters {
+    fn default() -> Self {
+        Self {
+            base_height: 900.0,
+            thickness: 320.0,
+            coverage: 0.45,
+            extinction: 0.05,
+            shape_scale: 0.00055,
+            detail_scale: 0.005,
+            weather_scale: 0.00025,
+            detail_erosion: 0.6,
+            wind: [12.0, 4.0],
+            albedo: [0.9, 0.92, 0.96],
+            powder: 0.45,
+            ambient_gain: 0.7,
+            forward_scattering: 0.8,
+            back_scattering: -0.3,
+            phase_mix: 0.5,
+            multi_scatter: 1.0,
+            march_steps: 64,
+            light_steps: 6,
+            max_distance: 12000.0,
+            history_weight: 0.85,
+            shadow_region: 320.0,
+            shadow_strength: 0.7,
+            shadow_enabled: true,
+            sun_transmittance: [1.0, 1.0, 1.0],
+            ambient_color: [0.16, 0.18, 0.22],
+            ambient_occlusion: 0.35,
+        }
+    }
+}
+
+impl CloudParameters {
+    /// Clamp every tunable to the domain the shader and encoder expect.
+    pub fn normalized(self) -> Self {
+        let defaults = Self::default();
+        let finite = |value: f32, fallback: f32| {
+            if value.is_finite() { value } else { fallback }
+        };
+        let channel = |value: f32, fallback: f32| finite(value, fallback).clamp(0.0, 1.0);
+        let wind_x = finite(self.wind[0], defaults.wind[0]).clamp(-256.0, 256.0);
+        let wind_y = finite(self.wind[1], defaults.wind[1]).clamp(-256.0, 256.0);
+        Self {
+            base_height: finite(self.base_height, defaults.base_height).clamp(1.0, 20000.0),
+            thickness: finite(self.thickness, defaults.thickness).clamp(1.0, 8000.0),
+            coverage: channel(self.coverage, defaults.coverage),
+            extinction: finite(self.extinction, defaults.extinction).clamp(1.0e-5, 1.0),
+            shape_scale: finite(self.shape_scale, defaults.shape_scale).clamp(1.0e-6, 1.0),
+            detail_scale: finite(self.detail_scale, defaults.detail_scale).clamp(1.0e-6, 1.0),
+            weather_scale: finite(self.weather_scale, defaults.weather_scale).clamp(1.0e-7, 1.0),
+            detail_erosion: channel(self.detail_erosion, defaults.detail_erosion),
+            wind: [wind_x, wind_y],
+            albedo: [
+                channel(self.albedo[0], defaults.albedo[0]),
+                channel(self.albedo[1], defaults.albedo[1]),
+                channel(self.albedo[2], defaults.albedo[2]),
+            ],
+            powder: channel(self.powder, defaults.powder),
+            ambient_gain: finite(self.ambient_gain, defaults.ambient_gain).clamp(0.0, 4.0),
+            forward_scattering: finite(self.forward_scattering, defaults.forward_scattering)
+                .clamp(-0.95, 0.95),
+            back_scattering: finite(self.back_scattering, defaults.back_scattering)
+                .clamp(-0.95, 0.95),
+            phase_mix: channel(self.phase_mix, defaults.phase_mix),
+            multi_scatter: finite(self.multi_scatter, defaults.multi_scatter).clamp(0.0, 4.0),
+            march_steps: self.march_steps.clamp(8, 128),
+            light_steps: self.light_steps.clamp(1, 16),
+            max_distance: finite(self.max_distance, defaults.max_distance).clamp(100.0, 100000.0),
+            history_weight: finite(self.history_weight, defaults.history_weight).clamp(0.0, 0.99),
+            shadow_region: finite(self.shadow_region, defaults.shadow_region).clamp(16.0, 4096.0),
+            shadow_strength: channel(self.shadow_strength, defaults.shadow_strength),
+            shadow_enabled: self.shadow_enabled,
+            sun_transmittance: [
+                finite(self.sun_transmittance[0], defaults.sun_transmittance[0]).clamp(0.0, 4.0),
+                finite(self.sun_transmittance[1], defaults.sun_transmittance[1]).clamp(0.0, 4.0),
+                finite(self.sun_transmittance[2], defaults.sun_transmittance[2]).clamp(0.0, 4.0),
+            ],
+            ambient_color: [
+                finite(self.ambient_color[0], defaults.ambient_color[0]).clamp(0.0, 16.0),
+                finite(self.ambient_color[1], defaults.ambient_color[1]).clamp(0.0, 16.0),
+                finite(self.ambient_color[2], defaults.ambient_color[2]).clamp(0.0, 16.0),
+            ],
+            ambient_occlusion: channel(self.ambient_occlusion, defaults.ambient_occlusion),
         }
     }
 }
@@ -546,6 +827,8 @@ pub enum SceneRendererError {
     Shader(#[from] ShaderArtifactError),
     #[error(transparent)]
     Rhi(#[from] RhiError),
+    #[error(transparent)]
+    TextureCache(#[from] crate::texture::TextureCacheError),
     #[error("scene renderer error: {0}")]
     Scene(String),
     #[error("cluster build compute shader error: {0}")]
@@ -564,6 +847,8 @@ pub enum SceneRendererError {
     Sky(String),
     #[error("cloud shadow error: {0}")]
     CloudShadow(String),
+    #[error("volumetric cloud error: {0}")]
+    Cloud(String),
     #[error("ssao error: {0}")]
     Ssao(String),
     #[error("bloom error: {0}")]
@@ -679,6 +964,7 @@ impl FrameViewResources {
     /// `region` is the world-space extent covered by the shadow map; a disabled
     /// state writes zero so the shader keeps the factor at 1.0.
     pub(super) fn set_cloud_shadows(&mut self, enabled: bool, strength: f32, region: f32) {
+        let occlusion = self.cloud[3];
         self.cloud = [
             if enabled { 1.0 } else { 0.0 },
             if strength.is_finite() {
@@ -691,8 +977,17 @@ impl FrameViewResources {
             } else {
                 1.0
             },
-            0.0,
+            occlusion,
         ];
+    }
+
+    /// Strength of the cloud shadow applied to the environment/IBL term.
+    pub(super) fn set_cloud_occlusion(&mut self, occlusion: f32) {
+        self.cloud[3] = if occlusion.is_finite() {
+            occlusion.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     /// Enable the blurred-AO sample for every following frame-view encode.
@@ -1201,6 +1496,26 @@ impl FullscreenStage {
         Ok(())
     }
 
+    /// Rebind the source descriptor to `placeholder` and drop the cached view
+    /// so the sampled target can be destroyed.
+    fn release_source(
+        &mut self,
+        device: &Device,
+        placeholder: TextureViewHandle,
+    ) -> Result<(), RhiError> {
+        if self.view.is_none() {
+            return Ok(());
+        }
+        if let Some(state) = self.shader.as_ref() {
+            state.write_source(device, placeholder)?;
+        }
+        self.texture = None;
+        if let Some(view) = self.view.take() {
+            device.destroy_texture_view(view)?;
+        }
+        Ok(())
+    }
+
     fn ensure_pipeline(
         &mut self,
         cache: &mut RenderPipelineCache,
@@ -1338,6 +1653,28 @@ impl DualSourceStage {
                 && let Some(texture) = resources.get(resource).and_then(|gpu| gpu.as_texture())
             {
                 self.set_source(device, index, texture)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebind each bound source descriptor to `placeholder` and drop the
+    /// cached views so the sampled targets can be destroyed.
+    fn release_sources(
+        &mut self,
+        device: &Device,
+        placeholder: TextureViewHandle,
+    ) -> Result<(), RhiError> {
+        for index in 0..2 {
+            if self.views[index].is_none() {
+                continue;
+            }
+            if let Some(state) = self.shader.as_ref() {
+                state.write_source(device, index, placeholder)?;
+            }
+            self.textures[index] = None;
+            if let Some(view) = self.views[index].take() {
+                device.destroy_texture_view(view)?;
             }
         }
         Ok(())
@@ -1618,6 +1955,157 @@ fn set_fullscreen_source(
     Ok(())
 }
 
+/// Rebind a fullscreen pass source to `placeholder` and drop its cached view
+/// so the sampled texture can be destroyed.
+fn release_fullscreen_source(
+    device: &Device,
+    shader: &Option<FullscreenShaderState>,
+    bound_texture: &mut Option<TextureHandle>,
+    bound_view: &mut Option<TextureViewHandle>,
+    placeholder: TextureViewHandle,
+) -> Result<(), RhiError> {
+    if bound_view.is_none() {
+        *bound_texture = None;
+        return Ok(());
+    }
+    if let Some(state) = shader.as_ref() {
+        state.write_source(device, placeholder)?;
+    }
+    *bound_texture = None;
+    if let Some(view) = bound_view.take() {
+        device.destroy_texture_view(view)?;
+    }
+    Ok(())
+}
+
+/// Static texture and sampler handles shared by the three volumetric cloud
+/// passes. Dynamic graph targets (depth, history, cloud result) are bound
+/// separately through [`CloudPassState::update_dynamic_texture`].
+struct CloudStaticResources {
+    shape_view: TextureViewHandle,
+    detail_view: TextureViewHandle,
+    weather_view: TextureViewHandle,
+    scatter_view: TextureViewHandle,
+    placeholder_view: TextureViewHandle,
+    linear_sampler: SamplerHandle,
+    nearest_sampler: SamplerHandle,
+}
+
+/// One volumetric cloud pass: shader modules, pipeline layout and the rotating
+/// parameter-block slots that hold the reflected `cloudParams` block.
+struct CloudPassState {
+    vertex_module: ShaderModuleHandle,
+    fragment_module: ShaderModuleHandle,
+    pipeline_layout: PipelineLayoutHandle,
+    params_block: ParameterBlockArtifact,
+    slots: Vec<GpuMaterial>,
+    /// Reflected binding numbers of the graph-target texture fields.
+    dynamic_bindings: Vec<(String, u32)>,
+}
+
+impl CloudPassState {
+    fn write_parameters(
+        &self,
+        device: &Device,
+        slot: usize,
+        data: Vec<u8>,
+    ) -> Result<(), RhiError> {
+        let material = self.slots.get(slot).ok_or_else(|| {
+            RhiError::InvalidArgument(format!("cloud parameter slot {slot} is out of range"))
+        })?;
+        material
+            .write_parameters(
+                device,
+                &PackedMaterialParameters {
+                    data,
+                    resources: Vec::new(),
+                },
+            )
+            .map_err(|error| match error {
+                MaterialGpuError::Rhi(error) => error,
+                other => RhiError::InvalidArgument(other.to_string()),
+            })
+    }
+
+    fn bind(&self, encoder: &RenderPassEncoder<'_>, slot: usize) -> Result<(), RhiError> {
+        let material = self.slots.get(slot).ok_or_else(|| {
+            RhiError::InvalidArgument(format!("cloud parameter slot {slot} is out of range"))
+        })?;
+        material.bind(encoder)
+    }
+
+    fn update_dynamic_texture(
+        &self,
+        device: &Device,
+        name: &str,
+        view: TextureViewHandle,
+    ) -> Result<(), RhiError> {
+        let Some((_, binding)) = self
+            .dynamic_bindings
+            .iter()
+            .find(|(field, _)| field == name)
+        else {
+            return Ok(());
+        };
+        let writes = [BindingSetWrite::new(
+            self.params_block.group,
+            *binding,
+            0,
+            BindingResource::TextureView(view),
+        )];
+        for slot in &self.slots {
+            device.update_binding_set(slot.binding_set(), &writes)?;
+        }
+        Ok(())
+    }
+
+    fn destroy(self, device: &Device) -> Result<(), RhiError> {
+        let mut first_error = None;
+        for slot in self.slots {
+            record_error(&mut first_error, slot.destroy(device));
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Resolve one reflected cloud parameter resource to its static binding.
+///
+/// Graph-target textures start bound to the neutral placeholder view and are
+/// updated every frame from the active graph resources; samplers stay constant.
+fn resolve_cloud_resource(
+    binding: &MaterialResourceBinding,
+    resources: &CloudStaticResources,
+) -> Result<BindingResource, MaterialError> {
+    let resolved = match binding.name.as_str() {
+        "shapeNoise" => BindingResource::TextureView(resources.shape_view),
+        "detailNoise" => BindingResource::TextureView(resources.detail_view),
+        "weatherMap" => BindingResource::TextureView(resources.weather_view),
+        "scatterLut" => BindingResource::TextureView(resources.scatter_view),
+        "sceneDepth" | "cloudHistory" | "cloudSource" => {
+            BindingResource::TextureView(resources.placeholder_view)
+        }
+        "shapeNoiseSampler"
+        | "detailNoiseSampler"
+        | "weatherSampler"
+        | "scatterSampler"
+        | "cloudHistorySampler"
+        | "cloudSourceSampler" => BindingResource::Sampler(resources.linear_sampler),
+        "sceneDepthSampler" => BindingResource::Sampler(resources.nearest_sampler),
+        other => {
+            return Err(MaterialError::Gpu {
+                code: "cloud.parameter-resource".to_string(),
+                message: format!(
+                    "volumetric cloud parameter block '{CLOUD_PARAMS_BLOCK}' declares unknown resource field '{other}'"
+                ),
+            });
+        }
+    };
+    Ok(resolved)
+}
+
 /// Fullscreen procedural-sky shader state: a frame-view block plus a sky
 /// parameter block, each rotated across recorded frames like the scene pass.
 struct SkyShaderState {
@@ -1665,6 +2153,35 @@ impl SkyShaderState {
     fn bind(&self, encoder: &RenderPassEncoder<'_>, slot: usize) -> Result<(), RhiError> {
         self.frame_view.bind_slot(encoder, slot)?;
         self.params_slots[slot].bind(encoder)
+    }
+
+    /// Rebind one optional resource field on every parameter slot. Cooked
+    /// shaders that predate the field simply skip the update.
+    fn update_resource(
+        &self,
+        device: &Device,
+        name: &str,
+        resource: BindingResource,
+    ) -> Result<(), RhiError> {
+        let Some(binding) = self
+            .params_block
+            .fields
+            .iter()
+            .find(|field| field.name == name)
+            .and_then(|field| field.binding)
+        else {
+            return Ok(());
+        };
+        let writes = [BindingSetWrite::new(
+            self.params_block.group,
+            binding,
+            0,
+            resource,
+        )];
+        for slot in &self.params_slots {
+            device.update_binding_set(slot.binding_set(), &writes)?;
+        }
+        Ok(())
     }
 
     fn destroy(self, device: &Device) -> Result<(), RhiError> {
@@ -1745,10 +2262,35 @@ pub struct ForwardSceneRenderer {
     sky_shader: Option<SkyShaderState>,
     sky_pass: Option<PassId>,
     sky_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    atmosphere: Option<SkyAtmosphereBinding>,
     cloud_shadow_shader: Option<SkyShaderState>,
     cloud_shadow_pass: Option<PassId>,
     cloud_shadow_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
     cloud_shadow_texture: Option<TextureHandle>,
+    cloud_parameters: CloudParameters,
+    cloud_march_shader: Option<CloudPassState>,
+    cloud_composite_shader: Option<CloudPassState>,
+    cloud_shadow_volumetric_shader: Option<CloudPassState>,
+    cloud_march_pass: Option<PassId>,
+    cloud_composite_pass: Option<PassId>,
+    cloud_march_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    cloud_composite_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    cloud_shadow_volumetric_pipeline: Option<(RenderPassHandle, GraphicsPipelineHandle)>,
+    cloud_depth_resource: Option<ResourceId>,
+    cloud_history_resource: Option<ResourceId>,
+    cloud_output_resource: Option<ResourceId>,
+    cloud_depth_texture: Option<TextureHandle>,
+    cloud_history_texture: Option<TextureHandle>,
+    cloud_output_texture: Option<TextureHandle>,
+    cloud_depth_view: Option<TextureViewHandle>,
+    cloud_history_view: Option<TextureViewHandle>,
+    cloud_output_view: Option<TextureViewHandle>,
+    /// Placeholder view the cloud pass descriptor sets start bound to; reused
+    /// when graph-target views are released before a resize.
+    cloud_placeholder_view: Option<TextureViewHandle>,
+    cloud_history_reset_requested: bool,
+    last_cloud_extent: Option<ViewportExtent>,
+    last_cloud_frame: Option<u64>,
     ssao_shader: Option<FullscreenShaderState>,
     ssao_pass: Option<PassId>,
     ssao_blur_shader: Option<DualSourceShaderState>,
@@ -1851,6 +2393,7 @@ impl ForwardSceneRenderer {
                 }
             };
         }
+        cleanup_on_error!(textures.ensure_material_placeholders(device, queue));
         let block = cleanup_on_error!(validate_material_contract(
             material.definition(),
             &shaders.layout
@@ -1974,10 +2517,33 @@ impl ForwardSceneRenderer {
             sky_shader: None,
             sky_pass: None,
             sky_pipeline: None,
+            atmosphere: None,
             cloud_shadow_shader: None,
             cloud_shadow_pass: None,
             cloud_shadow_pipeline: None,
             cloud_shadow_texture: None,
+            cloud_parameters: CloudParameters::default(),
+            cloud_march_shader: None,
+            cloud_composite_shader: None,
+            cloud_shadow_volumetric_shader: None,
+            cloud_march_pass: None,
+            cloud_composite_pass: None,
+            cloud_march_pipeline: None,
+            cloud_composite_pipeline: None,
+            cloud_shadow_volumetric_pipeline: None,
+            cloud_depth_resource: None,
+            cloud_history_resource: None,
+            cloud_output_resource: None,
+            cloud_depth_texture: None,
+            cloud_history_texture: None,
+            cloud_output_texture: None,
+            cloud_depth_view: None,
+            cloud_history_view: None,
+            cloud_output_view: None,
+            cloud_placeholder_view: None,
+            cloud_history_reset_requested: false,
+            last_cloud_extent: None,
+            last_cloud_frame: None,
             ssao_shader: None,
             ssao_pass: None,
             ssao_blur_shader: None,
@@ -3233,9 +3799,10 @@ impl ForwardSceneRenderer {
             &frame_view_block,
             frame_view_layout,
         )?;
-        let empty = PackedMaterialParameters {
+        let resources = sky_static_resources(&mut self.textures, self.atmosphere, device)?;
+        let packed = PackedMaterialParameters {
             data: vec![0u8; params_block.size_bytes as usize],
-            resources: Vec::new(),
+            resources: sky_parameter_resources(&params_block),
         };
         let mut params_slots = Vec::with_capacity(SKY_SLOTS);
         for _ in 0..SKY_SLOTS {
@@ -3244,16 +3811,8 @@ impl ForwardSceneRenderer {
                 binding_layout,
                 &merged,
                 &params_block,
-                &empty,
-                |binding| {
-                    Err(MaterialError::Gpu {
-                        code: "sky.parameter-resource".to_string(),
-                        message: format!(
-                            "sky parameter block '{SKY_PARAMS_BLOCK}' must not declare resource field '{}'",
-                            binding.name
-                        ),
-                    })
-                },
+                &packed,
+                |binding| resolve_sky_resource(binding, &resources),
             ) {
                 Ok(slot) => params_slots.push(slot),
                 Err(cause) => {
@@ -3303,6 +3862,152 @@ impl ForwardSceneRenderer {
     /// Current procedural-sky tunables.
     pub fn sky_parameters(&self) -> SkyParameters {
         self.sky_parameters
+    }
+
+    /// Upload the atmosphere LUTs and rebind every sky-family shader that
+    /// declares the `skyViewLut`/`skyViewSampler` fields.
+    ///
+    /// Call before the first recorded frame: replacing the textures rewrites
+    /// the parameter descriptor sets, which the RHI rejects while recorded work
+    /// still references them. Cooked shaders that predate the fields simply
+    /// keep their analytic sky path.
+    pub fn set_atmosphere_luts(
+        &mut self,
+        device: &Device,
+        queue: QueueHandle,
+        transmittance: &RawTexture,
+        sky_view: &RawTexture,
+    ) -> Result<(), SceneRendererError> {
+        self.textures.upload(
+            device,
+            queue,
+            ATMOSPHERE_TRANSMITTANCE_ASSET_ID,
+            transmittance,
+        )?;
+        self.textures
+            .upload(device, queue, ATMOSPHERE_SKY_VIEW_ASSET_ID, sky_view)?;
+        let linear_sampler = self.textures.sampler(
+            device,
+            SamplerDesc {
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                mipmap_filter: FilterMode::Linear,
+                address_u: AddressMode::ClampToEdge,
+                address_v: AddressMode::ClampToEdge,
+                address_w: AddressMode::ClampToEdge,
+                ..Default::default()
+            },
+        )?;
+        let sky_view_view = self
+            .textures
+            .texture(ATMOSPHERE_SKY_VIEW_ASSET_ID)
+            .ok_or_else(|| {
+                SceneRendererError::Sky("atmosphere sky-view texture is missing".to_string())
+            })?
+            .view;
+        let transmittance_view = self
+            .textures
+            .texture(ATMOSPHERE_TRANSMITTANCE_ASSET_ID)
+            .ok_or_else(|| {
+                SceneRendererError::Sky("atmosphere transmittance texture is missing".to_string())
+            })?
+            .view;
+        self.atmosphere = Some(SkyAtmosphereBinding {
+            transmittance_view,
+            sky_view_view,
+            linear_sampler,
+        });
+        for state in [self.sky_shader.as_ref(), self.cloud_shadow_shader.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            state.update_resource(
+                device,
+                "transmittanceLut",
+                BindingResource::TextureView(transmittance_view),
+            )?;
+            state.update_resource(
+                device,
+                "skyViewLut",
+                BindingResource::TextureView(sky_view_view),
+            )?;
+            state.update_resource(
+                device,
+                "transmittanceSampler",
+                BindingResource::Sampler(linear_sampler),
+            )?;
+            state.update_resource(
+                device,
+                "skyViewSampler",
+                BindingResource::Sampler(linear_sampler),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Replace the baked sky-view LUT and rebind it in the sky-family shaders.
+    ///
+    /// The static transmittance LUT is left untouched. The previous sky-view
+    /// texture is released and the parameter descriptor sets are rewritten, so
+    /// the caller must drain recorded and in-flight frames that reference them
+    /// (for example through `RenderFrameLoop::finish_pending_frames`) before
+    /// calling. Requires [`Self::set_atmosphere_luts`] to have run first.
+    pub fn update_atmosphere_sky_view(
+        &mut self,
+        device: &Device,
+        queue: QueueHandle,
+        sky_view: &RawTexture,
+    ) -> Result<(), SceneRendererError> {
+        if self.atmosphere.is_none() {
+            return Err(SceneRendererError::Sky(
+                "atmosphere LUTs are not initialized".to_string(),
+            ));
+        }
+        let previous =
+            self.textures
+                .upload_deferred(device, queue, ATMOSPHERE_SKY_VIEW_ASSET_ID, sky_view)?;
+        let sky_view_view = self
+            .textures
+            .texture(ATMOSPHERE_SKY_VIEW_ASSET_ID)
+            .ok_or_else(|| {
+                SceneRendererError::Sky("atmosphere sky-view texture is missing".to_string())
+            })?
+            .view;
+        if let Some(binding) = self.atmosphere.as_mut() {
+            binding.sky_view_view = sky_view_view;
+        }
+        let update_result = (|| -> Result<(), RhiError> {
+            for state in [self.sky_shader.as_ref(), self.cloud_shadow_shader.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                state.update_resource(
+                    device,
+                    "skyViewLut",
+                    BindingResource::TextureView(sky_view_view),
+                )?;
+            }
+            Ok(())
+        })();
+        match update_result {
+            Ok(()) => {
+                if let Some(previous) = previous {
+                    GpuTextureCache::destroy_texture(device, previous)?;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(previous) = previous {
+                    let _ = GpuTextureCache::destroy_texture(device, previous);
+                }
+                Err(error.into())
+            }
+        }
+    }
+
+    /// GPU views of the uploaded atmosphere LUTs, if any.
+    pub fn atmosphere_binding(&self) -> Option<SkyAtmosphereBinding> {
+        self.atmosphere
     }
 
     /// Configure the fullscreen cloud shadow map shader.
@@ -3379,9 +4084,10 @@ impl ForwardSceneRenderer {
             &frame_view_block,
             frame_view_layout,
         )?;
-        let empty = PackedMaterialParameters {
+        let resources = sky_static_resources(&mut self.textures, self.atmosphere, device)?;
+        let packed = PackedMaterialParameters {
             data: vec![0u8; params_block.size_bytes as usize],
-            resources: Vec::new(),
+            resources: sky_parameter_resources(&params_block),
         };
         let mut params_slots = Vec::with_capacity(SKY_SLOTS);
         for _ in 0..SKY_SLOTS {
@@ -3390,16 +4096,8 @@ impl ForwardSceneRenderer {
                 binding_layout,
                 &merged,
                 &params_block,
-                &empty,
-                |binding| {
-                    Err(MaterialError::Gpu {
-                        code: "cloud-shadow.parameter-resource".to_string(),
-                        message: format!(
-                            "cloud shadow parameter block '{SKY_PARAMS_BLOCK}' must not declare resource field '{}'",
-                            binding.name
-                        ),
-                    })
-                },
+                &packed,
+                |binding| resolve_sky_resource(binding, &resources),
             ) {
                 Ok(slot) => params_slots.push(slot),
                 Err(cause) => {
@@ -3475,6 +4173,398 @@ impl ForwardSceneRenderer {
     /// Texture handle of the renderer-owned cloud shadow map.
     pub fn cloud_shadow_texture(&self) -> Option<TextureHandle> {
         self.cloud_shadow_texture
+    }
+
+    /// Override the volumetric cloud tunables.
+    pub fn set_cloud_parameters(&mut self, parameters: CloudParameters) {
+        self.cloud_parameters = parameters.normalized();
+        if self.cloud_shadow_volumetric_shader.is_some() {
+            self.frame_view.set_cloud_shadows(
+                true,
+                self.cloud_parameters.shadow_strength,
+                self.cloud_parameters.shadow_region,
+            );
+            self.frame_view
+                .set_cloud_occlusion(self.cloud_parameters.ambient_occlusion);
+        }
+    }
+
+    /// Current volumetric cloud tunables.
+    pub fn cloud_parameters(&self) -> CloudParameters {
+        self.cloud_parameters
+    }
+
+    /// Request a temporal history reset on the next cloud march frame.
+    pub fn request_cloud_history_reset(&mut self) {
+        self.cloud_history_reset_requested = true;
+        self.last_cloud_frame = None;
+        self.last_cloud_extent = None;
+    }
+
+    fn create_cloud_pass_state(
+        &mut self,
+        device: &Device,
+        vertex: CookedShader,
+        fragment: CookedShader,
+        static_resources: &CloudStaticResources,
+    ) -> Result<CloudPassState, SceneRendererError> {
+        let error = SceneRendererError::Cloud;
+        if vertex.stage != ShaderStageKind::Vertex || fragment.stage != ShaderStageKind::Fragment {
+            return Err(error(
+                "volumetric cloud shader pair must contain vertex and fragment stages".to_string(),
+            ));
+        }
+        let merged = ShaderLayoutArtifact::merge(&[&vertex.layout, &fragment.layout])?;
+        let params_block = merged
+            .parameter_blocks
+            .iter()
+            .find(|block| block.name == CLOUD_PARAMS_BLOCK)
+            .cloned()
+            .ok_or_else(|| {
+                error(format!(
+                    "volumetric cloud shader is missing the '{CLOUD_PARAMS_BLOCK}' parameter block"
+                ))
+            })?;
+        if merged
+            .parameter_block_uniform_binding(&params_block)
+            .is_none()
+        {
+            return Err(error(format!(
+                "volumetric cloud parameter block '{CLOUD_PARAMS_BLOCK}' has no reflected uniform binding"
+            )));
+        }
+        validate_cloud_parameter_block(&params_block)?;
+        let binding_layout = self
+            .pipeline_cache
+            .binding_layout(device, merged.to_rhi_binding_layout())?;
+        let pipeline_layout = self
+            .pipeline_cache
+            .pipeline_layout(device, merged.to_rhi_pipeline_layout(binding_layout))?;
+        let vertex_module = self
+            .pipeline_cache
+            .shader_module(device, vertex.to_rhi_shader_module_desc()?)?;
+        let fragment_module = self
+            .pipeline_cache
+            .shader_module(device, fragment.to_rhi_shader_module_desc()?)?;
+        let mut resources = Vec::new();
+        let mut dynamic_bindings = Vec::new();
+        for field in &params_block.fields {
+            let (Some(kind), Some(binding)) = (field.kind, field.binding) else {
+                continue;
+            };
+            match kind {
+                BindingKindArtifact::SampledTexture => {
+                    if matches!(
+                        field.name.as_str(),
+                        "sceneDepth" | "cloudHistory" | "cloudSource"
+                    ) {
+                        dynamic_bindings.push((field.name.clone(), binding));
+                    }
+                    resources.push(MaterialResourceBinding {
+                        name: field.name.clone(),
+                        binding,
+                        kind,
+                        resource: MaterialResourceValue::Resource(field.name.clone()),
+                    });
+                }
+                BindingKindArtifact::Sampler => {
+                    resources.push(MaterialResourceBinding {
+                        name: field.name.clone(),
+                        binding,
+                        kind,
+                        resource: MaterialResourceValue::Sampler(MaterialSampler::default()),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let packed = PackedMaterialParameters {
+            data: vec![0u8; params_block.size_bytes as usize],
+            resources,
+        };
+        let mut slots = Vec::with_capacity(CLOUD_SLOTS);
+        for _ in 0..CLOUD_SLOTS {
+            match GpuMaterial::create(
+                device,
+                binding_layout,
+                &merged,
+                &params_block,
+                &packed,
+                |binding| resolve_cloud_resource(binding, static_resources),
+            ) {
+                Ok(slot) => slots.push(slot),
+                Err(cause) => {
+                    for slot in slots {
+                        let _ = slot.destroy(device);
+                    }
+                    return Err(SceneRendererError::MaterialGpu(cause));
+                }
+            }
+        }
+        Ok(CloudPassState {
+            vertex_module,
+            fragment_module,
+            pipeline_layout,
+            params_block,
+            slots,
+            dynamic_bindings,
+        })
+    }
+
+    /// Configure the volumetric cloud passes from the shared fullscreen vertex
+    /// shader plus the march, composite and shadow fragment shaders.
+    ///
+    /// The renderer uploads the deterministic noise atlases and scattering LUT
+    /// into its texture cache, creates the sampler pair and the 128x128 cloud
+    /// shadow target, and replaces any previously configured cloud states.
+    pub fn set_volumetric_cloud_shaders(
+        &mut self,
+        device: &Device,
+        queue: QueueHandle,
+        vertex: CookedShader,
+        march: CookedShader,
+        composite: CookedShader,
+        shadow: CookedShader,
+    ) -> Result<(), SceneRendererError> {
+        let error = SceneRendererError::Cloud;
+        if self.scene_bindings.cloud.is_none() {
+            return Err(error(format!(
+                "forward shader does not declare the '{}'/'{}' cloud shadow bindings",
+                self.binding_names.cloud_shadow_map, self.binding_names.cloud_shadow_sampler
+            )));
+        }
+        self.textures.upload(
+            device,
+            queue,
+            CLOUD_SHAPE_NOISE_ASSET_ID,
+            shape_noise_texture(),
+        )?;
+        self.textures.upload(
+            device,
+            queue,
+            CLOUD_DETAIL_NOISE_ASSET_ID,
+            detail_noise_texture(),
+        )?;
+        self.textures
+            .upload(device, queue, CLOUD_WEATHER_ASSET_ID, weather_texture())?;
+        self.textures.upload(
+            device,
+            queue,
+            CLOUD_SCATTER_LUT_ASSET_ID,
+            scatter_lut_texture(),
+        )?;
+        let linear_sampler = self.textures.sampler(
+            device,
+            SamplerDesc {
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                mipmap_filter: FilterMode::Linear,
+                address_u: AddressMode::ClampToEdge,
+                address_v: AddressMode::ClampToEdge,
+                address_w: AddressMode::ClampToEdge,
+                ..Default::default()
+            },
+        )?;
+        let nearest_sampler = self.textures.sampler(
+            device,
+            SamplerDesc {
+                mag_filter: FilterMode::Nearest,
+                min_filter: FilterMode::Nearest,
+                mipmap_filter: FilterMode::Nearest,
+                address_u: AddressMode::ClampToEdge,
+                address_v: AddressMode::ClampToEdge,
+                address_w: AddressMode::ClampToEdge,
+                ..Default::default()
+            },
+        )?;
+        let shape_view = self
+            .textures
+            .texture(CLOUD_SHAPE_NOISE_ASSET_ID)
+            .ok_or_else(|| error("shape noise texture is missing after upload".to_string()))?
+            .view;
+        let detail_view = self
+            .textures
+            .texture(CLOUD_DETAIL_NOISE_ASSET_ID)
+            .ok_or_else(|| error("detail noise texture is missing after upload".to_string()))?
+            .view;
+        let weather_view = self
+            .textures
+            .texture(CLOUD_WEATHER_ASSET_ID)
+            .ok_or_else(|| error("weather texture is missing after upload".to_string()))?
+            .view;
+        let scatter_view = self
+            .textures
+            .texture(CLOUD_SCATTER_LUT_ASSET_ID)
+            .ok_or_else(|| error("scattering LUT is missing after upload".to_string()))?
+            .view;
+        let placeholder_view = self
+            .textures
+            .texture(PLACEHOLDER_WHITE_ASSET_ID)
+            .ok_or_else(|| error("placeholder texture is missing".to_string()))?
+            .view;
+        let static_resources = CloudStaticResources {
+            shape_view,
+            detail_view,
+            weather_view,
+            scatter_view,
+            placeholder_view,
+            linear_sampler,
+            nearest_sampler,
+        };
+        let march_state =
+            self.create_cloud_pass_state(device, vertex.clone(), march, &static_resources)?;
+        let composite_state = match self.create_cloud_pass_state(
+            device,
+            vertex.clone(),
+            composite,
+            &static_resources,
+        ) {
+            Ok(state) => state,
+            Err(cause) => {
+                let _ = march_state.destroy(device);
+                return Err(cause);
+            }
+        };
+        let shadow_state =
+            match self.create_cloud_pass_state(device, vertex, shadow, &static_resources) {
+                Ok(state) => state,
+                Err(cause) => {
+                    let _ = march_state.destroy(device);
+                    let _ = composite_state.destroy(device);
+                    return Err(cause);
+                }
+            };
+        let texture = match device.create_texture(TextureDesc {
+            dimension: TextureDimension::D2,
+            width: super::FORWARD_CLOUD_SHADOW_SIZE,
+            height: super::FORWARD_CLOUD_SHADOW_SIZE,
+            depth_or_layers: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsage::COLOR_ATTACHMENT | TextureUsage::SAMPLED,
+            memory: MemoryKind::DeviceLocal,
+            initial_state: TextureState::new(
+                PipelineStage::NONE,
+                AccessFlags::NONE,
+                TextureLayout::Undefined,
+            ),
+        }) {
+            Ok(texture) => texture,
+            Err(cause) => {
+                let _ = march_state.destroy(device);
+                let _ = composite_state.destroy(device);
+                let _ = shadow_state.destroy(device);
+                return Err(cause.into());
+            }
+        };
+        if let Err(cause) = self.pass_buffers.set_cloud_shadow_texture(device, texture) {
+            let _ = device.destroy_texture(texture);
+            let _ = march_state.destroy(device);
+            let _ = composite_state.destroy(device);
+            let _ = shadow_state.destroy(device);
+            return Err(cause.into());
+        }
+        self.cloud_placeholder_view = Some(placeholder_view);
+        if let Some(previous) = self.cloud_march_shader.replace(march_state) {
+            previous.destroy(device)?;
+        }
+        if let Some(previous) = self.cloud_composite_shader.replace(composite_state) {
+            previous.destroy(device)?;
+        }
+        if let Some(previous) = self.cloud_shadow_volumetric_shader.replace(shadow_state) {
+            previous.destroy(device)?;
+        }
+        if let Some(previous) = self.cloud_shadow_shader.take() {
+            previous.destroy(device)?;
+        }
+        if let Some(previous) = self.cloud_shadow_texture.replace(texture) {
+            device.destroy_texture(previous)?;
+        }
+        self.frame_view.set_cloud_shadows(
+            true,
+            self.cloud_parameters.shadow_strength,
+            self.cloud_parameters.shadow_region,
+        );
+        self.frame_view
+            .set_cloud_occlusion(self.cloud_parameters.ambient_occlusion);
+        self.cloud_march_pipeline = None;
+        self.cloud_composite_pipeline = None;
+        self.cloud_shadow_volumetric_pipeline = None;
+        self.cloud_shadow_pipeline = None;
+        self.request_cloud_history_reset();
+        Ok(())
+    }
+
+    /// Register the graph resources used by the volumetric cloud passes.
+    pub fn set_volumetric_cloud_resources(
+        &mut self,
+        march_pass: Option<PassId>,
+        composite_pass: Option<PassId>,
+        depth: Option<ResourceId>,
+        history: Option<ResourceId>,
+        output: Option<ResourceId>,
+    ) {
+        if self.cloud_march_pass != march_pass
+            || self.cloud_composite_pass != composite_pass
+            || self.cloud_depth_resource != depth
+            || self.cloud_history_resource != history
+            || self.cloud_output_resource != output
+        {
+            self.request_cloud_history_reset();
+        }
+        self.cloud_march_pass = march_pass;
+        self.cloud_composite_pass = composite_pass;
+        self.cloud_depth_resource = depth;
+        self.cloud_history_resource = history;
+        self.cloud_output_resource = output;
+        self.cloud_depth_texture = None;
+        self.cloud_history_texture = None;
+        self.cloud_output_texture = None;
+    }
+
+    /// Release the sampled views bound into the cloud descriptor sets before
+    /// external targets are rebuilt. The next recorded cloud pass recreates
+    /// them lazily.
+    ///
+    /// The descriptor sets are rebound to the placeholder view first: the RHI
+    /// rejects destroying a texture view that a binding set still references.
+    pub fn release_cloud_sources(&mut self, device: &Device) -> Result<(), RhiError> {
+        if let Some(placeholder) = self.cloud_placeholder_view {
+            if self.cloud_depth_view.is_some() {
+                if let Some(state) = self.cloud_march_shader.as_ref() {
+                    state.update_dynamic_texture(device, "sceneDepth", placeholder)?;
+                }
+                if let Some(state) = self.cloud_composite_shader.as_ref() {
+                    state.update_dynamic_texture(device, "sceneDepth", placeholder)?;
+                }
+            }
+            if self.cloud_history_view.is_some()
+                && let Some(state) = self.cloud_march_shader.as_ref()
+            {
+                state.update_dynamic_texture(device, "cloudHistory", placeholder)?;
+            }
+            if self.cloud_output_view.is_some()
+                && let Some(state) = self.cloud_composite_shader.as_ref()
+            {
+                state.update_dynamic_texture(device, "cloudSource", placeholder)?;
+            }
+        }
+        for view in [
+            self.cloud_depth_view.take(),
+            self.cloud_history_view.take(),
+            self.cloud_output_view.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            device.destroy_texture_view(view)?;
+        }
+        self.cloud_depth_texture = None;
+        self.cloud_history_texture = None;
+        self.cloud_output_texture = None;
+        self.request_cloud_history_reset();
+        Ok(())
     }
 
     /// Configure the SSAO generation shader.
@@ -4059,6 +5149,9 @@ impl ForwardSceneRenderer {
         self.fxaa_pipeline = None;
         self.sky_pipeline = None;
         self.cloud_shadow_pipeline = None;
+        self.cloud_march_pipeline = None;
+        self.cloud_composite_pipeline = None;
+        self.cloud_shadow_volumetric_pipeline = None;
         self.ssao_pipeline = None;
         self.ssao_blur_pipeline = None;
         self.point_shadow_pipeline = None;
@@ -5219,7 +6312,10 @@ impl ForwardSceneRenderer {
             height: area.height,
         };
         let grid = ClusterGrid::for_viewport(viewport);
-        let params = self.sky_parameters;
+        let mut params = self.sky_parameters;
+        if self.atmosphere.is_none() {
+            params.atmosphere_enabled = false;
+        }
         let state = self.sky_shader.as_mut().ok_or_else(|| {
             RhiError::InvalidArgument("sky pass is configured without a sky shader".to_string())
         })?;
@@ -5272,6 +6368,362 @@ impl ForwardSceneRenderer {
         Ok(pipeline)
     }
 
+    fn ensure_cloud_march_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.cloud_march_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        if self.cloud_march_pipeline.is_some() {
+            self.invalidate_graphics_pipelines(device)?;
+        }
+        let state = self.cloud_march_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "cloud march pass is configured without a cloud shader".to_string(),
+            )
+        })?;
+        let render_pass_desc = device.render_pass_desc(render_pass)?;
+        let mut desc =
+            GraphicsPipelineDesc::new(state.pipeline_layout, state.vertex_module, render_pass);
+        desc.fragment_shader = Some(state.fragment_module);
+        desc.color_targets = render_pass_desc
+            .color_attachments
+            .iter()
+            .map(|attachment| ColorTargetState::new(attachment.format))
+            .collect();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.cloud_march_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    fn ensure_cloud_composite_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.cloud_composite_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        if self.cloud_composite_pipeline.is_some() {
+            self.invalidate_graphics_pipelines(device)?;
+        }
+        let state = self.cloud_composite_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "cloud composite pass is configured without a cloud shader".to_string(),
+            )
+        })?;
+        let render_pass_desc = device.render_pass_desc(render_pass)?;
+        let mut desc =
+            GraphicsPipelineDesc::new(state.pipeline_layout, state.vertex_module, render_pass);
+        desc.fragment_shader = Some(state.fragment_module);
+        // out = cloudColor * One + sceneColor * transmittance (SrcAlpha).
+        let blend = Some(BlendState {
+            color: BlendComponent {
+                src_factor: BlendFactor::One,
+                dst_factor: BlendFactor::SrcAlpha,
+                operation: resonate_rhi::BlendOperation::Add,
+            },
+            alpha: BlendComponent::REPLACE,
+        });
+        desc.color_targets = render_pass_desc
+            .color_attachments
+            .iter()
+            .map(|attachment| ColorTargetState {
+                format: attachment.format,
+                blend,
+                write_mask: ColorWriteMask::ALL,
+            })
+            .collect();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.cloud_composite_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    fn ensure_cloud_shadow_volumetric_pipeline(
+        &mut self,
+        device: &Device,
+        render_pass: RenderPassHandle,
+    ) -> Result<GraphicsPipelineHandle, RhiError> {
+        if let Some((bound_render_pass, pipeline)) = self.cloud_shadow_volumetric_pipeline
+            && bound_render_pass == render_pass
+        {
+            return Ok(pipeline);
+        }
+        if self.cloud_shadow_volumetric_pipeline.is_some() {
+            self.invalidate_graphics_pipelines(device)?;
+        }
+        let state = self
+            .cloud_shadow_volumetric_shader
+            .as_ref()
+            .ok_or_else(|| {
+                RhiError::InvalidArgument(
+                    "cloud shadow pass is configured without a volumetric cloud shader".to_string(),
+                )
+            })?;
+        let render_pass_desc = device.render_pass_desc(render_pass)?;
+        let mut desc =
+            GraphicsPipelineDesc::new(state.pipeline_layout, state.vertex_module, render_pass);
+        desc.fragment_shader = Some(state.fragment_module);
+        desc.color_targets = render_pass_desc
+            .color_attachments
+            .iter()
+            .map(|attachment| ColorTargetState::new(attachment.format))
+            .collect();
+        desc.rasterization.cull_mode = CullMode::None;
+        desc.dynamic_states = vec![DynamicState::Viewport, DynamicState::Scissor];
+        let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
+        self.cloud_shadow_volumetric_pipeline = Some((render_pass, pipeline));
+        Ok(pipeline)
+    }
+
+    /// Refresh the cloud graph-target views and rebind them into the cloud
+    /// descriptor sets only when a graph texture handle changes.
+    fn refresh_cloud_sources(
+        &mut self,
+        device: &Device,
+        resources: &crate::execution::RenderResources,
+    ) -> Result<(), RhiError> {
+        if let Some(resource) = self.cloud_depth_resource
+            && let Some(texture) = resources.get(resource).and_then(|gpu| gpu.as_texture())
+            && self.cloud_depth_texture != Some(texture)
+        {
+            let view = create_sampled_source_view(device, texture)?;
+            for state in [
+                self.cloud_march_shader.as_ref(),
+                self.cloud_composite_shader.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Err(error) = state.update_dynamic_texture(device, "sceneDepth", view) {
+                    let _ = device.destroy_texture_view(view);
+                    return Err(error);
+                }
+            }
+            self.cloud_depth_texture = Some(texture);
+            if let Some(previous) = self.cloud_depth_view.replace(view) {
+                device.destroy_texture_view(previous)?;
+            }
+        }
+        if let Some(resource) = self.cloud_history_resource
+            && let Some(texture) = resources.get(resource).and_then(|gpu| gpu.as_texture())
+            && self.cloud_history_texture != Some(texture)
+        {
+            let view = create_sampled_source_view(device, texture)?;
+            if let Some(state) = self.cloud_march_shader.as_ref()
+                && let Err(error) = state.update_dynamic_texture(device, "cloudHistory", view)
+            {
+                let _ = device.destroy_texture_view(view);
+                return Err(error);
+            }
+            self.cloud_history_texture = Some(texture);
+            if let Some(previous) = self.cloud_history_view.replace(view) {
+                device.destroy_texture_view(previous)?;
+            }
+        }
+        if let Some(resource) = self.cloud_output_resource
+            && let Some(texture) = resources.get(resource).and_then(|gpu| gpu.as_texture())
+            && self.cloud_output_texture != Some(texture)
+        {
+            let view = create_sampled_source_view(device, texture)?;
+            if let Some(state) = self.cloud_composite_shader.as_ref()
+                && let Err(error) = state.update_dynamic_texture(device, "cloudSource", view)
+            {
+                let _ = device.destroy_texture_view(view);
+                return Err(error);
+            }
+            self.cloud_output_texture = Some(texture);
+            if let Some(previous) = self.cloud_output_view.replace(view) {
+                device.destroy_texture_view(previous)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn cloud_history_reset(&self, packet: &RenderFramePacket, viewport: ViewportExtent) -> bool {
+        self.cloud_history_reset_requested
+            || packet.reset_history
+            || self.last_cloud_extent != Some(viewport)
+            || self.last_cloud_frame.is_none()
+            || packet.frame_number
+                != self
+                    .last_cloud_frame
+                    .map(|last| last.wrapping_add(1))
+                    .unwrap_or(u64::MAX)
+    }
+
+    fn record_cloud_march(
+        &mut self,
+        context: &RenderPassRecordContext<'_>,
+    ) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        self.refresh_cloud_sources(context.device, context.resources)?;
+        let Some(packet) = self.packet.as_ref() else {
+            return Ok(());
+        };
+        let Some(view) = packet.primary_view() else {
+            return Ok(());
+        };
+        let pipeline = self
+            .cloud_march_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| {
+                RhiError::InvalidArgument("cloud march pipeline is not initialized".into())
+            })?;
+        let viewport = ViewportExtent {
+            width: area.width,
+            height: area.height,
+        };
+        let reset = self.cloud_history_reset(packet, viewport);
+        let time = packet.time_seconds;
+        let frame_number = packet.frame_number;
+        let slot_index = self.frame_slot.unwrap_or(0) % CLOUD_SLOTS;
+        let params = self.cloud_parameters;
+        let state = self.cloud_march_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "cloud march pass is configured without a cloud shader".to_string(),
+            )
+        })?;
+        let data = encode_cloud_parameters(
+            &state.params_block,
+            &params,
+            view,
+            viewport,
+            time,
+            frame_number,
+            reset,
+        )
+        .map_err(|error| RhiError::InvalidArgument(error.to_string()))?;
+        state.write_parameters(context.device, slot_index, data)?;
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        state.bind(context.encoder, slot_index)?;
+        set_scene_viewport(context.encoder, area)?;
+        context.encoder.draw(3, 1, 0, 0)?;
+        self.last_cloud_extent = Some(viewport);
+        self.last_cloud_frame = Some(frame_number);
+        self.cloud_history_reset_requested = false;
+        Ok(())
+    }
+
+    fn record_cloud_composite(
+        &mut self,
+        context: &RenderPassRecordContext<'_>,
+    ) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        self.refresh_cloud_sources(context.device, context.resources)?;
+        let Some(packet) = self.packet.as_ref() else {
+            return Ok(());
+        };
+        let Some(view) = packet.primary_view() else {
+            return Ok(());
+        };
+        let pipeline = self
+            .cloud_composite_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| {
+                RhiError::InvalidArgument("cloud composite pipeline is not initialized".into())
+            })?;
+        let viewport = ViewportExtent {
+            width: area.width,
+            height: area.height,
+        };
+        let time = packet.time_seconds;
+        let frame_number = packet.frame_number;
+        let slot_index = self.frame_slot.unwrap_or(0) % CLOUD_SLOTS;
+        let params = self.cloud_parameters;
+        let state = self.cloud_composite_shader.as_ref().ok_or_else(|| {
+            RhiError::InvalidArgument(
+                "cloud composite pass is configured without a cloud shader".to_string(),
+            )
+        })?;
+        let data = encode_cloud_parameters(
+            &state.params_block,
+            &params,
+            view,
+            viewport,
+            time,
+            frame_number,
+            false,
+        )
+        .map_err(|error| RhiError::InvalidArgument(error.to_string()))?;
+        state.write_parameters(context.device, slot_index, data)?;
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        state.bind(context.encoder, slot_index)?;
+        set_scene_viewport(context.encoder, area)?;
+        context.encoder.draw(3, 1, 0, 0)
+    }
+
+    fn record_cloud_shadow_volumetric(
+        &mut self,
+        context: &RenderPassRecordContext<'_>,
+    ) -> Result<(), RhiError> {
+        let area = context.render_area;
+        if area.width == 0 || area.height == 0 {
+            return Ok(());
+        }
+        let Some(packet) = self.packet.as_ref() else {
+            return Ok(());
+        };
+        let Some(view) = packet.primary_view() else {
+            return Ok(());
+        };
+        let pipeline = self
+            .cloud_shadow_volumetric_pipeline
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| {
+                RhiError::InvalidArgument(
+                    "cloud shadow volumetric pipeline is not initialized".into(),
+                )
+            })?;
+        let viewport = ViewportExtent {
+            width: area.width,
+            height: area.height,
+        };
+        let time = packet.time_seconds;
+        let frame_number = packet.frame_number;
+        let slot_index = self.frame_slot.unwrap_or(0) % CLOUD_SLOTS;
+        let params = self.cloud_parameters;
+        let state = self
+            .cloud_shadow_volumetric_shader
+            .as_ref()
+            .ok_or_else(|| {
+                RhiError::InvalidArgument(
+                    "cloud shadow pass is configured without a volumetric cloud shader".to_string(),
+                )
+            })?;
+        let data = encode_cloud_parameters(
+            &state.params_block,
+            &params,
+            view,
+            viewport,
+            time,
+            frame_number,
+            false,
+        )
+        .map_err(|error| RhiError::InvalidArgument(error.to_string()))?;
+        state.write_parameters(context.device, slot_index, data)?;
+        context.encoder.set_graphics_pipeline(pipeline)?;
+        state.bind(context.encoder, slot_index)?;
+        set_scene_viewport(context.encoder, area)?;
+        context.encoder.draw(3, 1, 0, 0)
+    }
+
     fn record_cloud_shadow(
         &mut self,
         context: &RenderPassRecordContext<'_>,
@@ -5279,6 +6731,9 @@ impl ForwardSceneRenderer {
         let area = context.render_area;
         if area.width == 0 || area.height == 0 {
             return Ok(());
+        }
+        if self.cloud_shadow_volumetric_shader.is_some() {
+            return self.record_cloud_shadow_volumetric(context);
         }
         let Some(packet) = self.packet.as_ref() else {
             return Ok(());
@@ -5297,7 +6752,10 @@ impl ForwardSceneRenderer {
             height: area.height,
         };
         let grid = ClusterGrid::for_viewport(viewport);
-        let params = self.sky_parameters;
+        let mut params = self.sky_parameters;
+        if self.atmosphere.is_none() {
+            params.atmosphere_enabled = false;
+        }
         let state = self.cloud_shadow_shader.as_mut().ok_or_else(|| {
             RhiError::InvalidArgument(
                 "cloud shadow pass is configured without a cloud shadow shader".to_string(),
@@ -5513,6 +6971,86 @@ impl ForwardSceneRenderer {
         let pipeline = self.pipeline_cache.graphics_pipeline(device, desc)?;
         self.ssao_blur_pipeline = Some((render_pass, pipeline));
         Ok(pipeline)
+    }
+
+    /// Release every sampled view and descriptor binding the renderer caches
+    /// for graph targets before those targets are rebuilt or destroyed.
+    ///
+    /// Call only after in-flight frames have drained. The next recorded pass
+    /// lazily recreates the views from the new graph resources.
+    pub fn release_target_sources(&mut self, device: &Device) -> Result<(), RhiError> {
+        let placeholder = self
+            .textures
+            .texture(PLACEHOLDER_WHITE_ASSET_ID)
+            .map(|texture| texture.view)
+            .ok_or_else(|| {
+                RhiError::InvalidArgument("placeholder texture is missing".to_string())
+            })?;
+        self.release_taa_sources(device)?;
+        self.release_cloud_sources(device)?;
+        self.release_ssao_sources(device, placeholder)?;
+        self.bloom_prefilter.release_source(device, placeholder)?;
+        for stage in &mut self.bloom_down {
+            stage.release_source(device, placeholder)?;
+        }
+        for stage in &mut self.bloom_up {
+            stage.release_sources(device, placeholder)?;
+        }
+        self.bloom_composite.release_sources(device, placeholder)?;
+        self.pass_buffers.release_ssao_texture(device)?;
+        self.ssao_bound_texture = None;
+        release_fullscreen_source(
+            device,
+            &self.tonemap_shader,
+            &mut self.tonemap_texture,
+            &mut self.tonemap_view,
+            placeholder,
+        )?;
+        release_fullscreen_source(
+            device,
+            &self.fxaa_shader,
+            &mut self.fxaa_texture,
+            &mut self.fxaa_view,
+            placeholder,
+        )?;
+        release_fullscreen_source(
+            device,
+            &self.present_blit_shader,
+            &mut self.present_blit_texture,
+            &mut self.present_blit_view,
+            placeholder,
+        )?;
+        Ok(())
+    }
+
+    /// Release the SSAO source views bound into the SSAO pass descriptor sets.
+    fn release_ssao_sources(
+        &mut self,
+        device: &Device,
+        placeholder: TextureViewHandle,
+    ) -> Result<(), RhiError> {
+        if self.ssao_depth_view.is_some() {
+            if let Some(state) = self.ssao_shader.as_ref() {
+                state.write_source(device, placeholder)?;
+            }
+            if let Some(state) = self.ssao_blur_shader.as_ref() {
+                state.write_source(device, 0, placeholder)?;
+            }
+        }
+        if self.ssao_raw_view.is_some()
+            && let Some(state) = self.ssao_blur_shader.as_ref()
+        {
+            state.write_source(device, 1, placeholder)?;
+        }
+        self.ssao_depth_texture = None;
+        self.ssao_raw_texture = None;
+        for view in [self.ssao_depth_view.take(), self.ssao_raw_view.take()]
+            .into_iter()
+            .flatten()
+        {
+            device.destroy_texture_view(view)?;
+        }
+        Ok(())
     }
 
     /// Refresh the SSAO pass sources from the graph resources.
@@ -5849,8 +7387,37 @@ impl ForwardSceneRenderer {
         {
             record_error(&mut first_error, device.destroy_texture_view(view));
         }
+        // Cloud parameter binding sets reference textures owned by the texture
+        // cache, so release the cloud states and graph-target views first.
+        if let Some(cloud) = self.cloud_march_shader.take() {
+            record_error(&mut first_error, cloud.destroy(device));
+        }
+        if let Some(cloud) = self.cloud_composite_shader.take() {
+            record_error(&mut first_error, cloud.destroy(device));
+        }
+        if let Some(cloud) = self.cloud_shadow_volumetric_shader.take() {
+            record_error(&mut first_error, cloud.destroy(device));
+        }
+        for view in [
+            self.cloud_depth_view.take(),
+            self.cloud_history_view.take(),
+            self.cloud_output_view.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            record_error(&mut first_error, device.destroy_texture_view(view));
+        }
         record_error(&mut first_error, self.slab.destroy(device));
-        record_error(&mut first_error, self.textures.destroy(device));
+        // Sky and cloud-shadow parameter slots may reference atmosphere LUT
+        // textures owned by the texture cache, so release their binding sets
+        // before the cache destroys those views.
+        if let Some(sky) = self.sky_shader.take() {
+            record_error(&mut first_error, sky.destroy(device));
+        }
+        if let Some(cloud) = self.cloud_shadow_shader.take() {
+            record_error(&mut first_error, cloud.destroy(device));
+        }
         if let Some(blit) = self.present_blit_shader.take() {
             record_error(&mut first_error, blit.destroy(device));
         }
@@ -5868,12 +7435,6 @@ impl ForwardSceneRenderer {
         }
         if let Some(view) = self.fxaa_view.take() {
             record_error(&mut first_error, device.destroy_texture_view(view));
-        }
-        if let Some(sky) = self.sky_shader.take() {
-            record_error(&mut first_error, sky.destroy(device));
-        }
-        if let Some(cloud) = self.cloud_shadow_shader.take() {
-            record_error(&mut first_error, cloud.destroy(device));
         }
         if let Some(texture) = self.cloud_shadow_texture.take() {
             record_error(&mut first_error, device.destroy_texture(texture));
@@ -5898,6 +7459,9 @@ impl ForwardSceneRenderer {
             record_error(&mut first_error, stage.destroy(device));
         }
         record_error(&mut first_error, self.bloom_composite.destroy(device));
+        // Fullscreen, SSAO and bloom binding sets may point at the placeholder
+        // view after a target rebuild release, so the texture cache goes last.
+        record_error(&mut first_error, self.textures.destroy(device));
         record_error(&mut first_error, self.pipeline_cache.destroy(device));
         match first_error {
             Some(error) => Err(error),
@@ -6070,8 +7634,20 @@ impl PassRecorder for ForwardSceneRenderer {
             return self.record_sky(context);
         }
         if Some(context.pass) == self.cloud_shadow_pass {
-            self.ensure_cloud_shadow_pipeline(context.device, context.render_pass)?;
+            if self.cloud_shadow_volumetric_shader.is_some() {
+                self.ensure_cloud_shadow_volumetric_pipeline(context.device, context.render_pass)?;
+            } else {
+                self.ensure_cloud_shadow_pipeline(context.device, context.render_pass)?;
+            }
             return self.record_cloud_shadow(context);
+        }
+        if Some(context.pass) == self.cloud_march_pass {
+            self.ensure_cloud_march_pipeline(context.device, context.render_pass)?;
+            return self.record_cloud_march(context);
+        }
+        if Some(context.pass) == self.cloud_composite_pass {
+            self.ensure_cloud_composite_pipeline(context.device, context.render_pass)?;
+            return self.record_cloud_composite(context);
         }
         if Some(context.pass) == self.ssao_pass {
             self.ensure_ssao_pipeline(context.device, context.render_pass)?;
@@ -6215,6 +7791,11 @@ fn raw_vertex_layout() -> VertexBufferLayout {
                 location: 2,
                 format: VertexFormat::Float32x2,
                 offset: 24,
+            },
+            VertexAttribute {
+                location: 3,
+                format: VertexFormat::Float32x4,
+                offset: 32,
             },
         ],
     }
@@ -6432,6 +8013,17 @@ pub(super) fn encode_sky_parameters(
             0.0,
         ],
     );
+    write_optional_sky_vec4(
+        &mut bytes,
+        block,
+        "atmosphere",
+        [
+            if params.atmosphere_enabled { 1.0 } else { 0.0 },
+            finite_or(params.atmosphere_intensity, 10.0).max(0.0),
+            finite_or(params.atmosphere_height, 100_000.0).max(1.0),
+            0.0,
+        ],
+    );
     let inverse = view_proj.inverse().unwrap_or(resonate_math::Mat4::IDENTITY);
     for (index, column) in inverse.cols.iter().enumerate() {
         let name = SKY_PARAMETER_FIELDS[5 + index];
@@ -6441,6 +8033,212 @@ pub(super) fn encode_sky_parameters(
             [column.x, column.y, column.z, column.w],
         );
     }
+    Ok(bytes)
+}
+
+const CLOUD_PARAMETER_FIELDS: [&str; 21] = [
+    "viewProjInv0",
+    "viewProjInv1",
+    "viewProjInv2",
+    "viewProjInv3",
+    "prevViewProj0",
+    "prevViewProj1",
+    "prevViewProj2",
+    "prevViewProj3",
+    "cameraPos",
+    "sunDir",
+    "sunColor",
+    "ambient",
+    "layer",
+    "shape",
+    "wind",
+    "lighting",
+    "phase",
+    "steps",
+    "viewport",
+    "shadow",
+    "misc",
+];
+
+/// Validate the reflected uniform fields of the volumetric cloud block.
+fn validate_cloud_parameter_block(
+    block: &ParameterBlockArtifact,
+) -> Result<(), SceneRendererError> {
+    for name in CLOUD_PARAMETER_FIELDS {
+        let field = block.field(name).ok_or_else(|| {
+            SceneRendererError::Cloud(format!(
+                "cloud parameter block '{CLOUD_PARAMS_BLOCK}' is missing field '{name}'"
+            ))
+        })?;
+        if field.slang_type != "float4" {
+            return Err(SceneRendererError::Cloud(format!(
+                "cloud parameter field '{name}' must be float4, found '{}'",
+                field.slang_type
+            )));
+        }
+        if field.offset.is_none() {
+            return Err(SceneRendererError::Cloud(format!(
+                "cloud parameter field '{name}' has no reflected uniform offset"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn cloud_field_offset(
+    block: &ParameterBlockArtifact,
+    name: &str,
+) -> Result<u32, SceneRendererError> {
+    block
+        .field(name)
+        .and_then(|field| field.offset)
+        .ok_or_else(|| {
+            SceneRendererError::Cloud(format!(
+                "cloud parameter block '{CLOUD_PARAMS_BLOCK}' is missing field '{name}'"
+            ))
+        })
+}
+
+/// Encode the volumetric cloud parameter block for one frame.
+#[allow(clippy::too_many_arguments)]
+fn encode_cloud_parameters(
+    block: &ParameterBlockArtifact,
+    params: &CloudParameters,
+    view: &crate::extract::RenderView,
+    viewport: ViewportExtent,
+    time: f32,
+    frame_index: u64,
+    reset_history: bool,
+) -> Result<Vec<u8>, SceneRendererError> {
+    let params = params.normalized();
+    let mut bytes = vec![0u8; block.size_bytes as usize];
+    let inverse = view
+        .view_proj
+        .inverse()
+        .unwrap_or(resonate_math::Mat4::IDENTITY);
+    for (index, column) in inverse.cols.iter().enumerate() {
+        let name = CLOUD_PARAMETER_FIELDS[index];
+        write_sky_vec4(
+            &mut bytes,
+            cloud_field_offset(block, name)?,
+            [column.x, column.y, column.z, column.w],
+        );
+    }
+    for (index, column) in view.previous_view_proj.cols.iter().enumerate() {
+        let name = CLOUD_PARAMETER_FIELDS[4 + index];
+        write_sky_vec4(
+            &mut bytes,
+            cloud_field_offset(block, name)?,
+            [column.x, column.y, column.z, column.w],
+        );
+    }
+    let (sun_direction, sun_color) = directional_light(view);
+    let sun_color = [
+        sun_color[0] * params.sun_transmittance[0],
+        sun_color[1] * params.sun_transmittance[1],
+        sun_color[2] * params.sun_transmittance[2],
+        sun_color[3],
+    ];
+    let fields: [(&str, [f32; 4]); 11] = [
+        (
+            "cameraPos",
+            [
+                view.world_position.x,
+                view.world_position.y,
+                view.world_position.z,
+                time,
+            ],
+        ),
+        ("sunDir", sun_direction),
+        ("sunColor", sun_color),
+        (
+            "ambient",
+            [
+                params.ambient_color[0],
+                params.ambient_color[1],
+                params.ambient_color[2],
+                params.ambient_gain,
+            ],
+        ),
+        (
+            "layer",
+            [
+                params.base_height,
+                params.thickness,
+                params.coverage,
+                params.extinction,
+            ],
+        ),
+        (
+            "shape",
+            [
+                params.shape_scale,
+                params.detail_scale,
+                params.weather_scale,
+                params.detail_erosion,
+            ],
+        ),
+        ("wind", [params.wind[0], params.wind[1], 0.0, 0.0]),
+        (
+            "lighting",
+            [
+                params.albedo[0],
+                params.albedo[1],
+                params.albedo[2],
+                params.powder,
+            ],
+        ),
+        (
+            "phase",
+            [
+                params.forward_scattering,
+                params.back_scattering,
+                params.phase_mix,
+                params.multi_scatter,
+            ],
+        ),
+        (
+            "steps",
+            [
+                params.march_steps as f32,
+                params.light_steps as f32,
+                params.max_distance,
+                params.history_weight,
+            ],
+        ),
+        (
+            "viewport",
+            [
+                viewport.width as f32,
+                viewport.height as f32,
+                1.0 / viewport.width.max(1) as f32,
+                1.0 / viewport.height.max(1) as f32,
+            ],
+        ),
+    ];
+    for (name, values) in fields {
+        write_sky_vec4(&mut bytes, cloud_field_offset(block, name)?, values);
+    }
+    write_sky_vec4(
+        &mut bytes,
+        cloud_field_offset(block, "shadow")?,
+        [
+            params.shadow_region,
+            if reset_history { 1.0 } else { 0.0 },
+            params.shadow_strength,
+            frame_index as f32,
+        ],
+    );
+    write_sky_vec4(
+        &mut bytes,
+        cloud_field_offset(block, "misc")?,
+        [
+            if params.shadow_enabled { 1.0 } else { 0.0 },
+            CLOUD_SCATTER_MAX_OPTICAL_DEPTH,
+            0.0,
+            0.0,
+        ],
+    );
     Ok(bytes)
 }
 
