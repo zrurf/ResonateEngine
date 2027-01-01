@@ -14,6 +14,7 @@ resonate-ecs.workspace = true
 resonate-math.workspace = true
 resonate-platform.workspace = true
 resonate-rhi.workspace = true
+resonate-scene.workspace = true
 resonate-schemas.workspace = true
 
 blake3.workspace = true

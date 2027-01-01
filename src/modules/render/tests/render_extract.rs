@@ -1,11 +1,12 @@
 use resonate_ecs::{CommandBuffer, ComponentValue, Phase, SystemExecutionInfo, World};
-use resonate_math::{Mat4, Vec3, look_at_rh_zup, perspective_rh_reverse_z};
+use resonate_math::{Mat4, Quat, Transform, Vec3, look_at_rh_zup, perspective_rh_reverse_z};
 use resonate_render::extract::{
     CAMERA_FLAG_DISABLED, CameraComponent, DirectionalLightComponent, MESH_INSTANCE_CAST_SHADOW,
     MESH_INSTANCE_VISIBLE, MeshInstanceComponent, PointLightComponent, RenderExtractRequest,
     RenderExtractor, RenderLight, apply_view_jitter, extract_frame, halton, halton_jitter,
     jittered_point_uv, motion_vector_uv, projected_uv,
 };
+use resonate_scene::Scene;
 
 fn camera_matrix() -> Mat4 {
     let view = look_at_rh_zup(
@@ -778,4 +779,113 @@ fn halton_sequence_range_and_reset_are_stable() {
     // Determinism and distinct samples across frames.
     assert_eq!(halton_jitter(1), [-0.0, 1.0 / 3.0 - 0.5]);
     assert_ne!(halton_jitter(1), halton_jitter(2));
+}
+
+fn assert_translation_near(matrix: Mat4, expected: Vec3) {
+    let actual = matrix.transform_point(Vec3::ZERO);
+    assert!(
+        (actual.x - expected.x).abs() < 1.0e-4
+            && (actual.y - expected.y).abs() < 1.0e-4
+            && (actual.z - expected.z).abs() < 1.0e-4,
+        "{actual:?} != {expected:?}"
+    );
+}
+
+const HIERARCHY_SCENE_XML: &str = r#"<scene>
+  <node key="root" type="game.Root" position="2 0 0">
+    <node key="mesh" type="game.Mesh" position="0 3 0"/>
+  </node>
+</scene>"#;
+
+fn hierarchy_world() -> (World, RenderExtractor, Scene) {
+    let mut world = World::new();
+    let extractor = RenderExtractor::new(&mut world).unwrap();
+    let mut scene = Scene::new(&mut world).unwrap();
+    let components = extractor.components();
+    let mut buffer = CommandBuffer::new();
+    buffer.spawn([ComponentValue::new(
+        components.camera,
+        CameraComponent::new(camera_matrix(), Vec3::new(0.0, 5.0, 0.0), [0.0; 4]).encode(),
+    )]);
+    let commit = scene
+        .load_xml(&mut world, "hierarchy.rscene", HIERARCHY_SCENE_XML)
+        .unwrap();
+    let mesh_entity = scene.entity_for_key(commit.document_id, "mesh").unwrap();
+    let mesh = MeshInstanceComponent::new(
+        Transform::new(Vec3::new(1.0, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE)
+            .to_matrix()
+            .unwrap(),
+        11,
+        22,
+    )
+    .with_bounds(Vec3::new(3.0, 3.0, 0.0), 50.0);
+    buffer.add_component(
+        mesh_entity,
+        ComponentValue::new(components.mesh_instance, mesh.encode()),
+    );
+    let result = world.commit_one(&mut buffer);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    (world, extractor, scene)
+}
+
+#[test]
+fn scene_transform_hierarchy_drives_mesh_model_matrix_and_history() {
+    let (mut world, extractor, mut scene) = hierarchy_world();
+    let root = scene.documents().next().unwrap().root;
+    extractor.set_request(RenderExtractRequest {
+        frame_number: 1,
+        time_seconds: 0.0,
+        delta_seconds: 0.016,
+        reset_history: false,
+    });
+    let first = extractor.extract_now(&world);
+    let first_view = first.primary_view().unwrap();
+    assert_eq!(first_view.items.len(), 1);
+    let first_item = first_view.items[0];
+    // root T(2,0,0) * child T(0,3,0) * mesh model T(1,0,0)
+    assert_translation_near(first_item.transform, Vec3::new(3.0, 3.0, 0.0));
+    assert_translation_near(first_item.previous_transform, Vec3::new(3.0, 3.0, 0.0));
+
+    scene
+        .set_local_transform(
+            &mut world,
+            root,
+            Transform::new(Vec3::new(8.0, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE),
+        )
+        .unwrap();
+    extractor.set_request(RenderExtractRequest {
+        frame_number: 2,
+        time_seconds: 0.016,
+        delta_seconds: 0.016,
+        reset_history: false,
+    });
+    let second = extractor.extract_now(&world);
+    let second_item = second.primary_view().unwrap().items[0];
+    assert_translation_near(second_item.transform, Vec3::new(9.0, 3.0, 0.0));
+    assert_translation_near(second_item.previous_transform, Vec3::new(3.0, 3.0, 0.0));
+}
+
+#[test]
+fn render_extract_system_reads_scene_transform_hierarchy() {
+    let (mut world, extractor, scene) = hierarchy_world();
+    extractor.register_system(&mut world).unwrap();
+    extractor.set_request(RenderExtractRequest {
+        frame_number: 1,
+        time_seconds: 0.0,
+        delta_seconds: 0.016,
+        reset_history: false,
+    });
+    let run = world.run_phase(Phase::RenderExtract, None).unwrap();
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    let packet = extractor.packet();
+    let item = packet.primary_view().unwrap().items[0];
+    assert_translation_near(item.transform, Vec3::new(3.0, 3.0, 0.0));
+    assert_eq!(
+        scene.local_transform(&world, scene.documents().next().unwrap().root),
+        Some(Transform::new(
+            Vec3::new(2.0, 0.0, 0.0),
+            Quat::IDENTITY,
+            Vec3::ONE
+        ))
+    );
 }

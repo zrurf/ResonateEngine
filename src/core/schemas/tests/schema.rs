@@ -340,6 +340,43 @@ fn registry_registers_components_and_rejects_conflicts() {
 }
 
 #[test]
+fn registry_registers_enums_bitmasks_and_structs() {
+    let schema = combat_schema(&combat_source());
+    let combat = schema.modules.get("game.combat").unwrap();
+    let mut registry = SchemaRegistry::new();
+    registry.register_module(combat).unwrap();
+    let flags = registry
+        .enum_by_name("game.combat.HealthFlags")
+        .unwrap()
+        .clone();
+    assert_eq!(flags.width, resonate_schemas::BuiltinType::U8);
+    assert_eq!(flags.values.len(), 2);
+    let damage = registry.bitmask_by_name("game.combat.DamageType").unwrap();
+    assert_eq!(damage.values[1].bit, 3);
+    assert!(registry.struct_by_name("game.combat.Rect").is_some());
+    assert!(registry.enum_by_name("game.combat.Missing").is_none());
+
+    // Idempotent re-registration succeeds; conflicting definitions fail.
+    registry.register_enum(flags.clone()).unwrap();
+    let mut conflicting = flags;
+    conflicting.values[0].value = 9;
+    assert_eq!(
+        registry.register_enum(conflicting),
+        Err(RegistryError::DuplicateName {
+            qualified_name: "game.combat.HealthFlags (enum)".to_string()
+        })
+    );
+    let mut rect = registry.struct_by_name("game.combat.Rect").unwrap().clone();
+    rect.layout.size += 4;
+    assert_eq!(
+        registry.register_struct(rect),
+        Err(RegistryError::DuplicateName {
+            qualified_name: "game.combat.Rect (struct)".to_string()
+        })
+    );
+}
+
+#[test]
 fn lock_json_roundtrip_preserves_shape() {
     let schema = combat_schema(&combat_source());
     let modules: Vec<&resonate_schemas::CompiledModule> = schema.modules.values().collect();

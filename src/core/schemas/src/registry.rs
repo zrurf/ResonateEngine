@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-use crate::types::{CompiledModule, ComponentType};
+use crate::types::{BitmaskType, CompiledModule, ComponentType, EnumType, StructType};
 
 /// Error returned when registering a schema type.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
@@ -29,11 +29,18 @@ pub enum RegistryError {
     },
 }
 
-/// Registry of component descriptors keyed by stable TypeId and qualified name.
+/// Registry of components, enums, bitmasks and structs keyed by stable TypeId
+/// and qualified name.
 #[derive(Debug, Default, Clone)]
 pub struct SchemaRegistry {
     components: BTreeMap<u64, ComponentType>,
     by_name: BTreeMap<String, u64>,
+    enums: BTreeMap<u64, EnumType>,
+    enum_by_name: BTreeMap<String, u64>,
+    bitmasks: BTreeMap<u64, BitmaskType>,
+    bitmask_by_name: BTreeMap<String, u64>,
+    structs: BTreeMap<u64, StructType>,
+    struct_by_name: BTreeMap<String, u64>,
 }
 
 impl SchemaRegistry {
@@ -74,11 +81,89 @@ impl SchemaRegistry {
         Ok(())
     }
 
-    /// Register all components of a compiled module.
+    /// Register all enums, bitmasks, structs and components of a compiled module.
     pub fn register_module(&mut self, module: &CompiledModule) -> Result<(), RegistryError> {
+        for enum_type in &module.enums {
+            self.register_enum(enum_type.clone())?;
+        }
+        for bitmask in &module.bitmasks {
+            self.register_bitmask(bitmask.clone())?;
+        }
+        for struct_type in &module.structs {
+            self.register_struct(struct_type.clone())?;
+        }
         for component in &module.components {
             self.register_component(component.clone())?;
         }
+        Ok(())
+    }
+
+    /// Register one enum descriptor.
+    pub fn register_enum(&mut self, value: EnumType) -> Result<(), RegistryError> {
+        if let Some(existing) = self.enums.get(&value.type_id) {
+            if existing == &value {
+                return Ok(());
+            }
+            if existing.qualified_name == value.qualified_name {
+                return Err(RegistryError::DuplicateName {
+                    qualified_name: format!("{} (enum)", value.qualified_name),
+                });
+            }
+            return Err(RegistryError::DuplicateTypeId {
+                type_id: value.type_id,
+                existing: existing.qualified_name.clone(),
+                incoming: value.qualified_name,
+            });
+        }
+        self.enum_by_name
+            .insert(value.qualified_name.clone(), value.type_id);
+        self.enums.insert(value.type_id, value);
+        Ok(())
+    }
+
+    /// Register one bitmask descriptor.
+    pub fn register_bitmask(&mut self, value: BitmaskType) -> Result<(), RegistryError> {
+        if let Some(existing) = self.bitmasks.get(&value.type_id) {
+            if existing == &value {
+                return Ok(());
+            }
+            if existing.qualified_name == value.qualified_name {
+                return Err(RegistryError::DuplicateName {
+                    qualified_name: format!("{} (bitmask)", value.qualified_name),
+                });
+            }
+            return Err(RegistryError::DuplicateTypeId {
+                type_id: value.type_id,
+                existing: existing.qualified_name.clone(),
+                incoming: value.qualified_name,
+            });
+        }
+        self.bitmask_by_name
+            .insert(value.qualified_name.clone(), value.type_id);
+        self.bitmasks.insert(value.type_id, value);
+        Ok(())
+    }
+
+    /// Register one struct descriptor.
+    pub fn register_struct(&mut self, value: StructType) -> Result<(), RegistryError> {
+        if let Some(existing) = self.structs.get(&value.type_id) {
+            if existing == &value {
+                return Ok(());
+            }
+            if existing.qualified_name == value.qualified_name {
+                return Err(RegistryError::DuplicateName {
+                    qualified_name: format!("{} (struct)", value.qualified_name),
+                });
+            }
+            return Err(RegistryError::DuplicateTypeId {
+                type_id: value.type_id,
+                existing: existing.qualified_name.clone(),
+                incoming: value.qualified_name,
+            });
+        }
+        self.struct_by_name
+            .insert(value.qualified_name.clone(), value.type_id);
+        self.structs.insert(value.type_id, value);
         Ok(())
     }
 
@@ -91,6 +176,24 @@ impl SchemaRegistry {
     pub fn component_by_name(&self, qualified_name: &str) -> Option<&ComponentType> {
         let type_id = self.by_name.get(qualified_name)?;
         self.components.get(type_id)
+    }
+
+    /// Look up an enum by qualified name.
+    pub fn enum_by_name(&self, qualified_name: &str) -> Option<&EnumType> {
+        let type_id = self.enum_by_name.get(qualified_name)?;
+        self.enums.get(type_id)
+    }
+
+    /// Look up a bitmask by qualified name.
+    pub fn bitmask_by_name(&self, qualified_name: &str) -> Option<&BitmaskType> {
+        let type_id = self.bitmask_by_name.get(qualified_name)?;
+        self.bitmasks.get(type_id)
+    }
+
+    /// Look up a struct by qualified name.
+    pub fn struct_by_name(&self, qualified_name: &str) -> Option<&StructType> {
+        let type_id = self.struct_by_name.get(qualified_name)?;
+        self.structs.get(type_id)
     }
 
     /// Number of registered components.

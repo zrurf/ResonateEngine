@@ -642,6 +642,7 @@ dependencies = [
  "resonate-platform",
  "resonate-rhi",
  "resonate-rhi-vulkan",
+ "resonate-scene",
  "resonate-schemas",
  "serde",
  "serde_json",
@@ -694,6 +695,7 @@ name = "resonate-scene"
 version = "0.1.0"
 dependencies = [
  "resonate-ecs",
+ "resonate-math",
  "resonate-schemas",
  "thiserror",
 ]

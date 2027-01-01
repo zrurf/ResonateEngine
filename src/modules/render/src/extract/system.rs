@@ -66,17 +66,35 @@ impl RenderExtractor {
     pub fn register_system(&self, world: &mut World) -> Result<SystemId, RenderExtractError> {
         let components = self.components;
         let shared = Arc::clone(&self.shared);
-        let spec = SystemSpec::new("render.extract", Phase::RenderExtract)
+        let registry = world.schema_registry();
+        let scene_types = registry
+            .component(resonate_scene::transform_type_id())
+            .is_some()
+            && registry
+                .component(resonate_scene::child_of_type_id())
+                .is_some();
+        let mut spec = SystemSpec::new("render.extract", Phase::RenderExtract)
             .reads(components.camera)
             .reads(components.mesh_instance)
             .reads(components.directional_light)
             .reads(components.point_light)
             .main_thread(true);
+        if scene_types {
+            spec = spec
+                .reads(resonate_scene::transform_type_id())
+                .reads(resonate_scene::child_of_type_id());
+        }
         Ok(world.add_system(spec, move |context| {
             let mut guard = shared.lock();
             let mut request = guard.request;
             request.frame_number = context.frame_number();
-            match extract_from_context(context, &components, &request, &mut guard.history) {
+            match extract_from_context(
+                context,
+                &components,
+                &request,
+                &mut guard.history,
+                scene_types,
+            ) {
                 Ok(packet) => guard.packet = packet,
                 Err(error) => panic!("RenderExtract query failed: {error}"),
             }

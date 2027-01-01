@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 
 use resonate_ecs::{EcsError, Entity, QueryFilter, SystemContext, World};
-use resonate_math::{Mat4, Vec3, Vec4};
+use resonate_math::{Mat4, Transform, Vec3, Vec4};
+use resonate_scene::{
+    child_of_parent_from_bytes, child_of_type_id, local_transform_from_bytes, transform_type_id,
+};
 
 use super::components::{
     CAMERA_FLAG_DISABLED, CameraComponent, DirectionalLightComponent, MeshInstanceComponent,
@@ -128,6 +131,41 @@ struct SceneSnapshot {
     meshes: Vec<(Entity, MeshInstanceComponent)>,
     directional_lights: Vec<DirectionalLightComponent>,
     point_lights: Vec<PointLightComponent>,
+    /// Local transforms from the `resonate-scene` `scene.Transform` component.
+    transforms: BTreeMap<Entity, Transform>,
+    /// Parent links from the `resonate-scene` `scene.ChildOf` relation component.
+    parents: BTreeMap<Entity, Entity>,
+}
+
+impl SceneSnapshot {
+    /// Resolve the scene hierarchy matrix for `entity`, or `None` when the
+    /// entity has no `scene.Transform` component (the mesh component's model
+    /// matrix is authoritative in that case).
+    fn scene_matrix(&self, entity: Entity) -> Option<Mat4> {
+        if !self.transforms.contains_key(&entity) {
+            return None;
+        }
+        let mut chain = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut current = Some(entity);
+        while let Some(node) = current {
+            if !seen.insert(node) {
+                break;
+            }
+            chain.push(node);
+            current = self.parents.get(&node).copied();
+        }
+        let mut matrix = Mat4::IDENTITY;
+        for node in chain.into_iter().rev() {
+            let local = self
+                .transforms
+                .get(&node)
+                .and_then(|transform| transform.to_matrix().ok())
+                .unwrap_or(Mat4::IDENTITY);
+            matrix = matrix * local;
+        }
+        Some(matrix)
+    }
 }
 
 /// Cross-frame state kept by a stateful extractor for temporal contracts.
@@ -144,6 +182,8 @@ pub(crate) struct ExtractHistory {
 type ComponentVisitor<'a> = dyn FnMut(Entity, &[u8]) -> Result<(), EcsError> + 'a;
 
 trait ComponentSource {
+    fn has_type(&self, type_id: u64) -> bool;
+
     fn for_each(
         &mut self,
         type_id: u64,
@@ -152,6 +192,10 @@ trait ComponentSource {
 }
 
 impl ComponentSource for &World {
+    fn has_type(&self, type_id: u64) -> bool {
+        self.schema_registry().component(type_id).is_some()
+    }
+
     fn for_each(
         &mut self,
         type_id: u64,
@@ -166,16 +210,23 @@ impl ComponentSource for &World {
     }
 }
 
-struct ContextSource<'a>(&'a mut SystemContext);
+struct ContextSource<'a> {
+    context: &'a mut SystemContext,
+    scene_types: bool,
+}
 
 impl ComponentSource for ContextSource<'_> {
+    fn has_type(&self, type_id: u64) -> bool {
+        self.scene_types && (type_id == transform_type_id() || type_id == child_of_type_id())
+    }
+
     fn for_each(
         &mut self,
         type_id: u64,
         visitor: &mut ComponentVisitor<'_>,
     ) -> Result<(), EcsError> {
         let filter = QueryFilter::new().with(type_id);
-        for row in self.0.query(filter)? {
+        for row in self.context.query(filter)? {
             let bytes = row.read(type_id)?;
             visitor(row.entity(), bytes)?;
         }
@@ -212,6 +263,22 @@ fn collect_scene(
         }
         Ok(())
     })?;
+    if source.has_type(transform_type_id()) {
+        source.for_each(transform_type_id(), &mut |entity, bytes| {
+            if let Some(transform) = local_transform_from_bytes(bytes) {
+                scene.transforms.insert(entity, transform);
+            }
+            Ok(())
+        })?;
+    }
+    if source.has_type(child_of_type_id()) {
+        source.for_each(child_of_type_id(), &mut |entity, bytes| {
+            if let Some(parent) = child_of_parent_from_bytes(bytes) {
+                scene.parents.insert(entity, parent);
+            }
+            Ok(())
+        })?;
+    }
     Ok(scene)
 }
 
@@ -247,6 +314,19 @@ fn build_packet(
     }
     let sample_index = history.jitter_counter.saturating_add(1);
     let jitter = halton_jitter(sample_index);
+    // Entities carrying `scene.Transform` derive their world matrix from the
+    // scene hierarchy; the mesh component matrix acts as a local model offset.
+    let resolved_models: BTreeMap<Entity, Mat4> = scene
+        .meshes
+        .iter()
+        .map(|(entity, mesh)| {
+            let model = match scene.scene_matrix(*entity) {
+                Some(scene_matrix) => scene_matrix * mesh.model,
+                None => mesh.model,
+            };
+            (*entity, model)
+        })
+        .collect();
     for (view_index, (_, camera)) in active_cameras.iter().enumerate() {
         let frustum = Frustum::from_view_proj(camera.view_proj);
         let previous_view_proj = if reset {
@@ -274,20 +354,21 @@ fn build_packet(
             let in_frustum = mesh.bounds_radius <= 0.0
                 || frustum.intersects_sphere(mesh.bounds_center, mesh.bounds_radius);
             let raw_entity = entity.to_raw();
+            let model = resolved_models.get(entity).copied().unwrap_or(mesh.model);
             let previous_transform = if reset {
-                mesh.model
+                model
             } else {
                 history
                     .last_transforms
                     .get(&raw_entity)
                     .copied()
-                    .unwrap_or(mesh.model)
+                    .unwrap_or(model)
             };
             let item = RenderItem {
                 entity: raw_entity,
                 mesh_asset_id: mesh.mesh_asset_id,
                 material_asset_id: mesh.material_asset_id,
-                transform: mesh.model,
+                transform: model,
                 previous_transform,
                 bounds_center: mesh.bounds_center,
                 bounds_radius: mesh.bounds_radius,
@@ -351,7 +432,12 @@ fn build_packet(
     history.last_transforms = scene
         .meshes
         .iter()
-        .map(|(entity, mesh)| (entity.to_raw(), mesh.model))
+        .map(|(entity, mesh)| {
+            (
+                entity.to_raw(),
+                resolved_models.get(entity).copied().unwrap_or(mesh.model),
+            )
+        })
         .collect();
     RenderFramePacket {
         frame_number: request.frame_number,
@@ -509,8 +595,13 @@ pub(crate) fn extract_from_context(
     components: &RenderExtractComponents,
     request: &RenderExtractRequest,
     history: &mut ExtractHistory,
+    scene_types: bool,
 ) -> Result<RenderFramePacket, EcsError> {
-    let scene = collect_scene(&mut ContextSource(context), components)?;
+    let mut source = ContextSource {
+        context,
+        scene_types,
+    };
+    let scene = collect_scene(&mut source, components)?;
     Ok(build_packet(scene, request, history))
 }
 
