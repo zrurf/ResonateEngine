@@ -8,8 +8,8 @@ use resonate_task::TaskRuntime;
 
 use crate::{
     AssetCache, AssetCatalog, AssetError, AssetFormatDescriptor, AssetFormatRegistry, AssetId,
-    AssetKindRegistry, AssetScope, BlobStore, CatalogCompatibility, CatalogFile, ContentVolume,
-    DecodedAsset, LoadedAsset, MountId, RawVolume,
+    AssetKindRegistry, AssetScope, BlobStore, CatalogCompatibility, CatalogFile, CatalogRevision,
+    ContentVolume, DecodedAsset, LoadedAsset, MountId, RawVolume,
 };
 
 /// Result of materializing a cooked asset as a real file for plugins or libraries
@@ -138,6 +138,55 @@ impl AssetService {
         let catalog = CatalogFile::read_from_path(catalog_path)?.to_catalog();
         let volume: Arc<dyn ContentVolume> = Arc::new(RawVolume::new(root.as_ref()));
         self.mount(volume, catalog, priority)
+    }
+
+    /// Atomically replace a mounted catalog and return the recorded revision.
+    ///
+    /// The replacement must be compatible and carry a strictly greater
+    /// generation than the currently mounted catalog. Previously loaded assets
+    /// and in-flight requests keep their captured generation.
+    pub fn replace_catalog(
+        &mut self,
+        mount_id: MountId,
+        catalog: AssetCatalog,
+    ) -> Result<Option<CatalogRevision>, AssetError> {
+        self.store
+            .replace_catalog_with_revision(mount_id, Arc::new(catalog))
+    }
+
+    /// Replace a mounted catalog from a decoded catalog file.
+    pub fn replace_catalog_file(
+        &mut self,
+        mount_id: MountId,
+        catalog_file: CatalogFile,
+    ) -> Result<Option<CatalogRevision>, AssetError> {
+        self.replace_catalog(mount_id, catalog_file.to_catalog())
+    }
+
+    /// Read a catalog file from disk and atomically replace a mounted catalog.
+    pub fn replace_catalog_from_path(
+        &mut self,
+        mount_id: MountId,
+        catalog_path: impl AsRef<Path>,
+    ) -> Result<Option<CatalogRevision>, AssetError> {
+        let catalog_file = CatalogFile::read_from_path(catalog_path)?;
+        self.replace_catalog_file(mount_id, catalog_file)
+    }
+
+    /// Replace a mounted catalog and prune cached loads from superseded generations.
+    pub fn replace_catalog_pruning_cache(
+        &mut self,
+        mount_id: MountId,
+        catalog: AssetCatalog,
+        cache: &AssetCache,
+    ) -> Result<Option<CatalogRevision>, AssetError> {
+        self.store
+            .replace_catalog_with_revision_pruning_cache(mount_id, Arc::new(catalog), cache)
+    }
+
+    /// Latest recorded revision for a mount, if its catalog was replaced.
+    pub fn latest_revision(&self, mount_id: MountId) -> Option<&CatalogRevision> {
+        self.store.latest_revision(mount_id)
     }
 
     pub fn resolve_record(

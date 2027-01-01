@@ -83,4 +83,8 @@ pub enum AssetError {
     InvalidAssetFormat(String),
     #[error("invalid asset catalog: {0}")]
     InvalidCatalog(String),
+    #[error("invalid asset manifest: {0}")]
+    InvalidManifest(String),
+    #[error("asset cook failed: {0}")]
+    CookFailed(String),
 }

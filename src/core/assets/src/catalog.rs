@@ -98,6 +98,45 @@ impl CatalogCompatibility {
     }
 }
 
+/// Kind of content change for one asset between two catalog generations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AssetChangeKind {
+    Added,
+    Updated,
+    Removed,
+}
+
+/// Asset-level differences between two catalog generations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssetCatalogDiff {
+    pub added: Vec<AssetId>,
+    pub updated: Vec<AssetId>,
+    pub removed: Vec<AssetId>,
+}
+
+impl AssetCatalogDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.updated.is_empty() && self.removed.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.added.len() + self.updated.len() + self.removed.len()
+    }
+
+    /// Change classification for one asset, if it changed at all.
+    pub fn change_for(&self, asset_id: AssetId) -> Option<AssetChangeKind> {
+        if self.added.contains(&asset_id) {
+            Some(AssetChangeKind::Added)
+        } else if self.updated.contains(&asset_id) {
+            Some(AssetChangeKind::Updated)
+        } else if self.removed.contains(&asset_id) {
+            Some(AssetChangeKind::Removed)
+        } else {
+            None
+        }
+    }
+}
+
 /// Snapshot of asset records for one catalog generation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AssetCatalog {
@@ -157,5 +196,27 @@ impl AssetCatalog {
 
     pub fn iter(&self) -> impl Iterator<Item = &AssetRecord> {
         self.entries.values()
+    }
+
+    /// Compute asset-level changes from `self` to `next`.
+    ///
+    /// Records only present in `self` are reported as removed, records with a
+    /// different descriptor as updated, and records only present in `next` as
+    /// added. Asset ids are ordered ascending inside each list.
+    pub fn diff(&self, next: &AssetCatalog) -> AssetCatalogDiff {
+        let mut diff = AssetCatalogDiff::default();
+        for (asset_id, record) in &self.entries {
+            match next.entries.get(asset_id) {
+                None => diff.removed.push(*asset_id),
+                Some(next_record) if next_record != record => diff.updated.push(*asset_id),
+                Some(_) => {}
+            }
+        }
+        for asset_id in next.entries.keys() {
+            if !self.entries.contains_key(asset_id) {
+                diff.added.push(*asset_id);
+            }
+        }
+        diff
     }
 }

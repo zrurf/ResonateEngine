@@ -10,6 +10,7 @@ mod chunk_store;
 mod error;
 mod format;
 mod hash;
+mod hot_reload;
 mod identity;
 mod kind;
 mod loading;
@@ -28,7 +29,8 @@ pub use blob_container::{
 pub use blob_store::{BlobStore, BlobWrite};
 pub use cache::{AssetCache, AssetCacheKey, CacheInsert};
 pub use catalog::{
-    AssetCatalog, AssetDependency, AssetDependencyKind, AssetRecord, CatalogCompatibility,
+    AssetCatalog, AssetCatalogDiff, AssetChangeKind, AssetDependency, AssetDependencyKind,
+    AssetRecord, CatalogCompatibility,
 };
 pub use catalog_file::{CATALOG_FORMAT_VERSION, CATALOG_MAGIC, CatalogFile};
 pub use chunk_store::ChunkStore;
@@ -39,6 +41,11 @@ pub use format::{
     raw_file_format_descriptor, register_raw_file_format,
 };
 pub use hash::ContentHash;
+pub use hot_reload::{
+    AssetManifestInfo, BuilderCookConfig, CatalogReload, CookInvocation, CookOutput, CookPlan,
+    HotReloadSession, HotReloadStep, ManifestIndex, ManifestJob, SourceChangeBatch,
+    SourceFingerprint, SourceTracker, load_asset_manifest,
+};
 pub use identity::{AssetGuid, AssetUri};
 pub use kind::{
     AssetKindDescriptor, AssetKindRegistry, raw_file_kind_descriptor, register_raw_file_kind,
@@ -54,5 +61,5 @@ pub use rasset::{
 pub use registry::{AssetHandleTable, AssetId};
 pub use scope::{AssetScope, AssetScopeId, AssetScopeState};
 pub use service::{AssetService, MaterializedAsset};
-pub use store::{ContentStore, LoadedAsset, MountId, ResolvedRecord};
+pub use store::{CatalogRevision, ContentStore, LoadedAsset, MountId, ResolvedRecord};
 pub use volume::{ContentVolume, MemoryVolume, RawVolume, VolumeCapabilities, validate_locator};

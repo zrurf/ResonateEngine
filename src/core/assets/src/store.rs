@@ -12,9 +12,9 @@ use crate::loading::{
 };
 use crate::scope::{AssetScope, AssetScopeId};
 use crate::{
-    AssetCatalog, AssetDependencyKind, AssetError, AssetFormatRegistry, AssetHandleTable, AssetId,
-    AssetKindRegistry, AssetRecord, CatalogCompatibility, ContentVolume, DecodedAsset,
-    PayloadContainer,
+    AssetCatalog, AssetCatalogDiff, AssetChangeKind, AssetDependencyKind, AssetError,
+    AssetFormatRegistry, AssetHandleTable, AssetId, AssetKindRegistry, AssetRecord,
+    CatalogCompatibility, ContentVolume, DecodedAsset, PayloadContainer,
 };
 
 /// Identifier of a mounted content layer.
@@ -27,6 +27,28 @@ pub struct ResolvedRecord {
     pub record: AssetRecord,
     pub mount_id: MountId,
     pub catalog_generation: u64,
+}
+
+/// Revision recorded when one mount's catalog is replaced.
+///
+/// `changes` lists asset ids added, updated or removed between the previous
+/// and new catalog generations so consumers can decide what to reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogRevision {
+    pub mount_id: MountId,
+    pub previous_generation: u64,
+    pub new_generation: u64,
+    pub changes: AssetCatalogDiff,
+}
+
+impl CatalogRevision {
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+    }
+
+    pub fn change_for(&self, asset_id: AssetId) -> Option<AssetChangeKind> {
+        self.changes.change_for(asset_id)
+    }
 }
 
 /// Result of synchronously reading and verifying all chunks of an asset.
@@ -98,6 +120,11 @@ struct Mount {
     priority: i32,
 }
 
+struct CatalogSwap {
+    previous: Arc<AssetCatalog>,
+    current: Arc<AssetCatalog>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct LoadKey {
     mount_id: MountId,
@@ -110,6 +137,7 @@ struct LoadKey {
 #[derive(Default)]
 pub struct ContentStore {
     mounts: BTreeMap<MountId, Mount>,
+    revisions: BTreeMap<MountId, CatalogRevision>,
     next_mount_id: u64,
     handles: AssetHandleTable,
     scopes: BTreeMap<AssetScopeId, Vec<AssetId>>,
@@ -215,6 +243,7 @@ impl ContentStore {
     }
 
     pub fn unmount(&mut self, mount_id: MountId) -> bool {
+        self.revisions.remove(&mount_id);
         self.mounts.remove(&mount_id).is_some()
     }
 
@@ -222,16 +251,11 @@ impl ContentStore {
         self.mounts.len()
     }
 
-    /// Replace the catalog generation of an existing mount.
-    ///
-    /// New resolutions/loads use the new catalog; requests and scopes already
-    /// created keep their captured record and generation. The replacement must
-    /// be compatible and carry a strictly greater generation.
-    pub fn replace_catalog(
+    fn swap_catalog(
         &mut self,
         mount_id: MountId,
         catalog: Arc<AssetCatalog>,
-    ) -> Result<Option<Arc<AssetCatalog>>, AssetError> {
+    ) -> Result<Option<CatalogSwap>, AssetError> {
         let Some(mount) = self.mounts.get(&mount_id) else {
             return Ok(None);
         };
@@ -247,13 +271,71 @@ impl ContentStore {
             .mounts
             .get_mut(&mount_id)
             .expect("mount presence checked above");
-        Ok(Some(std::mem::replace(&mut mount.catalog, catalog)))
+        let previous = std::mem::replace(&mut mount.catalog, catalog);
+        let current = Arc::clone(&mount.catalog);
+        Ok(Some(CatalogSwap { previous, current }))
+    }
+
+    fn commit_revision(
+        &mut self,
+        mount_id: MountId,
+        previous: &AssetCatalog,
+        current: &AssetCatalog,
+    ) -> CatalogRevision {
+        let revision = CatalogRevision {
+            mount_id,
+            previous_generation: previous.generation(),
+            new_generation: current.generation(),
+            changes: previous.diff(current),
+        };
+        self.revisions.insert(mount_id, revision.clone());
+        revision
+    }
+
+    /// Replace the catalog generation of an existing mount.
+    ///
+    /// New resolutions/loads use the new catalog; requests and scopes already
+    /// created keep their captured record and generation. The replacement must
+    /// be compatible and carry a strictly greater generation. The resulting
+    /// revision is available through [`Self::latest_revision`].
+    pub fn replace_catalog(
+        &mut self,
+        mount_id: MountId,
+        catalog: Arc<AssetCatalog>,
+    ) -> Result<Option<Arc<AssetCatalog>>, AssetError> {
+        let Some(swap) = self.swap_catalog(mount_id, catalog)? else {
+            return Ok(None);
+        };
+        self.commit_revision(mount_id, &swap.previous, &swap.current);
+        Ok(Some(swap.previous))
+    }
+
+    /// Replace the catalog generation and return the recorded revision with
+    /// added, updated and removed asset ids.
+    pub fn replace_catalog_with_revision(
+        &mut self,
+        mount_id: MountId,
+        catalog: Arc<AssetCatalog>,
+    ) -> Result<Option<CatalogRevision>, AssetError> {
+        let Some(swap) = self.swap_catalog(mount_id, catalog)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.commit_revision(
+            mount_id,
+            &swap.previous,
+            &swap.current,
+        )))
     }
 
     pub fn catalog_generation(&self, mount_id: MountId) -> Option<u64> {
         self.mounts
             .get(&mount_id)
             .map(|mount| mount.catalog.generation())
+    }
+
+    /// Latest recorded catalog revision for `mount_id`, if it was replaced.
+    pub fn latest_revision(&self, mount_id: MountId) -> Option<&CatalogRevision> {
+        self.revisions.get(&mount_id)
     }
 
     /// Replace a mount's catalog and prune cached entries from superseded generations.
@@ -263,13 +345,27 @@ impl ContentStore {
         catalog: Arc<AssetCatalog>,
         cache: &AssetCache,
     ) -> Result<Option<Arc<AssetCatalog>>, AssetError> {
-        let previous = self.replace_catalog(mount_id, catalog)?;
-        if previous.is_some()
-            && let Some(current_generation) = self.catalog_generation(mount_id)
-        {
-            cache.invalidate_other_generations(mount_id, current_generation);
-        }
-        Ok(previous)
+        let Some(swap) = self.swap_catalog(mount_id, catalog)? else {
+            return Ok(None);
+        };
+        self.commit_revision(mount_id, &swap.previous, &swap.current);
+        cache.invalidate_other_generations(mount_id, swap.current.generation());
+        Ok(Some(swap.previous))
+    }
+
+    /// Replace a mount's catalog, return the revision and prune superseded cache generations.
+    pub fn replace_catalog_with_revision_pruning_cache(
+        &mut self,
+        mount_id: MountId,
+        catalog: Arc<AssetCatalog>,
+        cache: &AssetCache,
+    ) -> Result<Option<CatalogRevision>, AssetError> {
+        let Some(swap) = self.swap_catalog(mount_id, catalog)? else {
+            return Ok(None);
+        };
+        let revision = self.commit_revision(mount_id, &swap.previous, &swap.current);
+        cache.invalidate_other_generations(mount_id, revision.new_generation);
+        Ok(Some(revision))
     }
 
     /// Resolve an asset record across mounted catalog layers.
